@@ -32,14 +32,19 @@ cd crates/turboedge-dxe && cargo build --release
 TURBOEDGE_CORE_MV=-30 TURBOEDGE_UNCORE_MIN=12 TURBOEDGE_UNCORE_MAX=33 \
   cargo build --release
 
-# pack into FFS, patch a Dell image, verify
-python tools/pack_ffs.py target/x86_64-unknown-uefi/release/turboedge-dxe.efi out/turboedge.ffs
-python tools/patch_dell_image.py --image base.bin --ffs out/turboedge.ffs \
+# one-shot build assembles dist/:
+#   turboedge-dxe.ffs  <- the artifact you insert into a BIOS image
+#   turboedge-dxe.efi  <- bare PE driver (also loadable from the Shell via `load`)
+#   turboedge.efi      <- the UEFI Shell application
+python tools/build_all.py
+
+# patch a Dell image with the FFS, then verify
+python tools/patch_dell_image.py --image base.bin --ffs dist/turboedge-dxe.ffs \
     --preset r630 --lzma /path/to/lzma.exe --out patched.bin
 python tools/verify_image.py patched.bin
 ```
 
-The Shell app needs no BIOS work at all (beyond the one-time microcode removal): drop `turboedge-efi.efi` on a USB stick, boot the UEFI Shell:
+The Shell app needs no BIOS work at all (beyond the one-time microcode removal): drop `dist/turboedge.efi` on a USB stick, boot the UEFI Shell:
 
 ```
 Shell> turboedge.efi                       # diagnostics for both sockets
