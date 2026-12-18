@@ -1,36 +1,39 @@
 #!/usr/bin/env python3
-"""Patch a Dell PowerEdge 13G BIOS image (2.19.0 family) with a TurboEdge FFS.
+"""Dell BIOS image pipeline: extract -> patch -> verify.
 
-Port of the hardware-validated build pipeline (R630/R730/R730xd "FV2-end"
-layout and R430 "FV1 rebuild" layout) with the closed-source ser8989 FFS
-replaced by any user-supplied driver FFS (see tools/pack_ffs.py).
+One entry point for everything that touches a 16 MB Dell BIOS image:
 
-Does three things to a 16 MB image:
-  1. injects the FFS into the model-appropriate firmware volume
-     (recompressing the LZMA GUIDed section with Python's lzma);
-  2. erases the 306F2 microcode region;
-  3. repairs the FIT table (drops the erased microcode entry).
-Startup-AP data and the 406F1 (Broadwell) microcode are preserved.
+    # 1. unpack the official package you downloaded from support.dell.com
+    python tools/dell_image.py extract BIOS_KM6P8_WN64_2.19.0.EXE --out base.bin
 
-Presets encode offsets verified against real R630/R430 2.19.0 images;
-every write is asserted before it happens.
+    # 2. inject a TurboEdge FFS, erase the 306F2 microcode, repair the FIT
+    python tools/dell_image.py patch --image base.bin --ffs dist/turboedge-dxe.ffs \
+        --preset r630 --lzma /path/to/lzma.exe --out patched.bin
 
-Usage:
-  python tools/patch_dell_image.py --image base.bin --ffs driver.ffs \
-      --preset r630 [--nvme5 NvmExpressDxe_5.ffs] --out patched.bin
+    # 3. verify the result (re-parses the file from disk; also usable on any
+    #    image, whatever produced it)
+    python tools/dell_image.py verify patched.bin
 
-  --nvme5 (r430 only) additionally replaces the stock NvmExpressDxe with a
-  user-supplied newer one (the R430 stock driver predates NVMe 1.1 hot-plug).
+The firmware never leaves the user's machine — this tool ships no images.
 """
 import argparse
 import hashlib
 import lzma
 import struct
+import sys
 import uuid
+import zipfile
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Shared constants
+# ---------------------------------------------------------------------------
 
 # Raw GUID byte order as stored in FFS/FV structures (NOT uuid.bytes_le).
 LZMA_GUID = bytes.fromhex("98584EEE143959429D6EDC7BD79403CF")
 NVME_GUID = bytes.fromhex("F4BDE35BCF53A346A6A973C34A6E5EE3")
+
+TURBOEDGE_DXE_GUID = uuid.UUID("6b5a1fda-52be-4f9e-b0d3-7ec8a1f4d265").bytes_le
 
 PRESETS = {
     "r630": {
@@ -62,6 +65,7 @@ AP_STARTUP_OFF = 0xFFC000
 AP_STARTUP_DATA = bytes.fromhex("EAD0FF00F0000000000000000000272D")
 UC_406F1_REV = 0x8C00
 UC_306F2_SIZE_FIELD = 0x9800
+BIOS_SIZE = 0x1000000
 
 
 def align(v, n):
@@ -101,6 +105,14 @@ def parse_ffs_list(fv, base=0):
     return out, base + off
 
 
+def chk_header(h):
+    return (sum(h) - h[17] - h[23]) & 0xFF == 0
+
+
+def chk_data(fb):
+    return fb[17] == 0xAA if not (fb[19] & 0x40) else fb[17] == ((-sum(fb[24:])) & 0xFF)
+
+
 def fix_ffs_header_checksum(h):
     h = bytearray(h)
     h[16] = 0
@@ -122,15 +134,11 @@ def get_lzma_stream(ffs):
 
 
 def lzma_compress_alone(data: bytes, lzma_exe=None) -> tuple[bytes, str]:
-    """LZMA_ALONE stream with props 0x5D / 16 MiB dict and a real size field
-    (EDK2's LzmaUefiDecompressGetInfo reads the size to allocate the buffer).
-
-    Prefers the proven external lzma.exe (same encoder as the hardware-
-    validated builds: marker-less stream). Falls back to Python's lzma, whose
-    ALONE stream carries an end-of-stream marker after the data — accepted by
-    EDK2 (decode success is judged by SZ_OK only), but not byte-identical to
-    the stock format, so a warning is printed.
-    """
+    """Prefers the proven external lzma.exe (marker-less stream, same encoder
+    as the hardware-validated builds). Falls back to Python's lzma, whose
+    ALONE stream carries an end-of-stream marker — accepted by EDK2 (decode
+    success is judged by SZ_OK only), but not byte-identical to the stock
+    format, so a warning is printed."""
     if lzma_exe:
         import os
         import subprocess
@@ -164,7 +172,6 @@ def lzma_compress_alone(data: bytes, lzma_exe=None) -> tuple[bytes, str]:
 
 def rebuild_lzma_ffs(orig_ffs, new_stream):
     sec_off = 0x18
-    sec_size = orig_ffs[sec_off] | (orig_ffs[sec_off + 1] << 8) | (orig_ffs[sec_off + 2] << 16)
     guid_tail = orig_ffs[sec_off + 4:sec_off + 24]
     new_sec_size = 4 + len(guid_tail) + len(new_stream)
     new_sec = new_sec_size.to_bytes(3, "little") + bytes([0x02]) + guid_tail + new_stream
@@ -176,14 +183,50 @@ def rebuild_lzma_ffs(orig_ffs, new_stream):
 
 
 # ---------------------------------------------------------------------------
-# Injection paths
+# extract: official Dell package -> 16 MB BIOS image
+# ---------------------------------------------------------------------------
+
+def extract_sanity(img: bytes, what: str):
+    assert len(img) == BIOS_SIZE, f"{what}: {len(img):#x} bytes, want {BIOS_SIZE:#x}"
+    assert img[0x310000 + 0x28:0x310000 + 0x2C] == b"_FVH", f"{what}: no outer FV at 0x310000"
+    assert img[AP_STARTUP_OFF:AP_STARTUP_OFF + 16] == AP_STARTUP_DATA, f"{what}: Startup-AP data missing"
+    for off, expected in ((0xD70060, 0x406F1), (0xD78C60, 0x306F2)):
+        cpuid = struct.unpack_from("<I", img, off + 12)[0]
+        assert cpuid == expected, f"{what}: microcode at {off:#x} is CPUID {cpuid:#x}, want {expected:#x}"
+
+
+def cmd_extract(a):
+    pkg = Path(a.package)
+    with zipfile.ZipFile(pkg) as z:
+        hdrs = [i for i in z.infolist() if i.filename.lower().endswith(".hdr") and "payload" in i.filename.lower()]
+        if not hdrs:
+            hdrs = [i for i in z.infolist() if i.filename.lower().endswith(".hdr")]
+        assert hdrs, "no payload .hdr found in the package (is this a Dell BIOS exe?)"
+        hdr = max(hdrs, key=lambda i: i.file_size)
+        print(f"payload: {hdr.filename} ({hdr.file_size} bytes)")
+        data = z.read(hdr)
+
+    HDR_DATA_OFF = 0x54
+    assert len(data) >= HDR_DATA_OFF + BIOS_SIZE, \
+        f"hdr too small: {len(data):#x} (want >= {HDR_DATA_OFF + BIOS_SIZE:#x})"
+    img = data[HDR_DATA_OFF:HDR_DATA_OFF + BIOS_SIZE]
+    extract_sanity(img, hdr.filename)
+
+    out = Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(img)
+    print(f"wrote {out} ({len(img)} bytes)")
+    print(f"sha256 {hashlib.sha256(img).hexdigest()}")
+
+
+# ---------------------------------------------------------------------------
+# patch: inject FFS + erase 306F2 + repair FIT
 # ---------------------------------------------------------------------------
 
 def inject_fv2end(img: bytearray, p, ffs: bytes, lzma_exe=None):
     """R630/R730: write the FFS into the free tail of the compressed FV2."""
     off = p["outer_file2_off"]
     fv_end = p["outer_fv_off"] + p["outer_fv_size"]
-    # locate the FV2 file by walking the outer FV
     outer, _ = parse_ffs_list(bytes(img[p["outer_fv_off"]:fv_end]))  # FV-relative offsets
     target = None
     for foff, fb in outer:
@@ -202,10 +245,8 @@ def inject_fv2end(img: bytearray, p, ffs: bytes, lzma_exe=None):
     free = len(vol) - fend
     assert free >= len(ffs), f"FV2 free space {free:#x} < FFS {len(ffs):#x}"
     newvol = vol[:fend] + ffs + b"\xff" * (len(vol) - fend - len(ffs))
-    new_inner = stream_hdr + newvol
-    stream, method = lzma_compress_alone(new_inner, lzma_exe)
+    stream, method = lzma_compress_alone(stream_hdr + newvol, lzma_exe)
     new_ffs_file = rebuild_lzma_ffs(target, stream)
-    # rebuild the whole outer FV linearly: same files, FV2 replaced
     hdr_len = fv_start(bytes(img[p["outer_fv_off"]:fv_end]))
     new_fv = bytearray(img[p["outer_fv_off"]:p["outer_fv_off"] + hdr_len])
     for foff, fb in outer:
@@ -214,7 +255,7 @@ def inject_fv2end(img: bytearray, p, ffs: bytes, lzma_exe=None):
     assert len(new_fv) <= p["outer_fv_size"], "outer FV overflow"
     new_fv += b"\xff" * (p["outer_fv_size"] - len(new_fv))
     img[p["outer_fv_off"]:fv_end] = new_fv
-    return off
+    return off, method
 
 
 def inject_fv1(img: bytearray, p, ffs: bytes, nvme5: bytes | None, lzma_exe=None):
@@ -247,8 +288,7 @@ def inject_fv1(img: bytearray, p, ffs: bytes, nvme5: bytes | None, lzma_exe=None
     assert nvme_seen, "NvmExpressDxe not found in FV1 (insertion anchor)"
     assert len(newvol) <= len(vol), "FV1 overflow"
     newvol += b"\xff" * (len(vol) - len(newvol))
-    new_inner = stream_hdr + bytes(newvol)
-    stream, method = lzma_compress_alone(new_inner, lzma_exe)
+    stream, method = lzma_compress_alone(stream_hdr + bytes(newvol), lzma_exe)
     new_f1 = rebuild_lzma_ffs(f1[1], stream)
 
     new_fv = bytearray(fv[:fv_start(fv)])
@@ -259,16 +299,12 @@ def inject_fv1(img: bytearray, p, ffs: bytes, nvme5: bytes | None, lzma_exe=None
     assert len(new_fv) <= p["outer_fv_size"], "outer FV overflow"
     new_fv += b"\xff" * (p["outer_fv_size"] - len(new_fv))
     img[p["outer_fv_off"]:p["outer_fv_off"] + p["outer_fv_size"]] = new_fv
-    return f1[0]
+    return f1[0], method
 
-
-# ---------------------------------------------------------------------------
-# Microcode wipe + FIT repair
-# ---------------------------------------------------------------------------
 
 def wipe_306f2_and_fix_fit(img: bytearray, p):
     uc, fit_off = p["uc_306f2_off"], p["fit_off"]
-    assert len(img) == 0x1000000
+    assert len(img) == BIOS_SIZE
     assert struct.unpack_from("<I", img, uc + 12)[0] == 0x306F2, "306F2 microcode header mismatch"
     assert struct.unpack_from("<I", img, uc + 32)[0] == UC_306F2_SIZE_FIELD
     assert struct.unpack_from("<I", img, p["uc_406f1_off"] + 12)[0] == 0x406F1
@@ -282,8 +318,7 @@ def wipe_306f2_and_fix_fit(img: bytearray, p):
     assert struct.unpack_from("<Q", img, fit_off + 16)[0] & 0xFFFFFF == p["uc_406f1_off"], "FIT[0] not 406F1"
     uc_entry = None
     for i, e in enumerate(entries):
-        addr = struct.unpack("<Q", e[:8])[0]
-        if (addr & 0xFFFFFF) == uc:
+        if (struct.unpack("<Q", e[:8])[0] & 0xFFFFFF) == uc:
             uc_entry = i
     assert uc_entry is not None, "306F2 entry not found in FIT"
     del entries[uc_entry]
@@ -299,35 +334,26 @@ def wipe_306f2_and_fix_fit(img: bytearray, p):
     img[uc:uc + p["uc_306f2_size"]] = b"\xff" * p["uc_306f2_size"]
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--image", required=True, help="16 MB base image (BIOS region dump or extracted from Dell package)")
-    ap.add_argument("--ffs", required=True, help="driver FFS from tools/pack_ffs.py")
-    ap.add_argument("--preset", required=True, choices=sorted(PRESETS))
-    ap.add_argument("--nvme5", help="r430 only: replacement NvmExpressDxe_5 FFS")
-    ap.add_argument("--lzma", default=None, help="path to 7-Zip lzma.exe (recommended; produces the validated marker-less format)")
-    ap.add_argument("--out", required=True)
-    a = ap.parse_args()
-
+def cmd_patch(a):
     p = PRESETS[a.preset]
     img = bytearray(open(a.image, "rb").read())
-    assert len(img) == 0x1000000, f"expected 16 MB image, got {len(img):#x}"
+    assert len(img) == BIOS_SIZE, f"expected 16 MB image, got {len(img):#x}"
     assert img[AP_STARTUP_OFF:AP_STARTUP_OFF + 16] == AP_STARTUP_DATA, "Startup-AP data missing (wrong image?)"
     ffs = open(a.ffs, "rb").read()
-    assert (sum(ffs[:24]) - ffs[17] - ffs[23]) & 0xFF == 0, "FFS header checksum bad"
+    assert chk_header(ffs[:24]), "FFS header checksum bad"
 
     import os
     lzma_exe = a.lzma or os.environ.get("TURBOEDGE_LZMA_EXE")
     if lzma_exe and not os.path.exists(lzma_exe):
         raise SystemExit(f"lzma.exe not found at {lzma_exe}")
+
     if p["mode"] == "fv2end":
         assert a.nvme5 is None, "--nvme5 is only valid for r430"
-        where = inject_fv2end(img, p, ffs, lzma_exe)
+        where, method = inject_fv2end(img, p, ffs, lzma_exe)
     else:
         nvme5 = open(a.nvme5, "rb").read() if a.nvme5 else None
-        where = inject_fv1(img, p, ffs, nvme5, lzma_exe)
-    if not lzma_exe:
-        print("WARNING: python-lzma fallback — output carries an EOS marker (EDK2-legal, untested on Dell hardware); pass --lzma for the validated format")
+        where, method = inject_fv1(img, p, ffs, nvme5, lzma_exe)
+    print(f"compressor: {method}")
 
     wipe_306f2_and_fix_fit(img, p)
 
@@ -337,6 +363,120 @@ def main():
     print(f"preset {a.preset} ({p['models']}): FFS injected at outer-file {where:#x}")
     print(f"wrote {a.out}: {len(out)} bytes")
     print(f"sha256 {hashlib.sha256(out).hexdigest()}")
+
+
+# ---------------------------------------------------------------------------
+# verify: re-parse a patched image from disk
+# ---------------------------------------------------------------------------
+
+def cmd_verify(a):
+    guid = uuid.UUID(a.guid).bytes_le if a.guid else TURBOEDGE_DXE_GUID
+    ok = True
+    for path in a.images:
+        ok &= verify_one(path, guid)
+    sys.exit(0 if ok else 1)
+
+
+def verify_one(path, want_guid):
+    b = open(path, "rb").read()
+    print("=" * 80)
+    print(path, len(b), "bytes")
+    bad = []
+    assert len(b) == BIOS_SIZE, "not a 16 MB image"
+
+    if b[AP_STARTUP_OFF:AP_STARTUP_OFF + 16] != AP_STARTUP_DATA:
+        bad.append("startup-AP data")
+
+    # pick the preset by FIT signature (all presets share the outer FV offset)
+    chosen = None
+    for name, p in PRESETS.items():
+        fit = b[p["fit_off"]:p["fit_off"] + 16]
+        if fit[:8] == b"_FIT_   " and 3 <= fit[8] <= 16:
+            chosen = (name, p)
+            break
+    assert chosen, "no preset FIT signature matched"
+    name, p = chosen
+
+    fv = b[p["outer_fv_off"]:p["outer_fv_off"] + p["outer_fv_size"]]
+    assert fv[0x28:0x2C] == b"_FVH", "outer FV header missing"
+    print(f"outer FV @{p['outer_fv_off']:#x} (preset {name})")
+    files, _ = parse_ffs_list(fv)
+    found = nvme = 0
+    for off, fb in files:
+        if not (chk_header(fb[:24]) and chk_data(fb)):
+            bad.append(f"outer FFS @{off:#x}")
+        if fb[0x18 + 3] == 0x02 and fb[0x18 + 4:0x18 + 20] == LZMA_GUID:
+            inner = lzma.decompress(get_lzma_stream(fb), format=lzma.FORMAT_ALONE)
+            inner_files, _ = parse_ffs_list(inner[0x10:])
+            for ioff, ifb in inner_files:
+                if not (chk_header(ifb[:24]) and chk_data(ifb)):
+                    bad.append(f"inner FFS @{ioff:#x}")
+                if ifb[:16] == want_guid:
+                    found += 1
+                    print(f"  TurboEdge FFS: inner @{ioff:#x} size {len(ifb):#x}")
+                if ifb[:16] == NVME_GUID:
+                    nvme += 1
+                    print(f"  NvmExpressDxe: inner @{ioff:#x} size {len(ifb):#x}")
+            print(f"  inner FV: {len(inner_files)} files")
+
+    if not found:
+        bad.append("TurboEdge FFS not found")
+
+    uc, sz = p["uc_306f2_off"], p["uc_306f2_size"]
+    erased = b[uc:uc + sz] == b"\xff" * sz
+    f1_ok = struct.unpack_from("<I", b, p["uc_406f1_off"] + 12)[0] == 0x406F1
+    print(f"306F2 region: {'ERASED' if erased else 'PRESENT!'}; 406F1: {'OK' if f1_ok else 'BAD'}")
+    if not erased:
+        bad.append("306F2 not erased")
+    if not f1_ok:
+        bad.append("406F1 damaged")
+
+    fit = b[p["fit_off"]:p["fit_off"] + 112]
+    fit_ok = fit[:8] == b"_FIT_   " and sum(fit) & 0xFF == 0
+    has_306f2_entry = False
+    if fit_ok:
+        for i in range(fit[8] - 1):
+            e = fit[16 + i * 16:32 + i * 16]
+            if (struct.unpack("<Q", e[:8])[0] & 0xFFFFFF) == uc:
+                has_306f2_entry = True
+    print(f"FIT @{p['fit_off']:#x}: entries={fit[8]} sum_ok={sum(fit) & 0xFF == 0} "
+          f"306F2-entry={'YES!' if has_306f2_entry else 'no'}")
+    if not fit_ok or has_306f2_entry:
+        bad.append("FIT")
+
+    print("RESULT:", "PASS" if not bad else f"FAIL {bad}")
+    return not bad
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    ex = sub.add_parser("extract", help="official Dell exe -> 16 MB BIOS image")
+    ex.add_argument("package")
+    ex.add_argument("--out", required=True)
+    ex.set_defaults(func=cmd_extract)
+
+    pa = sub.add_parser("patch", help="inject FFS + erase 306F2 + repair FIT")
+    pa.add_argument("--image", required=True)
+    pa.add_argument("--ffs", required=True)
+    pa.add_argument("--preset", required=True, choices=sorted(PRESETS))
+    pa.add_argument("--nvme5", help="r430 only: replacement NvmExpressDxe_5 FFS")
+    pa.add_argument("--lzma", default=None, help="path to 7-Zip lzma.exe (recommended)")
+    pa.add_argument("--out", required=True)
+    pa.set_defaults(func=cmd_patch)
+
+    ve = sub.add_parser("verify", help="re-parse and check a patched image")
+    ve.add_argument("images", nargs="+")
+    ve.add_argument("--guid", default=None, help="expected TurboEdge FFS GUID")
+    ve.set_defaults(func=cmd_verify)
+
+    a = ap.parse_args()
+    a.func(a)
 
 
 if __name__ == "__main__":

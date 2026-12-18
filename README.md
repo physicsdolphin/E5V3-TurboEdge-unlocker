@@ -11,9 +11,8 @@ Deliverables:
 | `turboedge-core` | no_std protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks — 14 unit tests aligned to hardware-validated builds |
 | `turboedge-dxe` | UEFI boot-service driver (FFS payload for BIOS injection). Dual-socket, **no ConOut by design**, MP-Services-only DEPEX |
 | `turboedge-efi` | UEFI Shell application: runtime tuning + per-socket diagnostics from a USB stick — no reflashing to change parameters |
-| `tools/pack_ffs.py` | wraps the built driver into a Dell-ready FFS |
-| `tools/patch_dell_image.py` | injects the FFS into a 16 MB Dell image, erases the 306F2 microcode, repairs the FIT |
-| `tools/verify_image.py` | structural verification of a patched image |
+| `tools/build_all.py` | compiles both front-ends (per-crate UEFI link flags), packs the FFS, assembles `dist/` |
+| `tools/dell_image.py` | the image pipeline: `extract` (official Dell exe → 16 MB image) · `patch` (inject FFS, erase 306F2, repair FIT) · `verify` (re-parse and check) |
 
 ## How it works (one paragraph)
 
@@ -40,10 +39,10 @@ python tools/build_all.py
 
 # from the official Dell package to a patched image in three commands
 # (the firmware stays on your machine - this repo ships tools only)
-python tools/extract_dell_pkg.py BIOS_KM6P8_WN64_2.19.0.EXE --out base.bin
-python tools/patch_dell_image.py --image base.bin --ffs dist/turboedge-dxe.ffs \
+python tools/dell_image.py extract BIOS_KM6P8_WN64_2.19.0.EXE --out base.bin
+python tools/dell_image.py patch --image base.bin --ffs dist/turboedge-dxe.ffs \
     --preset r630 --lzma /path/to/lzma.exe --out patched.bin
-python tools/verify_image.py patched.bin
+python tools/dell_image.py verify patched.bin
 ```
 
 The Shell app needs no BIOS work at all (beyond the one-time microcode removal): drop `dist/turboedge.efi` on a USB stick, boot the UEFI Shell:
@@ -69,4 +68,4 @@ Shell> turboedge.efi apply core -30 vccin 1800 svid on uncore 12 33 turbo on loc
 
 ## License
 
-MIT OR Apache-2.0 at your option. Dell firmware images, ser8989 binaries and other vendors' code are **not** part of this repository — download the official package from support.dell.com and extract it locally with `tools/extract_dell_pkg.py`.
+MIT OR Apache-2.0 at your option. Dell firmware images, ser8989 binaries and other vendors' code are **not** part of this repository — download the official package from support.dell.com and extract it locally with `tools/dell_image.py extract`.
