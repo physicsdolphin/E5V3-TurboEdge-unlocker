@@ -5,4 +5,7 @@
 fn main() {
     println!("cargo::rustc-link-arg=/subsystem:efi_application");
     println!("cargo::rustc-link-arg=/entry:efi_main");
+    // Identical sources must give identical bytes: lld stamps a content hash
+    // instead of the wall-clock time into the PE header.
+    println!("cargo::rustc-link-arg=/Brepro");
 }

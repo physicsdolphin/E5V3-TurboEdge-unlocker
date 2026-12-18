@@ -6,6 +6,10 @@
 //!
 //!   TURBOEDGE_CORE_MV=-30 TURBOEDGE_UNCORE_MIN=12 TURBOEDGE_UNCORE_MAX=33 \
 //!   cargo build --release
+//!
+//! The finished configuration is also what the driver exports as its `TECF`
+//! parameter block (`turboedge_core::params`), so `dellimg params` can read a
+//! driver back and print exactly the knobs shown here.
 
 use std::env;
 use std::process;
@@ -32,11 +36,23 @@ fn checked(key: &str, value: String, lo: i64, hi: i64) -> String {
     n.to_string()
 }
 
-fn checked_opt(key: &str, lo: i64, hi: i64) -> String {
+fn checked_opt(key: &str, default: &str, lo: i64, hi: i64) -> String {
     match env::var(key) {
         Ok(v) if v == "none" => "none".to_string(),
         Ok(v) => checked(key, v, lo, hi),
-        Err(_) => "none".to_string(),
+        Err(_) => default.to_string(),
+    }
+}
+
+fn choice(key: &str, default: &str, options: &[(&str, &str)]) -> String {
+    let name = env::var(key).unwrap_or_else(|_| default.to_string());
+    match options.iter().find(|(option, _)| *option == name.as_str()) {
+        Some((_, value)) => value.to_string(),
+        None => {
+            let names: Vec<&str> = options.iter().map(|(option, _)| *option).collect();
+            eprintln!("cargo:error={key}={name:?} must be one of {}", names.join("|"));
+            process::exit(1);
+        }
     }
 }
 
@@ -47,28 +63,38 @@ fn main() {
     // must be EFI_BOOT_SERVICE_DRIVER).
     println!("cargo::rustc-link-arg=/subsystem:efi_boot_service_driver");
     println!("cargo::rustc-link-arg=/entry:efi_main");
+    // Identical sources must give identical bytes: lld stamps a content hash
+    // instead of the wall-clock time into the PE header.
+    println!("cargo::rustc-link-arg=/Brepro");
 
-    println!("cargo::rerun-if-env-changed=TURBOEDGE_CORE_MV");
-    println!("cargo::rerun-if-env-changed=TURBOEDGE_CACHE_MV");
-    println!("cargo::rerun-if-env-changed=TURBOEDGE_SA_MV");
-    println!("cargo::rerun-if-env-changed=TURBOEDGE_VCCIN_MV");
-    println!("cargo::rerun-if-env-changed=TURBOEDGE_SVID");
-    println!("cargo::rerun-if-env-changed=TURBOEDGE_UNCORE_MIN");
-    println!("cargo::rerun-if-env-changed=TURBOEDGE_UNCORE_MAX");
-    println!("cargo::rerun-if-env-changed=TURBOEDGE_CPU2");
-    println!("cargo::rerun-if-env-changed=TURBOEDGE_TURBO");
-    println!("cargo::rerun-if-env-changed=TURBOEDGE_OC_LOCK");
-    println!("cargo::rerun-if-env-changed=TURBOEDGE_BEEP");
+    for key in [
+        "TURBOEDGE_CORE_MV",
+        "TURBOEDGE_CACHE_MV",
+        "TURBOEDGE_SA_MV",
+        "TURBOEDGE_VCCIN_MV",
+        "TURBOEDGE_SVID",
+        "TURBOEDGE_UNCORE_MIN",
+        "TURBOEDGE_UNCORE_MAX",
+        "TURBOEDGE_CPU2",
+        "TURBOEDGE_TURBO",
+        "TURBOEDGE_OC_LOCK",
+        "TURBOEDGE_BEEP",
+    ] {
+        println!("cargo::rerun-if-env-changed={key}");
+    }
 
     println!("cargo::rustc-env=TURBOEDGE_CORE_MV={}", checked("TURBOEDGE_CORE_MV", env_or("TURBOEDGE_CORE_MV", "-25"), -1000, 1000));
     println!("cargo::rustc-env=TURBOEDGE_CACHE_MV={}", checked("TURBOEDGE_CACHE_MV", env_or("TURBOEDGE_CACHE_MV", "0"), -1000, 1000));
     println!("cargo::rustc-env=TURBOEDGE_SA_MV={}", checked("TURBOEDGE_SA_MV", env_or("TURBOEDGE_SA_MV", "0"), -1000, 1000));
-    println!("cargo::rustc-env=TURBOEDGE_VCCIN_MV={}", checked_opt("TURBOEDGE_VCCIN_MV", 1000, 2500));
-    println!("cargo::rustc-env=TURBOEDGE_SVID={}", match env_or("TURBOEDGE_SVID", "on") { ref v if v == "on" => "1", ref v if v == "off" => "0", ref v => { eprintln!("cargo:error=TURBOEDGE_SVID={v:?} must be on|off"); process::exit(1); } });
-    println!("cargo::rustc-env=TURBOEDGE_UNCORE_MIN={}", checked_opt("TURBOEDGE_UNCORE_MIN", 10, 33));
-    println!("cargo::rustc-env=TURBOEDGE_UNCORE_MAX={}", checked_opt("TURBOEDGE_UNCORE_MAX", 10, 33));
-    println!("cargo::rustc-env=TURBOEDGE_CPU2={}", match env_or("TURBOEDGE_CPU2", "same") { ref v if v == "same" => "same", ref v if v == "off" => "off", ref v => { eprintln!("cargo:error=TURBOEDGE_CPU2={v:?} must be same|off"); process::exit(1); } });
-    println!("cargo::rustc-env=TURBOEDGE_TURBO={}", match env_or("TURBOEDGE_TURBO", "on") { ref v if v == "on" => "1", ref v if v == "off" => "0", ref v => { eprintln!("cargo:error=TURBOEDGE_TURBO={v:?} must be on|off"); process::exit(1); } });
-    println!("cargo::rustc-env=TURBOEDGE_OC_LOCK={}", match env_or("TURBOEDGE_OC_LOCK", "on") { ref v if v == "on" => "1", ref v if v == "off" => "0", ref v => { eprintln!("cargo:error=TURBOEDGE_OC_LOCK={v:?} must be on|off"); process::exit(1); } });
-    println!("cargo::rustc-env=TURBOEDGE_BEEP={}", match env_or("TURBOEDGE_BEEP", "off") { ref v if v == "low" => "4000", ref v if v == "med" => "1000", ref v if v == "high" => "256", ref v if v == "off" => "0", ref v => { eprintln!("cargo:error=TURBOEDGE_BEEP={v:?} must be low|med|high|off"); process::exit(1); } });
+    let vccin = checked_opt("TURBOEDGE_VCCIN_MV", "1800", 1000, 2500);
+    println!("cargo::rustc-env=TURBOEDGE_VCCIN_MV={vccin}");
+    // The SVID flag rides on the VCCIN command: without a VCCIN there is nothing to ride on.
+    let svid = if vccin == "none" { "0".to_string() } else { choice("TURBOEDGE_SVID", "on", &[("on", "1"), ("off", "0")]) };
+    println!("cargo::rustc-env=TURBOEDGE_SVID={svid}");
+    println!("cargo::rustc-env=TURBOEDGE_UNCORE_MIN={}", checked_opt("TURBOEDGE_UNCORE_MIN", "none", 10, 33));
+    println!("cargo::rustc-env=TURBOEDGE_UNCORE_MAX={}", checked_opt("TURBOEDGE_UNCORE_MAX", "none", 10, 33));
+    println!("cargo::rustc-env=TURBOEDGE_CPU2={}", choice("TURBOEDGE_CPU2", "same", &[("same", "same"), ("off", "off")]));
+    println!("cargo::rustc-env=TURBOEDGE_TURBO={}", choice("TURBOEDGE_TURBO", "on", &[("on", "1"), ("off", "0")]));
+    println!("cargo::rustc-env=TURBOEDGE_OC_LOCK={}", choice("TURBOEDGE_OC_LOCK", "on", &[("on", "1"), ("off", "0")]));
+    println!("cargo::rustc-env=TURBOEDGE_BEEP={}", choice("TURBOEDGE_BEEP", "off", &[("low", "4000"), ("med", "1000"), ("high", "256"), ("off", "0")]));
 }

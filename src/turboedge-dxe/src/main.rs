@@ -10,7 +10,10 @@
 //! * Every failure path returns `EFI_SUCCESS`: a tuning driver must never
 //!   block the boot of the machine it tunes.
 //!
-//! Configuration is baked at compile time (see `build.rs` env knobs).
+//! Configuration is baked at compile time (see `build.rs` env knobs). The
+//! same configuration is also exported as a `TECF` parameter block in its own
+//! PE section (`.tepara`), so `dellimg` can report which parameters an image
+//! carries; the entry point refuses to run if that block is damaged.
 
 #![no_std]
 #![no_main]
@@ -18,6 +21,7 @@
 use core::ffi::c_void;
 
 use turboedge_core::arch::{cpuid_eax, pit_beep, rdmsr, wrmsr, wrmsr64};
+use turboedge_core::params::ParamBlock;
 use turboedge_core::{
     check_preconditions, program_steps, probe_steps, BeepTone, Caps, Config, CpuConfig,
     MAX_STEPS, MSR_BIOS_SIGN_ID, MSR_FLEX_RATIO, MSR_OC_MAILBOX, OC_LOCK_BIT,
@@ -107,6 +111,20 @@ pub const CONFIG: Config = Config {
     oc_lock: str_eq(env!("TURBOEDGE_OC_LOCK"), "1"),
     beep: beep_config(),
 };
+
+/// The same configuration, readable from the finished image (tools/dellimg
+/// `params`). `#[used]` alone does not survive linker section GC, so the
+/// entry point also reads the block back (see `params_intact`).
+#[used]
+#[link_section = ".tepara"]
+static PARAMS: ParamBlock = ParamBlock::encode(&CONFIG);
+
+/// Volatile copy of the on-image block, validated: a damaged block (or a
+/// linker that dropped the section) means "do not tune".
+fn params_intact() -> bool {
+    let p: ParamBlock = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PARAMS)) };
+    p.is_valid() && p == PARAMS
+}
 
 // ---------------------------------------------------------------------------
 // Minimal UEFI ABI surface (offsets verified against ser8989's disassembly)
@@ -249,6 +267,9 @@ fn program_socket(cfg: &CpuConfig, turbo_unlock: bool, oc_lock: bool) -> Result<
 #[no_mangle]
 pub extern "efiapi" fn efi_main(_image: Handle, st: *mut SystemTable) -> Status {
     // A tuning driver must never block boot: every exit is EFI_SUCCESS.
+    if !params_intact() {
+        return EFI_SUCCESS;
+    }
     let Some(mp) = Mp::locate(st) else { return EFI_SUCCESS };
 
     let n = mp.number_of_processors();
