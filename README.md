@@ -38,7 +38,9 @@ TURBOEDGE_CORE_MV=-30 TURBOEDGE_UNCORE_MIN=12 TURBOEDGE_UNCORE_MAX=33 \
 #   turboedge.efi      <- the UEFI Shell application
 python tools/build_all.py
 
-# patch a Dell image with the FFS, then verify
+# from the official Dell package to a patched image in three commands
+# (the firmware stays on your machine - this repo ships tools only)
+python tools/extract_dell_pkg.py BIOS_KM6P8_WN64_2.19.0.EXE --out base.bin
 python tools/patch_dell_image.py --image base.bin --ffs dist/turboedge-dxe.ffs \
     --preset r630 --lzma /path/to/lzma.exe --out patched.bin
 python tools/verify_image.py patched.bin
@@ -67,4 +69,4 @@ Shell> turboedge.efi apply core -30 vccin 1800 svid on uncore 12 33 turbo on loc
 
 ## License
 
-MIT OR Apache-2.0 at your option. Dell firmware images, ser8989 binaries and other vendors' code are **not** part of this repository — the patcher expects you to supply your own BIOS image.
+MIT OR Apache-2.0 at your option. Dell firmware images, ser8989 binaries and other vendors' code are **not** part of this repository — download the official package from support.dell.com and extract it locally with `tools/extract_dell_pkg.py`.
