@@ -1,23 +1,23 @@
 # E5V3-TurboEdge-unlocker
 
-**All-core turbo unlock, FIVR/SVID undervolt and uncore tuning for Intel Xeon E5 v3 (Haswell-EP, CPUID 0x306F2) on Dell PowerEdge 13G servers (R430 / R630 / R730 / R730xd, BIOS 2.19.0).**
+**All-core turbo unlock, FIVR/SVID undervolt and uncore tuning for Intel Xeon E5 v3 (Haswell-EP, CPUID 0x306F2) on Dell PowerEdge 13G servers — R430 / T430 / R630 / T630 / M630 / FC430 / FC630 / C4130 / C6320 and their siblings.**
 
 A clean-room, fully source-owned Rust successor to the closed-source `ser8989` DXETurboHack driver distributed with S3TurboTool: the same hardware sequence (every mailbox payload matches the ones flashed on real hardware), none of the black boxes. The reverse-engineering report this code implements is [docs/ser8989-re.md](docs/ser8989-re.md).
 
 ## Status
 
 * **Hardware-validated**: the unlock sequence on a Dell R630 (dual E5-2678 v3, BIOS 2.19.0), using the patched ser8989 driver this project was derived from. The Dell-specific findings (early dispatch, ConOut hang, DEPEX) are in [docs/ser8989-re.md](docs/ser8989-re.md).
-* **Structurally verified, not yet flashed**: the Rust `turboedge-dxe` driver and the images `dellimg` produces. The encodings are unit-tested against the hardware-validated payloads, and `dellimg`'s R630 output decompresses to exactly the content of the validated image.
-* R730 / R730xd share the R630 image; R430 has its own and replaces `NvmExpressDxe` with a newer build. Neither has been tested individually yet.
+* **Structurally verified, not yet flashed**: the Rust `turboedge-dxe` driver and the images `dellimg` produces. The encodings are unit-tested against the hardware-validated payloads, and the complete pipeline was run over **every BIOS version Dell lists for the generation — 167 versions across the 7 product lines** ([below](#validation-across-the-13g-line-up)). The driver fits in every one of them and each one carries the firmware structures it depends on.
+* **Not verified**: anything on hardware other than that one R630 — in particular the Rust driver itself, and the BIOS versions whose firmware differs statically from the validated image (listed below).
 
 ## What is in the box
 
 | component | what it is |
 |---|---|
-| `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks — 14 unit tests aligned to hardware-validated builds. Linked into both front-ends; not deployed on its own |
-| `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Dual-socket, **no ConOut by design**, MP-Services-only DEPEX |
+| `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, and the `TECF` parameter block format — 19 unit tests aligned to hardware-validated builds. Linked into both front-ends; not deployed on its own |
+| `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Dual-socket, **no ConOut by design**, MP-Services-only DEPEX; its configuration is baked in as a checked parameter block |
 | `src/turboedge-efi` | UEFI Shell application: runtime tuning and per-socket diagnostics from a USB stick |
-| `tools/dellimg` | cross-platform Rust image pipeline: extract, insert drivers, erase the 306F2 microcode, repair the FIT, pack FFS, verify |
+| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official package (Windows or Linux), extract, insert drivers, erase the 306F2 microcode, repair the FIT, pack FFS, report, verify — 9 unit tests |
 | `tools/nvmexpressdxe` | `NvmExpressDxe` driver variants selectable through `dellimg --nvme` |
 
 ## How it works
@@ -27,42 +27,52 @@ Haswell-EP ships with an on-die base microcode ROM; the BIOS also loads a patch 
 ## Quick start
 
 ```bash
-# host-side unit tests (alias for `cargo test -p turboedge-core`)
+# host-side unit tests: 19 in turboedge-core, 9 in dellimg
 cargo xt
+cargo test --manifest-path tools/dellimg/Cargo.toml
 
-# build the UEFI front-ends (aliases in .cargo/config.toml)
+# build the UEFI front-ends (aliases in .cargo/config.toml); the builds are reproducible
 cargo uefi          # target/x86_64-unknown-uefi/release/turboedge-dxe.efi + turboedge-efi.efi
 cargo dxe           # or each front-end on its own (cargo efi)
 # custom baked driver config, defaults = the validated R630 preset
 TURBOEDGE_CORE_MV=-30 TURBOEDGE_UNCORE_MIN=12 TURBOEDGE_UNCORE_MAX=33 cargo dxe
 
-# build the image tool, then wrap the driver in its FFS container
+# build the image tool, wrap the driver in its FFS container, read back what it will do
 cargo build --release --manifest-path tools/dellimg/Cargo.toml
-tools/dellimg/target/release/dellimg pack \
-    target/x86_64-unknown-uefi/release/turboedge-dxe.efi dist/turboedge-dxe.ffs
+d=tools/dellimg/target/release/dellimg            # add .exe on Windows
+$d pack target/x86_64-unknown-uefi/release/turboedge-dxe.efi dist/turboedge-dxe.ffs
+$d params dist/turboedge-dxe.ffs
 
 # official Dell package -> patched image -> verify (the firmware never leaves your machine)
-d=tools/dellimg/target/release/dellimg            # add .exe on Windows
-$d BIOS_PVDNH_WN64_2.19.0.EXE --out base.bin       # extract only (R430 2.19.0)
-$d <R630/R730 2.19.0 package>.EXE --ffs dist/turboedge-dxe.ffs --out r630.bin
-$d BIOS_PVDNH_WN64_2.19.0.EXE --nvme 5 --ffs dist/turboedge-dxe.ffs --ffs-fv 1 --out r430.bin
+$d BIOS_KM6P8_WN64_2.19.0.EXE --ffs dist/turboedge-dxe.ffs --out r630.bin                   # R630 / R730 / R730xd
+$d BIOS_PVDNH_WN64_2.19.0.EXE --nvme 5 --ffs dist/turboedge-dxe.ffs --ffs-fv 1 --out r430.bin   # R430 / R530 / T430
 $d verify r630.bin r430.bin
 ```
 
-The two other deployables are the compiled PE images themselves: `target/x86_64-unknown-uefi/release/turboedge-dxe.efi` (the bare driver, also loadable from the UEFI Shell with `load`) and `turboedge-efi.efi` (the Shell application).
+The other deliverables are the compiled PE images: `turboedge-dxe.efi` (the bare driver, also loadable from the UEFI Shell with `load`) and `turboedge.efi` (the Shell application). `dist/` holds the default build:
 
-### `dellimg`
-
-| argument | effect |
+| file | sha256 |
 |---|---|
-| `<package.exe \| image.bin> --out <file>` | extract the 16 MB BIOS image out of the official Dell package (a raw 16 MB image passes through) |
-| `--nvme 5\|4\|small\|min` | insert that `NvmExpressDxe` variant after the last DXE driver of `--nvme-fv` (default 1); any existing `NvmExpressDxe` is removed wherever it lives |
-| `--ffs <path>` | insert a driver FFS after the last DXE driver of `--ffs-fv` (default 2, the validated R630/R730 placement) |
-| `--fit-patch` | erase the 306F2 microcode and repair the FIT; implied by `--ffs` |
-| `pack <in.efi> <out.ffs>` | wrap a PE driver in the FFS container (MP-Services-only DEPEX) |
-| `verify <image>...` | re-parse images from disk: FFS checksums, every compressed volume, remaining microcodes, FIT checksum and dangling entries, patch state. Exits non-zero on any defect |
+| `turboedge-dxe.efi` | `65d6ad1f8966a9a0ad8a061dbdf04da2544855347546a9b2976aef1c666efbbf` |
+| `turboedge-dxe.ffs` | `6249a797b42364ef3a4b69e4dd01632a293ce0fcc0544e6bde38f1737e7e7752` |
+| `turboedge.efi` | `17878a3c59fcf078c5a96c7c87ccafdbb66c70b196e2b1fc4da62fa4192e1d22` |
 
-The 2.19.0 images carry two compressed DXE volumes; `--nvme-fv` / `--ffs-fv` select one by position. `dellimg` is pure Rust end to end — no C toolchain and no external `lzma` binary — and writes the stock EDK2 stream shape (real unpacked size, no end marker). Package extraction is verified against the R430 (PVDNH) 2.19.0 package; the other 13G packages use the same wrapper layout but are untested so far.
+Identical sources give identical bytes (`/Brepro`: the PE time stamp is a content hash), so a rebuilt default driver must reproduce these hashes.
+
+### Driver parameters
+
+The driver has no command line: its configuration is fixed at build time and travels inside the PE image as a 48-byte parameter block (`TECF`, in its own `.tepara` section, with a checksum). At boot the driver reads the block back and compares it with the one it was built with before touching anything, so a damaged or edited block turns the driver into a no-op instead of applying unknown values. `dellimg params` prints the block of any `.efi`, `.ffs`, package or image.
+
+| `TURBOEDGE_*` build variable | default | meaning |
+|---|---|---|
+| `CORE_MV`, `CACHE_MV`, `SA_MV` | `-25`, `0`, `0` | FIVR voltage offsets in mV (−1000…1000) |
+| `VCCIN_MV` | `1800` | fixed VCCIN in mV (1000…2500), or `none` to leave it alone |
+| `SVID` | `on` | the SVID-telemetry "FIVR bug" bit that rides on the VCCIN command; forced off without a VCCIN |
+| `UNCORE_MIN`, `UNCORE_MAX` | `none` | uncore ratio window (10…33) written to MSR 0x620, or `none` to leave it alone |
+| `CPU2` | `same` | `same` applies the same values to the second socket, `off` leaves it alone |
+| `TURBO` | `on` | the all-core unlock (MSR 0x1AD/0x1AE/0x1AF) |
+| `OC_LOCK` | `on` | lock the overrides (MSR 0x194 bit 20) once programmed |
+| `BEEP` | `off` | one confirmation tone: `low`, `med`, `high`, `off` |
 
 The Shell application needs no BIOS work at all beyond the one-time microcode removal: put `turboedge.efi` on a USB stick, boot the UEFI Shell:
 
@@ -70,6 +80,68 @@ The Shell application needs no BIOS work at all beyond the one-time microcode re
 Shell> turboedge.efi                       # diagnostics for both sockets
 Shell> turboedge.efi apply core -30 vccin 1800 svid on uncore 12 33 turbo on lock on
 ```
+
+### `dellimg`
+
+| argument | effect |
+|---|---|
+| `<package.exe \| package.BIN \| payload.hdr \| image.bin> --out <file>` | read the BIOS image out of the official Dell Update Package for Windows (`.exe`) or Linux (`.BIN`), the `payload/*.hdr` it contains, or a raw 16 MB image — recognised by content, never by name. Without a transform the output is the extracted image, byte for byte |
+| `--nvme 5\|4\|small\|min` | put that `NvmExpressDxe` variant after the last DXE driver of `--nvme-fv`; any `NvmExpressDxe` already in the image is removed, wherever it lives |
+| `--nvme-fv <N>` | volume receiving `--nvme` (default 1) |
+| `--ffs <path>` | insert a driver FFS after the last DXE driver of `--ffs-fv` (default 2, the validated R630/R730 placement). A TurboEdge DXE already in the image is listed with its parameters and replaced only after a prompt |
+| `--ffs-fv <N>` | volume receiving `--ffs` (default 2) |
+| `--fit-patch` | erase the 306F2 microcode and repair the FIT; implied by `--ffs` |
+| `--yes` | answer the overwrite prompt with yes (for scripts); a declined or unanswered prompt writes nothing and exits with code 3 |
+| `--nvme-dir <dir>` | where the `NvmExpressDxe*.ffs` variants are (default: next to the tool) |
+| `pack <in.efi> <out.ffs>` | wrap a PE driver in the FFS container (MP-Services-only DEPEX) |
+| `params <file>...` | print the TurboEdge parameters inside a driver (`.efi`/`.ffs`), package or image |
+| `info [--tsv] <file>...` | what an image is made of: volumes and free space, microcodes, FIT, the modules that touch the MSRs the driver depends on, the TurboEdge / NvmExpressDxe files found. Changes nothing |
+| `verify <image>...` | re-parse images from disk: FFS checksums, every compressed volume, remaining microcodes, FIT checksum and dangling entries, patch state. Exits non-zero on any defect |
+
+Volumes are numbered by position: `1` and `2` are the compressed DXE volumes every 13G image carries, `0` is the outer firmware volume that holds them (uncompressed). A file goes into the volume asked for; when that one has no room it goes into the next one that has — the other compressed volume, then the outer FV — and a note says so.
+
+**Incremental use.** An image that already went through `dellimg` can be fed back in for the next step, in any order; doing the steps one at a time gives the same image as doing them in one run. A transform that is already in effect is reported and leaves the image alone, and an image never ends up with two TurboEdge drivers:
+
+```
+--nvme 5: ALREADY DONE - the image already carries that identical driver (NvmExpressDxe_5.ffs) in FV2 @ 0xa3ace8; nothing changed
+--ffs: NOTICE - this image already contains a TurboEdge DXE:
+  TurboEdgeDxe in FV2 @ 0xa35ee8 (4706 bytes, sha256[..12] 6249a797b423)
+    parameter block at PE+0x1000:
+      CPU1: core -25 mV, cache 0 mV, SA 0 mV; VCCIN 1800 mV (SVID disable on); uncore untouched
+      ...
+--ffs: overwrite it with my-driver.ffs? [y/N]
+--fit-patch: ALREADY DONE - the 306F2 microcode is absent and no FIT entry refers to it (erased by an earlier run, or never present); FIT untouched
+```
+
+`dellimg` is pure Rust end to end — no C toolchain and no external `lzma` binary — and writes the stock EDK2 stream shape (real unpacked size, no end marker). Compression uses the settings of the hardware-validated pipeline (16 MiB dictionary, lc3/lp0/pb2); every volume it recompresses is decompressed again with an independent decoder and compared before it is written.
+
+## Validation across the 13G line-up
+
+Every BIOS version Dell still offers for the 13G Xeon E5 servers was downloaded from the support site and pushed through the pipeline (SHA-256 checked against the page): **167 versions, 1.0.x to 2.19.0** — R630/R730/R730xd (26), R430/R530/T430 (22), T630 (24), M630/FC630 (24), FC430 (22), C4130 (27), C6320 (22).
+
+**What the driver needs from the firmware** (`dellimg info`, static):
+
+| precondition | versions |
+|---|---|
+| outer firmware volume at 0x310000 with two compressed DXE volumes | 167 / 167 |
+| `CpuMpDxe` present and producing the MP Services protocol the driver waits for | 167 / 167 |
+| `CpuMpDxe` using MSR 0x1AD/0x1AE/0x1AF/0x8B and `PpmInitialize` MSR 0x194/0x1AD/0x1AE/0x1AF — the same register set as the validated image | 167 / 167 |
+| 306F2 patch microcode present, with its FIT entry (15 revisions at 13 offsets) | 167 / 167 |
+| no second 306F2 copy inside the DXE volumes that would defeat the erase | 167 / 167 |
+| room for the 4706-byte driver | 167 / 167 |
+
+**The complete pipeline** (`--nvme 5 --ffs turboedge-dxe.ffs`, 167 / 167): the output re-parses with every checksum intact (`verify` PASS); running the same transforms on the output again is a byte-for-byte no-op with every step reported as already done; and starting from the extracted `payload/*.hdr` instead of the `.exe` gives the identical image. Package reading was checked on the Linux packages too: 19 of them, three per product line, yield exactly the image of their Windows counterpart.
+
+**Where the files land** with the default flags: `NvmExpressDxe_5` goes into volume 1 in 147 versions and into volume 2 in 20 (volume 1 too small); the TurboEdge driver goes into volume 2 — the validated placement — in 144 versions, into volume 1 in 21 (volume 2 nearly full) and into the outer volume in 2 (M630 2.1.5 and 2.18.1, where no compressed volume has room left once the NVMe driver is in).
+
+**Differences from the validated image.** 105 versions use the driver's registers through exactly the same modules as R630 2.19.0. The other 62 differ only in the modules listed here:
+
+* 35 versions (all 1.x, every product line): `PerformanceControlDxe` also references the ratio registers 0x1AD/0x1AE/0x1AF. Whether it runs before or after the driver, and whether it undoes the unlock, was not examined.
+* 9 versions (2.0.1 – 2.4.2): `DellHiiSetup` references the uncore register 0x620 — only relevant with a driver built with an uncore window.
+* 1 version (FC430 2.16.0): `PchSpiSmm` references 0x194.
+* The rest is the opposite direction — modules that reference fewer of these registers than in 2.19.0 (`DellBdsDxe` in 57 versions, `DapcSmm` in 46).
+
+The register references are a static fingerprint (the MSR index as an immediate next to a `wrmsr`/`rdmsr` in the same module), not a trace of what runs; and nothing in this section is a hardware test. For a first flash stay with 2.19.0 on an R630/R730/R730xd or R430, the images closest to the validated one.
 
 ## Safety notes
 
