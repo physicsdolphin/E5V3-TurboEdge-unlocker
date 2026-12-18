@@ -11,6 +11,8 @@ license = "MIT OR Apache-2.0"
 description = "Dell PowerEdge 13G BIOS image pipeline: extract from the official package, insert NvmExpressDxe variants and driver FFS files, erase the 306F2 microcode and repair the FIT; also packs PE drivers into FFS containers"
 
 [dependencies]
+# TECF parameter block format (shared with the driver; std build, no deps)
+turboedge-core = { path = "../../src/turboedge-core" }
 # Encoder: pure-Rust bit-exact port of the 7-Zip LZMA SDK (no build script,
 # no dependencies, no unsafe). Emits the stock EDK2 stream shape.
 lzma-sdk-rs = "0.2301.1"
@@ -18,6 +20,8 @@ lzma-sdk-rs = "0.2301.1"
 lzma-rs = "0.3"
 sha2 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# Linux DUP (.BIN): the tar.gz appended after the script's archive marker
+flate2 = "1"
 
 [profile.release]
 opt-level = 3

@@ -97,9 +97,11 @@ dependencies = [
 name = "dellimg"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "lzma-rs",
  "lzma-sdk-rs",
  "sha2",
+ "turboedge-core",
  "zip",
 ]
 
@@ -138,6 +140,7 @@ checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
+ "zlib-rs",
 ]
 
 [[package]]
@@ -257,6 +260,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "turboedge-core"
+version = "0.1.0"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -288,6 +295,12 @@ dependencies = [
  "memchr",
  "zopfli",
 ]
+
+[[package]]
+name = "zlib-rs"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zopfli"
