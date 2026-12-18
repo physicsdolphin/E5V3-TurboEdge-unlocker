@@ -21,15 +21,16 @@ Haswell-EP ships with an on-die base microcode ROM; the BIOS also loads a patch 
 ## Quick start
 
 ```bash
-# unit tests (host)
-cargo test -p turboedge-core
+# unit tests (host) — alias for `cargo test -p turboedge-core`
+cargo xt
 
-# build the driver (baked config; defaults = validated R630 preset)
-cd crates/turboedge-dxe && cargo build --release
+# build the UEFI front-ends (root aliases; see .cargo/config.toml)
+cargo uefi          # both front-ends
+cargo dxe           # or each separately
+cargo efi
 
-# custom baked config for the driver
-TURBOEDGE_CORE_MV=-30 TURBOEDGE_UNCORE_MIN=12 TURBOEDGE_UNCORE_MAX=33 \
-  cargo build --release
+# custom baked config for the driver (defaults = validated R630 preset)
+TURBOEDGE_CORE_MV=-30 TURBOEDGE_UNCORE_MIN=12 TURBOEDGE_UNCORE_MAX=33 cargo dxe
 
 # one-shot build assembles dist/:
 #   turboedge-dxe.ffs  <- the artifact you insert into a BIOS image

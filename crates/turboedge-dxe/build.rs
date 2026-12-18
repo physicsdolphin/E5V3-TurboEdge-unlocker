@@ -41,6 +41,13 @@ fn checked_opt(key: &str, lo: i64, hi: i64) -> String {
 }
 
 fn main() {
+    // PE header settings a flash volume dispatch needs (per-crate, so plain
+    // `cargo build --release --target x86_64-unknown-uefi` works from the
+    // workspace root; the application default subsystem is 10, the driver's
+    // must be EFI_BOOT_SERVICE_DRIVER).
+    println!("cargo::rustc-link-arg=/subsystem:efi_boot_service_driver");
+    println!("cargo::rustc-link-arg=/entry:efi_main");
+
     println!("cargo::rerun-if-env-changed=TURBOEDGE_CORE_MV");
     println!("cargo::rerun-if-env-changed=TURBOEDGE_CACHE_MV");
     println!("cargo::rerun-if-env-changed=TURBOEDGE_SA_MV");

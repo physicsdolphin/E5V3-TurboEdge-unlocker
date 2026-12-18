@@ -1,0 +1,7 @@
+[alias]
+# UEFI front-ends (explicit target + package; run from the repo root)
+efi = "build --release -p turboedge-efi --target x86_64-unknown-uefi"
+dxe = "build --release -p turboedge-dxe --target x86_64-unknown-uefi"
+uefi = "build --release --target x86_64-unknown-uefi"
+# host-side tests
+xt = "test -p turboedge-core"

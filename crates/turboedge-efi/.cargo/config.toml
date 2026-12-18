@@ -1,9 +1,0 @@
-[build]
-target = "x86_64-unknown-uefi"
-
-[target.x86_64-unknown-uefi]
-rustflags = [
-    "-C", "link-args=/subsystem:efi_application",
-    "-C", "link-args=/entry:efi_main",
-    "-C", "panic=abort",
-]

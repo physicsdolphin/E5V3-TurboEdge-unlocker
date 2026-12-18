@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """One-shot build: compile both UEFI front-ends, pack the FFS, assemble dist/.
 
-Why this exists (and why plain `cargo build --release` at the workspace root
-is not enough): each front-end crate carries its own .cargo/config.toml with
-the UEFI target and the subsystem/entry link flags, so cargo must run inside
-each crate directory. This script also converts the compiled PE driver into
-the FFS firmware-file container flash volumes dispatch (the step ser8989's
-ecosystem knows as "the .ffs file").
+Thin convenience over plain cargo (equivalent to `cargo uefi` from the
+root, see .cargo/config.toml aliases): builds both UEFI front-ends, converts
+the PE driver into the FFS firmware-file container flash volumes dispatch
+(the step ser8989's ecosystem knows as "the .ffs file"), assembles dist/.
 
 Produces:
   dist/turboedge-dxe.ffs   <- the artifact you insert into a BIOS image
@@ -86,10 +84,9 @@ def sha(p):
 def main():
     DIST.mkdir(exist_ok=True)
 
-    # cargo must run inside each crate dir (per-crate .cargo/config.toml
-    # carries the target + subsystem/entry link flags)
-    run(["cargo", "build", "--release"], ROOT / "crates" / "turboedge-dxe")
-    run(["cargo", "build", "--release"], ROOT / "crates" / "turboedge-efi")
+    # One root-level cargo invocation builds both front-ends (subsystem/entry
+    # link flags come from each crate's build.rs). Equivalent to `cargo uefi`.
+    run(["cargo", "build", "--release", "--target", "x86_64-unknown-uefi"], ROOT)
 
     uefi = ROOT / "target" / "x86_64-unknown-uefi" / "release"
     dxe_pe = uefi / "turboedge-dxe.efi"
