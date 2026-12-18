@@ -1,15 +1,15 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/turboedge-core",
-    "crates/turboedge-dxe",
-    "crates/turboedge-efi",
+    "src/turboedge-core",
+    "src/turboedge-dxe",
+    "src/turboedge-efi",
 ]
 # turboedge-dxe / turboedge-efi are x86_64-unknown-uefi binaries and cannot
 # build for the host triple; plain `cargo build` / `cargo test` therefore only
 # covers the host library. Build the UEFI images with `cargo uefi`
 # (see .cargo/config.toml aliases).
-default-members = ["crates/turboedge-core"]
+default-members = ["src/turboedge-core"]
 
 [workspace.package]
 version = "0.1.0"

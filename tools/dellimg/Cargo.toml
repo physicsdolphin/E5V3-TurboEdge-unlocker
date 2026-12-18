@@ -1,0 +1,25 @@
+[workspace]
+# Detached from the root workspace on purpose (nv-uefi-unlocker tools style):
+# ships on its own cadence with its own target dir. Build with:
+#   cargo build --release --manifest-path tools/dellimg/Cargo.toml
+
+[package]
+name = "dellimg"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Dell PowerEdge 13G BIOS image pipeline: extract from the official package, insert NvmExpressDxe variants and driver FFS files, erase the 306F2 microcode and repair the FIT; also packs PE drivers into FFS containers"
+
+[dependencies]
+# Encoder: pure-Rust bit-exact port of the 7-Zip LZMA SDK (no build script,
+# no dependencies, no unsafe). Emits the stock EDK2 stream shape.
+lzma-sdk-rs = "0.2301.1"
+# Decoder only (an independent implementation; doubles as the round-trip check).
+lzma-rs = "0.3"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

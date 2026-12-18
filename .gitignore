@@ -1,6 +1,7 @@
 /target
 *.efi
 *.ffs
+!tools/nvmexpressdxe/*.ffs
 *.bin
 *.rom
 *.idb
@@ -8,3 +9,4 @@
 __pycache__/
 *.pyc
 work/
+tools/*/target/
