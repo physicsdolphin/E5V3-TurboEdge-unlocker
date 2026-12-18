@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/turboedge-core",
+    "crates/turboedge-dxe",
+    "crates/turboedge-efi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/YLW-DORM/E5V3-TurboEdge-unlocker"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

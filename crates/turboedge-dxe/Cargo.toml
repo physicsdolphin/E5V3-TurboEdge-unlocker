@@ -1,0 +1,12 @@
+[package]
+name = "turboedge-dxe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TurboEdge UEFI DXE boot-service driver (FFS payload): dual-socket FIVR/turbo unlock, no ConOut by design"
+
+[dependencies]
+turboedge-core = { path = "../turboedge-core", default-features = false }
+
+[profile.dev]
+panic = "abort"

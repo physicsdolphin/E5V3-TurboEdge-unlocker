@@ -1,0 +1,12 @@
+[package]
+name = "turboedge-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Haswell-EP (306F2) FIVR/OC-mailbox protocol library: encodings, MSR plans, precondition checks"
+
+[dependencies]
+
+[features]
+default = ["std"]
+std = []
