@@ -45,6 +45,8 @@ Dell 支持站上 13G Xeon E5 服务器仍在列的每个 BIOS 版本都下载�
 
 ## 12G/11G 产品线验证（EFI 兼容层，200 版本）
 
+这一代 BIOS 原生不认识 NVMe 硬盘：插入 `NvmExpressDxe` 后，12G/11G 机器即可原生从 PCIe 接口上的任意 NVMe 硬盘（PCIe 转接卡、U.2 背板均可）启动操作系统，无需引导链上的任何额外软件。
+
 Dell 12G（Rx20，8 MiB 镜像）和 11G（Rx10，4 MiB 镜像）PowerEdge 的 BIOS 是带 UEFI 兼容层的老式固件：一个 `EFIL` 容器装着 `Efildr64` 加载模块加四个 `0x40` 字节描述符——裸 `EfiLdr` PE、压缩的 DxeIpl 与 DxeCore PE、以及压缩的 `DXEMain` DXE 卷（12G：LZMA-alone；11G：Tiano/EFI 5-bit Huffman）。`dellimg` 把 `NvmExpressDxe`（或驱动 FFS）插入该 DXE 卷的自由空间起点，把改后的卷重压缩回原描述符槽（新流必须不大于旧流；剩余填 `0xFF`），只改描述符里的存储大小字段，并保持 EFIL 总大小、`Efildr64` 模块大小和最后 `0x20000` 字节 boot block 不变。`--hdr-out` 把改后镜像写回原 `$RBU` 包装；其 Dell 签名不再有效，请刷裸镜像（编程器/SPI），别指望厂商升级流程接受 `.hdr`。
 
 **覆盖**：Dell 列出的 14 个 12G 产品（**151 个版本**，1.0.4–2.9.0；R720xd 与 R720 共用包，XC720xd 无独立 BIOS 条目）和 8 个 11G 产品（**49 个版本**，1.0.5–6.6.0；PE VRTX 用 M520/M620/M820 刀片包）：**200 个包、123 个唯一镜像，200/200 含带一个 `DXEMain` DXE 卷的 EFIL 层。** 该集合中不存在无 UEFI 层的纯 legacy 镜像。
