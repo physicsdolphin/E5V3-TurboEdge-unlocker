@@ -2,126 +2,115 @@
 
 # E5V3-TurboEdge-unlocker
 
-**🚀 The first publicly available turbo-unlock patch for Dell PowerEdge servers** (all-core unlock/undervolt for PowerEdge × Xeon E5 v3 — no public solution existed before)
+**First publicly available Turbo Unlock solution for Dell PowerEdge servers running Intel Xeon E5 v3 processors** — all-core turbo unlock, FIVR/SVID undervolt and uncore tuning for Intel Xeon E5 v3 (Haswell-EP, CPUID 306F2/F3/F4 — production plus ES/QS steppings) on Dell PowerEdge 13G servers. No publicly available Dell PowerEdge Xeon E5 v3 Turbo Unlock implementation existed before.
 
-**All-core turbo unlock, FIVR/SVID undervolt and uncore tuning for Intel Xeon E5 v3 (Haswell-EP, CPUID 306F2/F3/F4 — production plus ES/QS steppings) on Dell PowerEdge 13G servers — R430 / T430 / R630 / T630 / M630 / FC430 / FC630 / C4130 / C6320 and their siblings.**
+Supported systems: R430 / R530 / T430, R630 / R730 / R730xd, T630, M630 / FC630, FC430, C4130, C6320 and their 13G siblings. **The unlock/undervolt is 13G + E5 v3 only**; Xeon E5 v4 (Broadwell-EP, CPUID 406F1) is not supported (the driver checks CPUID and refuses to execute). The 12G (Rx20) and 11G (Rx10) images do not get the unlock — `dellimg` only inserts `NvmExpressDxe` into them (legacy BIOS with the EFIL UEFI compatibility layer, nothing overclocking-related). Compatible non-Dell X99 platforms use a separate PEI-based path (`turboedge-pei`, IA32, targeting 32-bit PEI cores).
 
-Scope: **the unlock/undervolt is 13G + E5 v3 only**. The 12G (Rx20) and 11G (Rx10) images do not get the unlock — `dellimg` only inserts `NvmExpressDxe` into them (legacy BIOS with the EFIL UEFI compatibility layer, nothing overclocking-related).
-
-A clean-room Rust rewrite of the closed-source `ser8989` DXETurboHack driver (S3TurboTool) — extended with new features and compatibility handling for the entire Dell PowerEdge line-up: the same hardware sequence (every mailbox payload matched against hardware-validated builds), **up to 8 independently parameterized sockets** (one driver for 2-way / 4-way / 8-way boards — it enumerates the packages present at boot), per-core-count turbo ratios, plus a pure-Rust image pipeline covering every 13G/12G/11G BIOS. Working principles, validation details and safety notes in [docs/faq.md](docs/faq.md); the ser8989 reverse-engineering report in [docs/ser8989-re.md](docs/ser8989-re.md).
+A clean-room Rust rewrite of the closed-source `ser8989` DXETurboHack driver (S3TurboTool) — extended with new features and compatibility handling for the entire Dell PowerEdge line-up: the same hardware sequence (every mailbox payload matched against hardware-validated builds), **up to 8 independently parameterized sockets** (one driver for 2-way / 4-way / 8-way boards — it enumerates the packages present at boot), per-core-count turbo ratios, plus a pure-Rust image pipeline covering every 13G/12G/11G BIOS. For non-Dell boards there is also `turboedge-pei` (a clean-room rewrite of ser8989's `S3TurboHack`) that re-applies the parameters on every boot, S3 resume included. Mechanisms (with a glossary of UEFI, DXE, PEI, FIT, FIVR, SVID, OC mailbox, MSR and the other acronyms): [docs/architecture.md](docs/architecture.md); experimental evidence: [docs/validation.md](docs/validation.md); full reverse-engineering report: [docs/ser8989-re.md](docs/ser8989-re.md).
 
 <img width="1280" height="720" alt="image" src="https://github.com/user-attachments/assets/d44d6384-b958-4654-99ba-ec8c49384078" />
 
-## Status
+## Capabilities
 
-* **Hardware-verified**: R730 (dual E5-2643 v3, BIOS 2.19.0) — the ser8989-lineage patched driver and this project's `turboedge-dxe` driver were validated on the same machine in sequence; the Rust driver's per-core-count turbo bins (CPU1 37/37/36/36/35/35, CPU2 34/34/33/33/32/32), per-socket SVID disable + fixed VCCIN, per-socket uncore windows and a core offset were all confirmed from the OS. R720 (12G): the NVMe insertion image was flashed and is running.
-* **Structurally verified**: the full pipeline passes on **167 / 167** 13G BIOS versions and **200 / 200** 12G/11G BIOS versions (byte-checked against golden images).
-* **Not verified**: hardware other than the machines above; the multi-socket enumeration of 4-/8-way boards (the v7 parameter block is structurally tested; 2-socket behavior is unchanged from the previous release); the `turboedge-pei` PEIM (build, FFS container and parameter pipeline verified; real-machine S3-resume validation awaits reports from X99 / non-Dell owners); the list of versions that differ statically from the validated image is in [docs/faq.md](docs/faq.md).
+* **All-core turbo unlock**: replicate the fused single-core maximum ratio across every active-core-count bin, or request a specific all-core/ring ratio and per-core-count `bins` (1C–18C).
+* **FIVR/SVID voltage control**: Core, Cache and SA voltage offsets; fixed VCCIN; per-socket SVID-telemetry ("FIVR bug") disable bit; per-socket OC lock.
+* **Uncore tuning**: per-socket uncore (ring/cache domain) ratio window (MSR 0x620).
+* **Multi-socket support**: one driver/core library for up to 8 sockets (2-way / 4-way / 8-way boards); the `TECF` v7 parameter block has 8 socket slots, programmed per package present at boot.
+* **Runtime tooling**: the `turboedge.efi` UEFI Shell application for runtime tuning and per-socket diagnostics from a USB stick.
+* **Pure-Rust BIOS image pipeline `dellimg`**: read official packages / `.hdr` / raw images, insert `NvmExpressDxe` / driver FFS files, erase the Haswell-EP-family microcode and repair the FIT, optionally rename the POST banner `PowerEdge` → `TurboEdge`, and run `bake`/`tune`/`pack`/`pack-pei`/`params`/`info`/`verify`.
+* **12G/11G NVMe boot**: insert `NvmExpressDxe` into the EFIL UEFI compatibility layer of these legacy BIOSes to boot natively from PCIe NVMe drives.
+* **Non-Dell X99 platforms**: the separately delivered `turboedge-pei.ffs` (IA32 PEIM) re-applies the parameters in the PEI phase on every boot, S3 resume included; it is outside the Dell image pipeline and is injected manually into the PEI volume.
+* **Reproducible builds**: identical sources give identical bytes; SHA-256 of the default builds in [docs/getting-started.md](docs/getting-started.md).
 
-## What is in the box
+## Compatibility matrix
 
-| component | what it is |
+| Platform | Function |
 |---|---|
-| `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, the `TECF` parameter-block format — 24 unit tests aligned to hardware-validated builds |
+| Dell PowerEdge 13G + Xeon E5 v3 | Turbo Unlock, FIVR/SVID voltage control, uncore tuning (NVMe driver insertion via `dellimg --nvme` is also available) |
+| Dell PowerEdge 12G | NVMe boot support only |
+| Dell PowerEdge 11G | NVMe boot support only |
+| Compatible non-Dell X99 platforms | Separate PEI-based implementation (`turboedge-pei`, IA32, for 32-bit PEI cores) |
+| Xeon E5 v4 | Not supported for Turbo Unlock; CPUID checks reject execution |
+
+Scope notes:
+
+* 13G models include R430 / R530 / T430, R630 / R730 / R730xd, T630, M630 / FC630, FC430, C4130, C6320 and siblings; the unlock/undervolt is 13G + E5 v3 only (CPUID 306F2/F3/F4).
+* The 12G/11G NVMe functionality is unrelated to the Turbo Unlock mechanism; **it does not mean Turbo Unlock works on those machines**.
+* The non-Dell PEI module is a separate delivery path: IA32, targeting compatible 32-bit PEI cores; real-machine S3-resume validation remains outstanding.
+* Xeon E5 v4 is not supported for Turbo Unlock; it can be used for emergency boot recovery on 13G (see [Important safety information](#important-safety-information)).
+
+## Hardware validation status
+
+The evidence levels are strictly distinct and must not be conflated:
+
+| Evidence type | Scope | Result / what was verified | What it does not mean |
+|---|---|---|---|
+| Real hardware validation | Dell R730 (dual E5-2643 v3, BIOS 2.19.0); Dell R720 (12G) | Two driver campaigns; per-core-count turbo bins, per-socket SVID disable + fixed VCCIN, independent per-socket uncore windows and a core voltage offset were all confirmed from the OS; the R720 NVMe insertion image was flashed and is running | Other models and BIOS versions are not hardware-verified by this |
+| 13G firmware pipeline validation | 167 BIOS versions across the 13G product lines | Static firmware analysis, image transformation, integrity verification and golden-image byte checks, **167 / 167** passed | **Does not mean 167 physical machines were tested** |
+| 11G/12G firmware pipeline validation | 200 BIOS packages / 123 unique images across the 11G/12G product lines | NVMe driver insertion and structural integrity verification, **200 / 200** passed | **Does not mean Turbo Unlock works on these machines** |
+| Unit and structural verification | 27 `turboedge-core` unit tests, 30 `dellimg` unit tests, `TECF` v7 structural tests, PEI build / FFS / parameter pipeline | Static and unit-level checks, recorded separately from hardware validation | Does not establish real-machine behavior or S3 resume |
+
+Hardware details:
+
+* **R730 hardware validation**: dual E5-2643 v3, BIOS 2.19.0 — the ser8989-lineage patched driver and this project's `turboedge-dxe` driver were validated on the same machine in sequence; the Rust driver's per-core-count turbo bins (CPU1 37/37/36/36/35/35, CPU2 34/34/33/33/32/32), per-socket SVID disable + fixed VCCIN, per-socket uncore windows (one pinned at 30, the other 10..35 and still downclocking at idle) and a core voltage offset were all confirmed from the OS.
+* **R720 (12G)**: the NVMe insertion image was flashed and is running.
+* **Not verified**: hardware other than the machines above; the multi-socket enumeration of 4-/8-way boards (the v7 parameter block is structurally tested; 2-socket behavior is unchanged from the previous release); the `turboedge-pei` PEIM (build, FFS container and parameter pipeline verified; real-machine S3-resume validation awaits reports from X99 / non-Dell owners); the list of versions that differ statically from the validated image is in [docs/validation.md](docs/validation.md).
+
+## Important safety information
+
+**Flashing carries a brick risk.** The modified BIOS cannot pass Dell's firmware validation and the vendor online update process will not accept it: the board must be removed, the BIOS chip located on its back (SOP-16 package) and flashed offline with an SPI programmer (CH341A + clip). Run `dellimg verify` on every image before flashing and keep a backup of the original image.
+
+### Permanent vs volatile changes
+
+* **Permanent change (the only one)**: erasing the Haswell-EP-family microcode (306F2 production plus 306F3/F4 ES/QS steppings) and repairing the FIT. This is a permanent modification to the BIOS image; restoring the official image reverses it. The 406F1 (Broadwell) patch is left untouched.
+* **Volatile changes**: FIVR voltage offsets (cleared on reset) and related runtime configuration; OC lock remains set until reset (once locked, a runtime tuner can no longer program ratios/voltage — reboot and retry).
+* The FIVR "bug" (SVID telemetry disable) only engages at VCCIN = 1800 mV; other VCCIN values take effect only after a **full power-off**, not a warm reboot.
+
+### Recovery paths (three, independent mechanisms)
+
+1. **E5 v4 emergency boot recovery (established 13G mechanism)**: the modified 13G BIOS removes only the Haswell-EP microcode family (CPUID 306F2/F3/F4) and preserves the Broadwell microcode family, including CPUID 406F1. The TurboEdge driver checks CPUID before executing the unlock sequence, so an E5 v4 processor does not execute the Haswell-EP unlock path. Installing a supported E5 v4 processor lets the system boot under the modified firmware; the system can then be used to restore the official BIOS image or reconfigure the modification. This mechanism is scoped to the documented 13G implementation and is not a generic solution for arbitrary motherboard or firmware failures.
+2. **Dell 13G iDRAC official BIOS recovery**: the official BIOS recovery path through iDRAC (out-of-band management) is available on Dell PowerEdge 13G. The fact that a modified BIOS image fails Dell's normal firmware signature validation does not imply that iDRAC's official BIOS recovery mechanism is unavailable; iDRAC only accepts the official image and can be used to reflash the latest official BIOS as a brick-recovery path. Do not confuse "a modified image cannot pass the normal firmware update validation" with "iDRAC official recovery is unavailable".
+3. **SPI programmer recovery**: reflash the original image backup offline with an SPI programmer (disassemble, SOP-16 BIOS chip, CH341A + clip). This is independent of both paths above.
+
+## Getting started
+
+Choose your entry point:
+
+* **Dell 13G user (default validated preset)**: start with [docs/getting-started.md](docs/getting-started.md) and follow the sequence: identify model/CPU/BIOS, back up, modify the image, run `dellimg verify`, flash and verify.
+* **Custom driver parameters / building from source**: see the "build or obtain the driver artifact" chapter of [docs/getting-started.md](docs/getting-started.md) and the complete [docs/dellimg.md](docs/dellimg.md) parameter reference (Chinese).
+* **NVMe boot only (12G/11G, or 13G with only the NVMe driver inserted)**: see the NVMe flow in [docs/getting-started.md](docs/getting-started.md); no unlock/undervolt is involved.
+* **Non-Dell X99 user (needs the PEI module)**: see the non-Dell board flow in [docs/getting-started.md](docs/getting-started.md) and the PEI module architecture in [docs/architecture.md](docs/architecture.md).
+* **Want the mechanisms, validation evidence or full reverse engineering**: see [docs/architecture.md](docs/architecture.md), [docs/validation.md](docs/validation.md) and [docs/ser8989-re.md](docs/ser8989-re.md) respectively.
+
+**Before doing anything, read [Important safety information](#important-safety-information) and the destructive-operation and recovery notes in [docs/getting-started.md](docs/getting-started.md).**
+
+## Documentation index
+
+| Document | Contents |
+|---|---|
+| [docs/getting-started.md](docs/getting-started.md) (Chinese) | Sequential end-user guide: identify model/CPU/BIOS, modification and recovery paths, backup, build or obtain the driver artifact, modify the image, `dellimg verify`, flash, first boot and OS-side verification, troubleshooting and recovery; covers default config, custom build, NVMe-only and non-Dell X99 PEI users |
+| [docs/architecture.md](docs/architecture.md) (Chinese) | Technical architecture from concept to implementation to register level: Haswell-EP Turbo Unlock background, microcode and FIT, OC Mailbox, FIVR voltage control, VCCIN/SVID, Turbo Ratio programming, uncore control, OC_LOCK, UEFI boot process, DXE driver, PEI module, multi-socket programming, parameter-block design, runtime behavior and reset semantics |
+| [docs/validation.md](docs/validation.md) (Chinese) | Verification and experimental evidence: evidence classification, hardware validation machines, R730 experiments, ser8989 lineage comparison, Rust driver validation, 13G 167-version / 12G·11G 200-version structural validation, static firmware reference analysis, golden-image SHA-256, idempotence and reproducibility, compression algorithms and firmware layout, known unverified cases and limitations |
+| [docs/faq.md](docs/faq.md) (Chinese) | Question-oriented FAQ: mechanisms, compatibility, recovery, v4 emergency boot, iDRAC recovery, DXE vs PEI, VCCIN/SVID, OC lock and more |
+| [docs/dellimg.md](docs/dellimg.md) (Chinese) | Complete `dellimg` reference: commands, image transforms, volume placement and refill rules, driver parameters (`bake`/`tune`), `TURBOEDGE_*` environment variables and defaults, parameter-block versions, typical workflows |
+| [docs/ser8989-re.md](docs/ser8989-re.md) | Complete reverse-engineering report of ser8989 DXETurboHack (the specification this project implements), plus the S3TurboHack PEI module analysis (§10) and the 16-bit RAWTurboHack blob analysis (§11) |
+| [docs/rawturbohack-recon.asm](docs/rawturbohack-recon.asm) | Annotated reconstructed assembly listing of the 118-byte 16-bit RAWTurboHack blob (assembles byte-identically to the original) |
+| [tools/nvmexpressdxe/README.md](tools/nvmexpressdxe/README.md) | `NvmExpressDxe` variants, sizes, use cases, SHA-256 and provenance |
+
+Chinese is the primary documentation language; `docs/ser8989-re.md` is an English reverse-engineering report; `README.en.md` is structurally aligned with the Chinese README.
+
+## Development overview
+
+| Component | What it is |
+|---|---|
+| `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, the `TECF` parameter-block format — 27 unit tests aligned to hardware-validated builds |
 | `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Up to 8 independently parameterized sockets, **no ConOut by design**, MP-Services-only DEPEX |
 | `src/turboedge-pei` | UEFI PEI module (**IA32** PEIM, aimed at non-Dell boards with 32-bit PEI cores): re-applies the parameters on every boot, S3 resume included — the piece that closes the gap where a DXE driver is never dispatched after waking from sleep (the fix discussed in [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9); a clean-room rewrite of ser8989's `S3TurboHack`, analysis in [docs/ser8989-re.md](docs/ser8989-re.md) §10) |
 | `src/turboedge-efi` | UEFI Shell application: runtime tuning and per-socket diagnostics from a USB stick |
-| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official packages, insert `NvmExpressDxe` / driver FFS files, erase the 306F2 microcode and repair the FIT, `bake` (with `--pei`)/`tune`/`verify` — 30 unit tests |
+| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official packages, extract images, insert `NvmExpressDxe` / driver FFS files, erase the 306F2/F3/F4 microcodes and repair the FIT, `bake` (with `--pei`)/`tune`/`pack`/`pack-pei`/`params`/`info`/`verify` — 30 unit tests |
 | `tools/nvmexpressdxe` | `NvmExpressDxe` driver variants selectable through `dellimg --nvme` ([provenance](tools/nvmexpressdxe/README.md)) |
 
-## Quick start
-
-```bash
-# host-side unit tests: 24 in turboedge-core, 30 in dellimg
-cargo xt
-cargo test --manifest-path tools/dellimg/Cargo.toml
-
-# build the UEFI front-ends (aliases in .cargo/config.toml); reproducible builds
-cargo uefi          # target/x86_64-unknown-uefi/release/turboedge-dxe.efi + turboedge-efi.efi
-rustup target add i686-unknown-uefi
-cargo pei           # target/i686-unknown-uefi/release/turboedge-pei.efi (IA32 PEIM, see "Non-Dell boards")
-# build the image tool; one command compiles the driver with the given parameters and wraps it
-cargo build --release --manifest-path tools/dellimg/Cargo.toml
-d=tools/dellimg/target/release/dellimg            # add .exe on Windows
-$d bake dist/turboedge-dxe.ffs                    # defaults = the validated R630 preset
-$d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33 beep low
-$d bake --pei dist/turboedge-pei.ffs              # same parameters in the PEIM; for UEFITool on non-Dell boards
-
-# official Dell package -> patched image -> verify (the firmware never leaves your machine)
-$d BIOS_KM6P8_WN64_2.19.0.EXE --ffs dist/turboedge-dxe.ffs --out r630.bin                   # R630 / R730 / R730xd
-$d BIOS_PVDNH_WN64_2.19.0.EXE --nvme 5 --ffs dist/turboedge-dxe.ffs --ffs-fv 1 --out r430.bin   # R430 / R530 / T430
-$d verify r630.bin r430.bin
-```
-
-The default build in `dist/` (identical sources give identical bytes; a driver built with other parameters differs in exactly its parameter block and 8 bytes of timestamp):
-
-| file | sha256 |
-|---|---|
-| `turboedge-dxe.efi` | `17dc94f2551c58c22944ee6d1f25506a83c4d239e5a9e4ab0cc0ca06dab7b439` |
-| `turboedge-dxe.ffs` | `8958a3998be45ede4c17d111390a29e6743a480ac39ac6e31ac7756365f04814` |
-| `turboedge.efi` | `8ba6a6eb515ac2f959dfd15e7c994fe12ef29982bc7aa0e9cdc8eab6556c3e8a` |
-| `turboedge-pei.efi` | `e71d5fe3b0398a200ea5ace7280bd9af8d1581d7d648b37433d34d3c9fa95234` |
-| `turboedge-pei.ffs` | `ce13a37b9c86f87f13b5741905c24f8046f94715adb4e523551176c72befc384` |
-
-### Driver parameters
-
-The driver has no command line: its configuration is a 336-byte parameter block (`TECF` v7, checksummed, 8 socket slots) read back at boot; a damaged block makes it a no-op. Old v6 dual-socket drivers (96-byte block) are still supported and displayed by `tune`/`params`. Two equivalent ways to get a parameterized FFS:
-
-```bash
-$d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33          # compile with parameters
-$d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...       # rewrite the block, no compiler
-```
-
-`tune` changes the block and its checksum only — everything else is byte-identical to `bake`. `dellimg params <file>` prints the parameters a driver/image currently carries.
-
-| parameter | meaning |
-|---|---|
-| `core`, `cache`, `sa` `<mV>` | FIVR voltage offsets, −1000…1000 (0 = leave alone) |
-| `vccin` `<mV\|none>` | fixed VCCIN, 1000…2500 |
-| `svid` `[1\|2]` `on\|off` | the SVID-telemetry "FIVR bug" bit, one per socket; rides on that socket's VCCIN command — `svid on` gives a socket without a VCCIN the validated 1800 mV unless its `vccin` is named |
-| `uncore` `<min> <max>\|none` | uncore ratio window, 8…63 (MSR 0x620); the hardware clamps what it does not like |
-| `cpu2`…`cpu8` `same\|off\|custom` | each socket: same as the first (default) / untouched / its own values — for 4-way R930 and 8-way EX boards |
-| `core2`…`core8`, `cache2`…, `sa2`…, `vccin2`…, `uncore2`… | each socket's own values (implies that socket's `custom`) |
-| `ratio` `[1..8]` `<n\|none>` | all-core ratio to request instead of the fused single-core maximum (8…120); no socket number = the fused maximum (the ser8989-style unlock) |
-| `ring` `[1..8]` `<n\|none>` | cache-domain ratio request (8…120), same default |
-| `bins` `[1..8]` `<list\|none>` | per-active-core-count ratios, 1C through 18C: 1..=18 comma-separated values (e.g. `bins 36,35,34,32`), trailing bins inherit the last value, 0 = default; written to the 18 lanes of MSR 0x1AD/0x1AE/0x1AF |
-| `turbo` `[1..8]` `on\|off` | the all-core unlock, one switch per socket |
-| `lock` `[1..8]` `on\|off` | lock the overrides once programmed (MSR 0x194 bit 20), one switch per socket |
-| `beep` `off\|low\|med\|high` | one confirmation tone |
-
-A knob without a socket number applies to socket 1, and every socket not addressed individually mirrors it (`cpu2..cpu8` default to `same`); unlisted knobs keep their value; anything out of range is refused. The same parameters exist as environment variables for `cargo dxe` (`TURBOEDGE_*`; `dellimg params` prints the exact set).
-
-### `dellimg`
-
-| argument | effect |
-|---|---|
-| `<package.exe \| .BIN \| .hdr \| image.bin> --out <file>` | read the BIOS image out of the official Dell package / its `payload/*.hdr` / a raw image — recognised by content; without a transform the output is the extracted image |
-| `--nvme 5\|4\|small\|min` | insert that `NvmExpressDxe` variant; any `NvmExpressDxe` already in the image is removed first |
-| `--nvme-fv <N>` / `--ffs-fv <N>` | volumes receiving `--nvme` / `--ffs` (13G: compressed DXE volumes 1/2 + outer FV 0; 12G/11G: the embedded DXE volume 1) |
-| `--ffs <path>` | insert a driver FFS; an existing TurboEdge DXE is listed with its parameters and replaced after a prompt |
-| `--fit-patch` | 13G: erase the Haswell-EP-family microcodes (306F2/F3/F4) + repair the FIT (implied by `--ffs`) |
-| `--brand` / `--no-brand` | the POST banner's model line changes `PowerEdge` to `TurboEdge` — same length, in place, **on by default** (see [docs/faq.md](docs/faq.md)) |
-| `--hdr-out <path>` | also write the `$RBU` `.hdr` wrapper (Dell's signature becomes invalid; flash the raw image) |
-| `--yes` | answer the overwrite prompt with yes (for scripts) |
-| `bake` / `tune` / `pack` / `pack-pei` / `params` / `info` / `verify` | see above and `dellimg --help`; `--ffs` refuses a PEIM (Dell images need none) |
-
-### Non-Dell boards (the PEI module)
-
-`turboedge-pei.ffs` is independent of the Dell image pipeline — it is the second artifact, for **hand-modded non-Dell boards** (X99 workstations and the like): the DXE driver is dispatched on normal boots only, so after waking from S3 the machine is locked again; a PEIM runs in the PEI phase, which the resume path cannot skip. This is the approach discussed and validated in [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) (upstream shipped S3TurboTool's PEI module via UEFITool), and the single-socket "inject one PEI module only" flow of miyconst's guide.
-
-* **Injection**: open the BIOS with UEFITool, insert `turboedge-pei.ffs` into the PEI volume (Insert after any PEIM); if the PEI volume has no room, `PchS3Peim` can be replaced as is (our module carries **its own GUID** and does not depend on the replaced slot; replacing does remove the platform's real PCH S3 module, so prefer inserting). Coexists cleanly with `turboedge-dxe.ffs`: PEI runs first and the DXE driver skips itself once it sees the OC lock set.
-* **Prerequisite**: the same as any X99 unlock mod — remove the 306F2 microcode with mmtool; without it the module politely refuses (a safe no-op) via its precondition checks.
-* **Single/multi socket**: boards exposing the PI-spec MP-services PPI (`EE16160A-…`) get per-package programming with the same capability as the DXE driver; boards with only the AMI-variant PPI get a BSP-only pass on the first socket — exactly the ceiling of ser8989's own PEI module, and the DXE driver covers the rest on normal boots.
-* **Dell does not need it**: Dell PowerEdge has no S3 (on an R730, `powercfg /a` reports every sleep state unsupported by the firmware), and `dellimg --ffs` therefore refuses a PEIM outright.
-* **Notes**: an IA32 PEIM is silently skipped by a 64-bit PEI core (X99-era AMI firmwares are almost all 32-bit PEI); with both artifacts injected, bake the PEI one with `beep off` so one beep does not become two. Real-machine S3 validation awaits community reports (see Status).
-
-An image that already went through `dellimg` can be fed back in for the next step, in any order; steps done one at a time give the same image as one run. A transform already in effect is reported (`ALREADY DONE`) and leaves the image alone, and an image never ends up with two TurboEdge drivers. Principles, compression streams and reproducibility: [docs/faq.md](docs/faq.md).
-
-## Documentation
-
-* [docs/faq.md](docs/faq.md) — working principles (microcode patches and the OC mailbox), the validation machines and both hardware campaigns, the 13G (167 versions) and 12G/11G (200 versions) structural-validation details, compression streams and reproducibility, safety notes
-* [docs/dellimg.md](docs/dellimg.md) — the complete dellimg reference: commands, image transforms, driver parameters (bake/tune), `TURBOEDGE_*` environment variables, defaults and typical workflows (Chinese)
-* [docs/ser8989-re.md](docs/ser8989-re.md) — the complete reverse-engineering report of the ser8989 DXETurboHack driver and its S3TurboHack PEI module (§10; the specification this project implements)
+Build/test aliases (`cargo xt`, `cargo test --manifest-path tools/dellimg/Cargo.toml`, `cargo uefi`, `cargo pei`, `cargo build --release --manifest-path tools/dellimg/Cargo.toml`), the complete build procedure, default artifact SHA-256 table, parameter examples and `TURBOEDGE_*` environment variables are documented in chapter 7 of [docs/getting-started.md](docs/getting-started.md) and in [docs/dellimg.md](docs/dellimg.md) (both Chinese).
 
 ## Credits
 

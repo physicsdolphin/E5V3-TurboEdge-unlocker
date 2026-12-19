@@ -1,0 +1,434 @@
+# 快速入门：从识别硬件到刷写与恢复
+
+[中文](../README.md) | [English](../README.en.md)
+
+本指南面向想实际使用本项目的读者，按顺序覆盖：识别机型 / CPU / BIOS、理解修改与恢复路径、备份原始固件、构建或获取驱动产物、修改 BIOS 镜像、运行 `dellimg verify`、刷写、首次启动与 OS 侧验证、以及排障与恢复。
+
+**先读安全信息：** 刷写修改过的 BIOS 有变砖风险。开始前请先阅读 [README 的重要安全信息](../README.md#重要安全信息) 与本文第 5 章（修改与恢复路径）、第 6 章（备份）。本文中的命令均取自项目现有文档；不要自行改变参数语义或在未理解后果的情况下执行破坏性操作。
+
+> 需要深入了解原理或术语（UEFI、DXE、PEI、FIT、FIVR、SVID、OC mailbox、MSR、FFS、FV、DEPEX 等）时，请参阅 [architecture.md](architecture.md)；验证数据与证据分级见 [validation.md](validation.md)；完整命令行参考见 [dellimg.md](dellimg.md)。
+
+## 1. 开始之前
+
+### 1.1 先确认你属于哪一类用户
+
+| 你的情况 | 适用功能 | 阅读路径 |
+|---|---|---|
+| Dell PowerEdge 13G + Xeon E5 v3，想使用默认验证预设 | Turbo Unlock、FIVR/SVID 降压、uncore 调节 | 按本指南第 2–11 章顺序执行；默认使用 `dist/turboedge-dxe.ffs`（R630 基线预设） |
+| Dell 13G + E5 v3，想自定义参数或从源码构建 | 同上，自定义驱动参数 | 第 7 章自定义 `bake`/`tune`，其余章节相同；参数全表见 [dellimg.md](dellimg.md) |
+| 只想让 12G/11G（或 13G）支持从 NVMe 启动 | 12G/11G：仅 `NvmExpressDxe` 插入；**不涉及解锁/降压** | 第 2–6、8–11 章的 NVMe 流程；跳过 `--ffs`、`--fit-patch` 与解锁参数 |
+| 兼容的非 Dell X99 主板（32 位 PEI core），需要 S3 唤醒后保持参数 | 独立 PEI 模块 `turboedge-pei.ffs`（IA32） | 第 7 章的 PEI 构建、第 8.3 节非 Dell 主板流程、第 12 章相关条目；不属于 Dell 镜像管线 |
+
+**不支持的范围：**
+
+* **Xeon E5 v4**（Broadwell-EP，CPUID 406F1）不支持 Turbo Unlock/降压；驱动检查 CPUID 后会拒绝执行。E5 v4 可用于 13G 的应急启动恢复（第 5 章与第 12 章）。
+* **12G/11G** 只支持 NVMe 启动相关功能；其 BIOS 镜像不被用于 Turbo Unlock/降压，NVMe 功能与超频机制无关。
+* **非 Dell 主板**：不做 Dell 镜像插入路径；`turboedge-pei.ffs` 需用 UEFITool 手动注入 PEI 卷，真机 S3-resume 验证尚未完成。
+
+### 1.2 需要的工具与材料
+
+* 从 support.dell.com 下载的**官方** Dell BIOS 升级包（`.exe` / `.BIN`）或 `.hdr` / 芯片读出镜像；固件始终留在你的机器上处理（`dellimg` 是本地工具）。
+* `dellimg` 可执行文件（本地构建，见第 7 章）以及对应驱动产物 `turboedge-dxe.ffs`（非 Dell PEI 路径另需 `turboedge-pei.ffs`）。
+* 13G 刷写所需的 **SPI 编程器**（如 CH341A + 夹具）以及拆机工具（修改过的 BIOS 无法通过正常固件更新流程刷入；见第 5、10 章）。
+* 用于保存原始镜像备份的独立存储介质。
+* 如果从源码构建：Rust 工具链（`cargo` / `rustup`）；构建 PEI 模块另需执行 `rustup target add i686-unknown-uefi`。
+
+### 1.3 总工作流
+
+```text
+官方 Dell 升级包 (.exe/.BIN) / payload/*.hdr / 芯片读出镜像
+        │   dellimg <input> --out <out.bin> [transforms...]
+        ▼
+   提取 4/8/16 MiB BIOS 镜像
+        │   13G + E5 v3：--ffs 注入 turboedge-dxe.ffs（隐含 --fit-patch）
+        │   12G/11G：--nvme 4（仅 NVMe 启动）
+        ▼
+   变换后的裸镜像 ── dellimg verify <out.bin> ──> PASS
+        │
+        ▼
+   SPI 编程器离线刷写裸镜像（先完成第 5、6 章的安全与备份步骤）
+```
+
+## 2. 识别服务器型号与代际
+
+Dell PowerEdge 的 BIOS 与机型代际强相关；**解锁/降压只适用于 13G + E5 v3**。
+
+| 代际 | 项目中的定位 | 示例 / 说明 |
+|---|---|---|
+| **13G**（Rx30 / 同门机型） | Turbo Unlock、FIVR/SVID 降压、uncore 调节；也可用 `dellimg --nvme` 插入 NVMe 驱动 | R430 / R530 / T430、R630 / R730 / R730xd、T630、M630 / FC630、FC430、C4130、C6320 及同门机型。KM6P8 固件为 R630/R730/R730xd 共用（真机验证机自报型号 R730） |
+| **12G**（Rx20） | 仅 NVMe 启动支持（`NvmExpressDxe` 插入）；**不参与解锁/降压** | 老式 BIOS + EFIL UEFI 兼容层。验证覆盖包含 R720/R720xd（R720xd 与 R720 共用包）、R620/T620、R420/R320/R520 等；XC720xd 无独立 BIOS 条目 |
+| **11G**（Rx10） | 仅 NVMe 启动支持；**不参与解锁/降压** | 老式 BIOS + EFIL UEFI 兼容层。验证覆盖含 8 个 11G 产品；PE VRTX 使用 M520/M620/M820 刀片包 |
+| **非 Dell X99 平台** | 独立的 PEI 模块路径（`turboedge-pei`，IA32） | 面向兼容的 32 位 PEI core 的非 Dell 主板；不属于 Dell `dellimg` 镜像管线 |
+
+识别方法：
+
+* 查看机箱型号标签、BIOS 启动画面或系统管理界面中的型号 / 服务标签。
+* 注意共享固件包：KM6P8 为 R630 / R730 / R730xd 共用；R720xd 与 R720 共用包；R620/T620 2.9.0 等共享镜像。请以 Dell 支持站为你机器列出的产品与 BIOS 包为准。
+* 若 BIOS 启动横幅型号行显示 `TurboEdge` 而不是 `PowerEdge`，说明该镜像已经使用了默认开启的 `--brand` 变换（`--no-brand` 可保持原样）。
+
+## 3. 识别 CPU 与 CPUID
+
+本项目通过 CPUID 判断处理器是否受支持：
+
+| 处理器 | CPUID（CPUID leaf 1 的 EAX） | 支持状态 |
+|---|---|---|
+| Intel Xeon E5 v3（Haswell-EP）量产步进 | `306F2` | 支持 Turbo Unlock/降压/uncore |
+| Intel Xeon E5 v3（Haswell-EP）ES/QS 步进 | `306F3` / `306F4` | 支持（门槛与 freecableguy/v3x4 一致，三项均放行） |
+| Intel Xeon E5 v4（Broadwell-EP） | `406F1` | **不支持** Turbo Unlock/降压；驱动检查 CPUID 后礼貌拒绝 |
+
+检查方法：在 BIOS 系统信息、操作系统或 CPU 识别工具中确认处理器型号为 **E5-… v3**，并核对其 CPUID 为 `306F2`、`306F3` 或 `306F4`。只要不是这三个 Haswell-EP CPUID（例如 E5 v4 的 `406F1`），不要尝试解锁/降压。
+
+被擦除的微码是 **Haswell-EP 家族**（306F2/F3/F4）；Broadwell（406F1）微码原样保留——这正是 E5 v4 在修改过的 13G 固件下可以启动当应急恢复 CPU 的原因，而不是因为 v4 支持解锁。
+
+## 4. 检查 BIOS 兼容性
+
+### 4.1 获取官方包
+
+从 support.dell.com 下载对应机型的官方 BIOS 升级包，并保留原始文件。验证用的 13G 官方包在 Dell 支持站下载后 SHA-256 与官网核对一致；请使用官方包作为修改输入，不要使用来源不明的第三方修改镜像作为基线。
+
+`dellimg` 按**内容**而不是扩展名识别输入：官方 Windows `.exe` 安装包、Linux `.BIN`（带 tar.gz 的 shell 脚本）、`payload/*.hdr`、带 `$RBU` 包装的 `.BIN`、裸 4/8/16 MiB 镜像均可；没有变换时输出就是提取出的镜像。
+
+### 4.2 13G + E5 v3 的固件前条件
+
+`dellimg info` 的静态检查在 13G 产品线 167 个 BIOS 版本上全部通过（**167 / 167**）：
+
+| 前条件 | 13G 产品线结果 |
+|---|---|
+| 0x310000 处的外层固件卷带两个压缩 DXE 卷 | 167 / 167 |
+| `CpuMpDxe` 在场并产生驱动等待的 MP Services 协议 | 167 / 167 |
+| `CpuMpDxe` 使用 MSR 0x1AD/0x1AE/0x1AF/0x8B、`PpmInitialize` 使用 MSR 0x194/0x1AD/0x1AE/0x1AF——与验证镜像相同的寄存器组 | 167 / 167 |
+| 306F2 补丁微码在场且带 FIT 表项（13 个偏移上的 15 个修订版） | 167 / 167 |
+| DXE 卷内不存在会躲过擦除的第二份 306F2 | 167 / 167 |
+| 放得下 4706 字节的驱动 | 167 / 167 |
+
+**第一次刷写建议：** 使用与验证镜像最接近的版本——R630 / R730 / R730xd 或 R430 的 **2.19.0**（对应官方包如 `BIOS_KM6P8_WN64_2.19.0.EXE`、`BIOS_PVDNH_WN64_2.19.0.EXE`）。
+
+### 4.3 与验证镜像的静态差异
+
+13G 的 167 个版本中，105 个与 R630 2.19.0 用完全相同的模块引用驱动所用的寄存器；其余 62 个仅在部分模块的寄存器引用上不同（例如 35 个 1.x 版本的 `PerformanceControlDxe` 也引用 0x1AD/0x1AE/0x1AF，运行先后与是否撤销解锁未做考察；9 个 2.0.1–2.4.2 版本 `DellHiiSetup` 引用 0x620 等）。这些是静态指纹（同一模块内 `wrmsr`/`rdmsr` 附近的 MSR 立即数），**不是运行追踪，也不属于硬件测试**。完整清单与数字见 [validation.md](validation.md) 第 8 节。首次刷写优先使用上面的 2.19.0 版本。
+
+### 4.4 12G/11G 的 BIOS
+
+12G（Rx20，8 MiB 镜像）和 11G（Rx10，4 MiB 镜像）的 BIOS 是带 UEFI 兼容层的旧式固件，原生不认识 NVMe 硬盘。Dell 列出的 14 个 12G 产品（151 个版本，1.0.4–2.9.0）和 8 个 11G 产品（49 个版本，1.0.5–6.6.0）共 **200 个包、123 个唯一镜像**，200/200 含带一个 `DXEMain` DXE 卷的 EFIL 层；该集合中不存在无 UEFI 层的纯 legacy 镜像。插入 `NvmExpressDxe` 后可原生从 PCIe 接口上的任意 NVMe 硬盘（PCIe 转接卡、U.2 背板均可）启动操作系统，无需引导链上的任何额外软件。12G/11G **不参与解锁/降压**。
+
+## 5. 理解修改与恢复路径
+
+在修改或刷写之前，先理解哪些改动是永久的、哪些是易失的，以及三条相互独立的恢复路径。
+
+### 5.1 永久改动与易失改动
+
+| 改动 | 性质 | 说明 |
+|---|---|---|
+| Haswell-EP 家族微码擦除（306F2 量产 + 306F3/F4 ES/QS）+ FIT 修复 | **永久**（唯一永久 flash 改动） | 由 `dellimg --fit-patch` 完成（13G 上 `--ffs` 隐含此步）。刷回官方镜像即可还原。406F1（Broadwell）补丁不动 |
+| TurboEdge DXE/PEI 驱动与参数块写入镜像 | **永久**（镜像内容） | 驱动在启动时再次按参数块编程；刷回官方镜像即还原 |
+| 12G/11G：`NvmExpressDxe` 插入 | **永久**（镜像内容） | 仅用于 NVMe 启动，与解锁无关；刷回官方镜像即还原 |
+| FIVR 电压偏移、固定 VCCIN、SVID 屏蔽、uncore 窗口、倍频设置 | **易失** | 写入 mailbox/MSR，重启/复位即清零；每次启动由驱动重新应用 |
+| OC lock（MSR 0x194 bit 20） | 复位前保持 | 置位后运行时调参器无法再编程倍频/电压；重启/复位可重试 |
+| POST 横幅改名（`--brand`，默认开启） | 镜像修改 | 等长原位把平台表 `DpiPlatformIdPei` 里型号行的 `PowerEdge` 改为 `TurboEdge`；`--no-brand` 关闭 |
+
+FIVR "bug"（SVID 遥测屏蔽）只在 VCCIN **1800 mV** 时生效；其他 VCCIN 值需要**完全断电**后生效，热重启不行。
+
+### 5.2 三条恢复路径（机理独立，不要混为一谈）
+
+```text
+                      修改过的 13G BIOS 镜像
+                       │
+        ┌──────────────┼────────────────────────┐
+        ▼              ▼                        ▼
+ E5 v4 应急启动   iDRAC 官方 BIOS 恢复      SPI 编程器 + 原始备份
+ (Broadwell 406F1   (13G 官方恢复路径；      (离线重新刷回
+  微码保留 + 驱动     只接受官方镜像)          原始镜像备份)
+  CPUID 检查跳过)
+```
+
+1. **E5 v4 应急启动恢复（已确立的机制）**
+   1. 修改过的 13G BIOS 移除 Haswell-EP 微码家族：CPUID `306F2/F3/F4`。
+   2. Broadwell 微码家族（包括 CPUID `406F1`）保留。
+   3. TurboEdge 驱动在执行解锁序列前检查 CPUID。
+   4. 因此 E5 v4 处理器不会执行 Haswell-EP 解锁路径。
+   5. 装上一颗受支持的 E5 v4 处理器，系统即可在修改过的固件下启动。
+   6. 启动后用它刷回官方 BIOS 镜像，或重新配置修改（例如降低降压参数后重刷）。
+
+   这适用于降压过多导致死机等场景，范围限于本文档描述的 13G 实现；**不是任意主板或固件故障的通用恢复方案**。
+
+2. **Dell 13G 的 iDRAC 官方 BIOS 恢复**
+   Dell PowerEdge 13G 提供通过 iDRAC 带外管理的**官方 BIOS 恢复路径**。修改过的 BIOS 镜像无法通过 Dell 正常固件签名校验，**并不意味着 iDRAC 官方恢复机制不可用**——iDRAC 的校验只认官方镜像，因此可以用 iDRAC 重新刷新最新版官方 BIOS 来恢复/救砖。请区分：
+   * 修改镜像不能通过正常 Dell 固件更新校验（所以厂商在线升级流程不接受修改镜像）；
+   * iDRAC 的官方固件恢复路径（可用，只接受官方镜像）；
+   * SPI 编程器恢复（另一条独立路线，见下）。
+
+3. **SPI 编程器恢复**
+   用原始镜像备份通过 SPI 编程器离线重新刷入：拆下主板，在背面找到 BIOS 芯片（SOP-16 封装），用 CH341A + 夹具离线刷写原始备份。这是与 iDRAC 恢复、E5 v4 应急启动相互独立的第三条路线。
+
+## 6. 备份原始固件
+
+在任何修改或刷写之前：
+
+1. **保留原始官方包与提取出的原始镜像**：不要覆盖原始文件；把备份放到独立存储介质。
+2. **最好保留芯片读出的完整原始镜像**：真机验证中的 R730 镜像即由该机自己的芯片读出构建，保留了 NVRAM 设置。芯片读出文件可直接作为 `dellimg` 输入做增量修改（`dellimg` 按内容识别）：
+   ```bash
+   d=tools/dellimg/target/release/dellimg        # Windows 加 .exe
+   $d R730_CHIP_READOUT.BIN --ffs my.ffs --no-brand --out modded.bin && $d verify modded.bin
+   ```
+   （这只是一个示例：`my.ffs` 换成第 7 章得到的驱动 FFS；`--no-brand` 保留原 POST 横幅。）
+3. **确认备份可读且保存完好**；把原始备份与修改后的镜像分开保存，并记录对应的机型和 BIOS 版本。
+
+> 恢复时 SPI 编程器路线依赖这份原始备份；没有备份不要继续修改。
+
+## 7. 构建或获取驱动产物
+
+驱动本身没有命令行：配置是一个 336 字节参数块（`TECF` v7，带校验和，8 路 slot），开机读回；损坏的块让驱动变成空操作。旧 v6 双路驱动（96 字节块）仍被 `tune`/`params` 支持和显示。
+
+### 7.1 直接使用默认构建（`dist/`）
+
+仓库默认构建对应**真机验证过的 R630 基线预设**。相同源码必得相同字节；带其他参数的驱动恰好只差参数块 + 8 字节时间戳。默认产物的 SHA-256：
+
+| 文件 | sha256 |
+|---|---|
+| `turboedge-dxe.efi` | `610cb25324696e99b7ee646fc5c18072c7587eb5d30abd298ba98b35b553d5be` |
+| `turboedge-dxe.ffs` | `28dc05a1bd7069d029e167fbbab3f4480c1ca4c1f26534436c13186f52e12b74` |
+| `turboedge.efi` | `0d3bb9ee83bec080e9d22de38a1615114941763800c80661d607cf7b3a71c3b8` |
+| `turboedge-pei.efi` | `75ea708521fb7f845133b3a26dc22d4686391088d758b2be053914e5003f7dd1` |
+| `turboedge-pei.ffs` | `457ab9eee1edcf6c776e9d70f88a5674fd8dc7056556c62ef20f41c5e1d138fd` |
+
+拿到产物后可用 SHA-256 核对是否与默认构建一致。
+
+### 7.2 从源码构建
+
+需要 Rust 工具链（`cargo` / `rustup`）。在仓库根目录执行：
+
+```bash
+# 宿主机单元测试：turboedge-core 27 个，dellimg 30 个
+cargo xt
+cargo test --manifest-path tools/dellimg/Cargo.toml
+
+# 构建 UEFI 前端（.cargo/config.toml 里的别名）；构建可复现
+cargo uefi          # target/x86_64-unknown-uefi/release/turboedge-dxe.efi + turboedge-efi.efi
+rustup target add i686-unknown-uefi
+cargo pei           # target/i686-unknown-uefi/release/turboedge-pei.efi（IA32 PEIM，非 Dell 主板用）
+
+# 构建镜像工具
+cargo build --release --manifest-path tools/dellimg/Cargo.toml
+d=tools/dellimg/target/release/dellimg            # Windows 加 .exe
+```
+
+`bake` 构建驱动时使用隔离的 `target/bake` 目录，参数环境永远不会污染共享缓存；相同源码必得相同字节（`/Brepro`）。
+
+### 7.3 带参数构建或改写参数块
+
+驱动（DXE 与 PEI）使用同一套参数语法和默认值，带参 FFS 有两种等价做法：
+
+```bash
+$d bake dist/turboedge-dxe.ffs                    # 默认 = 真机验证过的 R630 预设
+$d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33 beep low
+$d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33
+```
+
+* `bake`：带参数编译 TurboEdge DXE 并包进 FFS（需要仓库源码；产 v7 参数块 / 8 路 slot）。`--repo <dir>` 指定源码仓库位置（默认上溯当前目录）。
+* `tune`：不需要编译器；读模板 FFS，只重写 `TECF` 参数块及其校验和，其余与 `bake` 产出逐字节相同。v7 模板写回 v7（336 字节，8 路）；旧 v6 双路模板（96 字节节区装不下 336）写回 v6 并拒绝 `cpu3`..`cpu8`——8 路参数请 `bake` 新驱动。
+* `dellimg params <file>` 查看任意驱动/镜像当前携带的参数。
+
+常用参数示例（完整参数表、值域与 `TURBOEDGE_*` 环境变量见 [dellimg.md](dellimg.md)）：
+
+```bash
+# 复现验证机配置（逐核心数倍频档位 + 双路独立 uncore + beep）
+$d tune dist/turboedge-dxe.ffs my.ffs -- \
+    bins 37,37,36,36,35,35 bins2 34,34,33,33,32,32 uncore 30 30 uncore2 10 35 beep low
+
+# 4 路 R930 / 8 路板：每路自己的参数（默认全部镜像第 1 路）
+$d tune dist/turboedge-dxe.ffs r930.ffs -- \
+    bins 36,35,34,33,32,31,30,29,28 bins2 34,33,32,31,30 core2 -40 cpu4 off cpu8 custom core8 -20 uncore8 12 33
+
+# 非 Dell X99：PEI 模块（同一套参数；供 UEFITool 注入 PEI 卷）
+$d bake --pei dist/turboedge-pei.ffs
+$d bake --pei dist/turboedge-pei.ffs -- core -50 uncore 12 33
+$d tune dist/turboedge-pei.ffs pei.ffs -- core -50 uncore 12 33
+$d params dist/turboedge-pei.ffs
+```
+
+参数语义规则（详见 [dellimg.md](dellimg.md)）：
+
+* 不带路号的旋钮作用于第 1 路；带路号的旋钮（`core3`、`turbo5`…，路号 2..8）只作用该路并隐含该路 `custom`。
+* 未单独寻址的路**镜像第 1 路**（`cpu2..cpu8` 默认 `same`）；板子上实际在位的路由驱动开机枚举决定——2 路机器上 slot 3..8 自然闲置。
+* 未提到的旋钮保持模板原值（`tune`）或默认值（`bake`）；越界一律拒绝，不做钳制。
+* 同一组参数也是 `cargo dxe` / `cargo pei` / `dellimg bake` 的环境变量 `TURBOEDGE_*`；`dellimg params` 打印确切集合。
+* 默认值（真机验证过的 R630 预设）：`core` = −25 mV，`cache` / `sa` = 0，`vccin` = 1800 mV，`svid` = on，`uncore` / `ratio` / `ring` / `bins` 未设置，`cpu2..cpu8` = same，`turbo` / `lock` = on / on，`beep` = off。
+
+**PEI 产物注意：** PEI 与 DXE 使用相同的参数语法与 `TECF` v7 块格式，但它们是两个独立产物，各自 `bake`/`tune`（FFS 容器与目标不同，参数块不可直接从 DXE 产物搬到 PEI 产物使用）。`bake --pei` 编译 `turboedge-pei`（`i686-unknown-uefi`，需要先 `rustup target add i686-unknown-uefi`）并打包成 PEIM FFS（type `0x06`）；`pack` 包装 DXE 驱动 FFS（type `0x07`，DEPEX 仅 MP Services），`pack-pei` 包装 PEIM FFS（type `0x06`，PEI depex 为两个 MP-services PPI 的 OR）。`tune` 对 PEIM 模板同样适用（类型无关，按 `TECF` 定位）。
+
+## 8. 修改 BIOS 镜像
+
+### 8.1 修改前检查清单
+
+* 已确认机型/代际、CPU 与 CPUID 符合第 2、3 章；
+* 已阅读第 5 章恢复路径；
+* 已完成第 6 章原始固件备份；
+* 已获取或构建驱动产物并确认参数（默认预设或自定义 `tune` 结果）；
+* 已了解修改过的镜像不能通过正常 Dell 固件更新流程，刷写走 SPI 编程器（第 10 章）。
+
+### 8.2 13G + E5 v3 修改流程
+
+```text
+官方 Dell 包 / .hdr / 芯片读出镜像
+        │
+        │  dellimg <input> --out <out.bin> [--nvme N] --ffs <driver.ffs>
+        │      ├─ --fit-patch：擦 306F2/F3/F4 微码并修 FIT（--ffs 在 13G 隐含）
+        │      ├─ --ffs：插入 TurboEdge DXE（默认卷 2；放不下自动尝试其他卷）
+        │      ├─ --nvme N：插入 NvmExpressDxe 变体（已有 NvmExpressDxe 先移除）
+        │      └─ --brand / --no-brand：POST 横幅型号行改名（默认开启）
+        ▼
+   重新压缩 / 修复校验和 / 写回裸镜像
+        │  dellimg verify <out.bin>
+        ▼
+   PASS → 按第 10 章刷写
+```
+
+**R630 / R730 / R730xd（与验证镜像共用 KM6P8 固件）：**
+
+```bash
+$d BIOS_KM6P8_WN64_2.19.0.EXE --ffs dist/turboedge-dxe.ffs --out r630.bin
+```
+
+**R430 / R530 / T430（示例同时插入 NVMe 驱动到卷 1）：**
+
+```bash
+$d BIOS_PVDNH_WN64_2.19.0.EXE --nvme 5 --ffs dist/turboedge-dxe.ffs --ffs-fv 1 --out r430.bin
+```
+
+**R730 同时插入 NVMe 驱动（如需要）：**
+
+```bash
+$d BIOS_KM6P8_WN64_2.19.0.EXE --nvme 5 --ffs dist/turboedge-dxe.ffs --out r730.bin
+```
+
+**使用自定义参数驱动（先 `tune` 再注入）：**
+
+```bash
+$d tune dist/turboedge-dxe.ffs my.ffs -- \
+    bins 37,37,36,36,35,35 bins2 34,34,33,33,32,32 uncore 30 30 uncore2 10 35 beep low
+$d BIOS_KM6P8_WN64_2.19.0.EXE --ffs my.ffs --out r730.bin && $d verify r730.bin
+```
+
+**4 路 R930 / 8 路板（示例；4 路/8 路机多路硬件验证尚未完成，参数块 v7 仅结构级测试）：**
+
+```bash
+$d BIOS_R930_WN64_2.5.2.EXE --ffs r930.ffs --out r930.bin && $d verify r930.bin
+```
+
+**从芯片读出镜像增量修改（保留 NVRAM 设置）：**
+
+```bash
+$d R730_CHIP_READOUT.BIN --ffs my.ffs --no-brand --out modded.bin && $d verify modded.bin
+```
+
+**12G/11G 仅 NVMe 启动（无解锁/降压）：**
+
+```bash
+$d BIOS_XXX_WN64_2.9.0.EXE --nvme 4 --out r720.bin && $d verify r720.bin
+```
+
+（`BIOS_XXX_WN64_2.9.0.EXE` 为占位示例，请替换为对应机型的官方包；12G/11G 使用 `--nvme 4`，13G 默认示例使用 `--nvme 5`。）
+
+**`dellimg` 变换与行为说明：**
+
+* 输入按内容识别：官方 `.exe` / `.BIN` / `payload/*.hdr` / 带 `$RBU` 包装的 `.BIN` / 裸镜像；没有变换时输出 = 提取结果。已处理过的镜像可以再喂回来增量操作（顺序任意、分步与一次执行等价）。
+* `--nvme 5|4|small|min`：插入指定 `NvmExpressDxe` 变体；镜像里已有的任何 `NvmExpressDxe` **先移除**再插入。变体差异见 [tools/nvmexpressdxe/README.md](../tools/nvmexpressdxe/README.md)。
+* `--nvme-fv <N>` / `--ffs-fv <N>`：接收 `--nvme` / `--ffs` 的卷。13G 默认 `--nvme-fv 1`、`--ffs-fv 2`；13G 中 1、2、… 是压缩 DXE 卷，0 是外层 FV；12G/11G EFIL 镜像中 1、… 是内嵌 DXE 卷（通常只有卷 1，`--ffs-fv` 默认 1）。
+* `--ffs <path>`：插入驱动 FFS。镜像里已有 TurboEdge DXE 时，先列出其参数，确认后替换（`--yes` 跳过询问；退出码 `3` 表示已有 TurboEdge DXE 未被替换）。13G 上隐含 `--fit-patch`。`--ffs` 收到 PEIM 会明确拒绝（Dell 镜像不需要 PEI 模块）。
+* `--fit-patch`：13G：擦除 Haswell-EP 家族微码（306F2 量产 + 306F3/F4 ES/QS）+ 修复 FIT 表（仅 13G；`--ffs` 隐含此步）。这是唯一的永久 flash 改动，刷回官方镜像即还原；406F1 补丁不动。
+* `--brand` / `--no-brand`：平台表（`DpiPlatformIdPei`，POST 横幅型号行的字符串来源）里 `PowerEdge` → `TurboEdge`，等长原位覆写，**默认开启**；`--no-brand` 保持原样。其余任何模块的字符串一律不动（包括 PK 证书里的 ASCII "Dell UEFI PK PowerEdge"）。
+* `--hdr-out <path>`：额外写出改后的 `$RBU` `.hdr` 包装（原始头 + 改后镜像 + 原始尾），需要输入本身带 `$RBU` 包装。**Dell 签名失效——请刷裸镜像，别指望厂商升级流程接受 `.hdr`**。
+* `--nvme-dir <dir>`：`NvmExpressDxe` 变体目录（默认自动发现当前目录或可执行文件上溯路径里的 `tools/nvmexpressdxe`）。
+* `--yes`：替换已有 TurboEdge DXE 时不再询问（脚本模式）。
+* `--extract`：显式无变换（等价于省略所有变换），只提取。
+* `bake` / `tune` / `pack` / `pack-pei` / `params` / `info` / `verify`：完整说明与退出码（`0` 成功、`1` 错误、`2` 用法错误、`3` 已有 TurboEdge DXE 未被替换）见 [dellimg.md](dellimg.md)。
+
+**卷放置与回填规则：**
+
+* **13G**：文件进入你指定的卷；该卷放不下时自动尝试下一个有空间的卷（另一个压缩 DXE 卷，再不行外层 FV），并在输出里注明。默认参数下 13G 的实测落位：`NvmExpressDxe_5` 在 147 个版本进卷 1、20 个版本进卷 2（卷 1 太小）；TurboEdge 驱动在 144 个版本进卷 2（验证过的落位）、21 个版本进卷 1（卷 2 几乎满）、2 个版本进外层卷（M630 2.1.5 与 2.18.1，放入 NVMe 驱动后没有压缩卷还有空间）。
+* **12G/11G EFIL**：改后的 DXE 卷必须重压缩回原描述符槽——新压缩流**不得大于**旧流，槽内剩余空间填 `0xFF`；EFIL 总大小、`Efildr64` 模块大小、末尾 `0x20000` 字节 boot block 全部保持不变。实测全系列流余量 0x23ce..0x438a，改后最小自由空间 0x356b0（详见 [validation.md](validation.md)）。
+* **幂等**：重复的变换会被报告（`ALREADY DONE`）而不是重做——相同的 `NvmExpressDxe`、已擦除的 306F2、逐字节相同的 TurboEdge DXE 都让镜像原样通过。镜像里**永远不会**出现两个 TurboEdge DXE。分步做与一次做完产出相同镜像（顺序任意）。
+
+**诊断命令：**
+
+```bash
+$d info r730.bin          # 镜像构成：架构、卷布局、已做变换、驱动参数；不改任何东西
+$d info --tsv r730.bin    # 制表符格式（表头 INFO_TSV_HEADER）便于脚本处理
+$d params r730.bin        # 镜像内 TurboEdge 驱动当前携带的参数
+$d params my.ffs          # 单个驱动 FFS 的参数
+```
+
+### 8.3 非 Dell X99 主板（PEI 模块路径）
+
+`turboedge-pei.ffs` 与 Dell 镜像管线无关，是给**手动改装的非 Dell 主板**（X99 工作站等）准备的第二个产物：DXE 驱动只在正常启动被 dispatch，S3 唤醒后整机回到锁死状态；PEIM 在 PEI 阶段跑，唤醒路径也逃不掉。这是 [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) 讨论并验证过的方案（上游用 S3TurboTool 的 PEI 模块 + UEFITool 注入），也是 miyconst 指南里单路用户「只注一个 PEI 模块」的用法。
+
+1. **前置微码处理**：与 X99 鸡血改板一致——用微码工具（如 mmtool）移除 306F2 微码；否则模块按前条件礼貌拒绝（安全空操作）。
+2. **注入**：用 UEFITool 打开 BIOS，把 `turboedge-pei.ffs` 插入 PEI 卷（Insert after 任意 PEIM）；PEI 卷没有空位时也可以对现有 `PchS3Peim` 做 Replace as is（我们的模块用**自己的 GUID**，不依赖替换位；替换会让平台失去真正的 PCH S3 恢复模块，优先选插入）。
+3. **与 DXE 同装**：与 `turboedge-dxe.ffs` 同装没有冲突——PEI 先跑，DXE 看到 OC lock 已置位会自动跳过。双产物同装时建议 PEI 版设 `beep off`，免得一声变两声。
+4. **单路/多路**：装有 PI 规范 MP-services PPI（`EE16160A-…`）的板子按 package 逐路编程，与 DXE 驱动同能力；只装 AMI 变体 PPI 的板子按 BSP 只编程第一路——这正是 ser8989 PEI 模块的能力上限。需要 DXE 在正常启动补齐其余路时，注意 DXE 的前条件检查在当前 BSP（socket 0 所在 package）上执行：若 PEI 保持默认 `lock on` 并置位了 socket 0 的 OC_LOCK，DXE 会因前条件失败整体跳过、不会补齐其余路；此时将 PEI 版设为 `lock off`（或另行配置），DXE 才能通过前条件并按完整 v7 参数逐路编程。
+5. **Dell 不需要它**：Dell PowerEdge 无 S3（R730 实测 `powercfg /a` 报告 S1/S2/S3/休眠/S0 低电量待机全部“系统固件不支持此待机状态”），因此 Dell 镜像管线不注入 PEI 模块，`dellimg --ffs` 明确拒绝 PEIM。
+6. **注意**：IA32 PEIM 在 64 位 PEI core 的固件上不会被 dispatch（X99 时代 AMI 固件几乎都是 32 位 PEI）。真机 S3 验证尚待社区回报；目前 PEI 的构建、FFS 容器与参数管线已验证，但真机 S3 唤醒尚未验证。
+
+## 9. 运行 `dellimg verify`
+
+**每次刷写前务必对要刷的镜像运行 `dellimg verify`：**
+
+```bash
+$d verify r630.bin r430.bin
+```
+
+`verify` 会重新解析成品镜像，逐项做校验和检查并输出 `PASS` / `FAIL`。只有 `PASS` 才进入刷写；`FAIL` 不要刷。配合 `info` 和 `params` 可确认镜像构成、已做变换与驱动参数：
+
+```bash
+$d info r630.bin
+$d params r630.bin
+```
+
+`verify` 是刷写前检查，不替代第 6 章的原始镜像备份。
+
+## 10. 刷写修改后的固件
+
+> **在开始刷写之前，请再次确认已阅读第 5 章的三条恢复路径并完成第 6 章原始备份、第 9 章 `verify` PASS。** 下面没有把恢复步骤合并成通用流程；请按失败类型选择对应恢复路径。
+
+* **13G**：修改过的 BIOS 无法通过 iDRAC 的固件校验，厂商在线升级流程不会接受它。必须拆下主板，在背面找到 BIOS 芯片（SOP-16 封装），用 SPI 编程器（CH341A + 夹具）离线刷写**裸镜像**（`--out` 的 `.bin` 输出）。不要使用 `--hdr-out` 生成的 `.hdr` 去刷厂商升级流程（其 Dell 签名已失效）。
+* **12G/11G**：同样刷写修改后的**裸镜像**（编程器/SPI）；`--hdr-out` 写出的 `.hdr` 签名不再有效，别指望厂商升级流程接受 `.hdr`。
+* **非 Dell X99（PEI 路径）**：按第 8.3 节用 UEFITool 注入 PEI 卷、微码工具移除 306F2 后得到的修改 BIOS，按该主板/社区的常规 BIOS 刷写方式处理（本指南不另造平台特定的刷写命令）。
+
+## 11. 首次启动与 OS 侧验证
+
+1. **首次启动**：若参数块设置了确认音（`beep low` / `med` / `high`），解锁编程序列成功后会有一声确认音（`off` 为默认静音）。注意双产物（PEI + DXE）同装时建议 PEI 版 `beep off`，避免两声。
+2. **确认 BIOS 修改已生效**：
+   * 默认 `--brand` 开启时，POST 横幅型号行由 `PowerEdge` 显示为 `TurboEdge`（`--no-brand` 则保持原样）；
+   * 系统正常启动，未出现“Loading BIOS Drivers”卡死等异常。
+3. **OS 内确认硬件参数**：
+   * 全核负载下确认各核心倍频/频率符合配置（默认解锁把所有活跃核心数档位设为熔丝单核最大倍频；`bins`/`ratio`/`ring` 按参数生效）；
+   * 如设置了 uncore 窗口，确认 uncore/ring 频率在窗口内（空闲时可降频）；
+   * 用监测工具确认 Core/Cache/SA 电压偏移、VCCIN、SVID 行为；
+   * 真机验证机上的实例：R730 双 E5-2643 v3（BIOS 2.19.0）逐核心数倍频档位 CPU1 37/37/36/36/35/35、CPU2 34/34/33/33/32/32，单路 SVID 屏蔽 + 单路固定 VCCIN，双路独立 uncore 窗口（一路钉死 30，另一路 10..35 仍可闲时降频），以及核心电压偏置，全部在 OS 内确认生效。
+4. **UEFI Shell 运行时工具**：`turboedge.efi`（`dist/turboedge.efi`）可从 U 盘在 UEFI Shell 中做运行时调参与逐路诊断；命令集与参数语法同 `turboedge` Shell 应用（`turboedge` / `turboedge info` / `turboedge apply <params...>` / `turboedge help`），具体参数表见 [dellimg.md](dellimg.md)。
+5. **运行时限制**：
+   * FIVR 偏移是易失的（重启即清零）；OC lock 在复位前保持；锁置位后运行时调参器无法再编程倍频/电压——重启重试。
+   * FIVR "bug"（SVID 遥测屏蔽）只在 VCCIN 1800 mV 时生效；其他 VCCIN 值需要**完全断电**后生效，热重启不行。
+   * 恢复官方镜像会撤销永久固件修改。
+
+## 12. 排障与恢复
+
+| 现象 / 问题 | 原因与处理 |
+|---|---|
+| 修改后的 BIOS 被 iDRAC / 厂商在线升级流程拒绝 | 预期行为：修改镜像无法通过 Dell 正常固件签名校验。13G 必须拆机用 SPI 编程器离线刷写裸镜像；不要刷 `.hdr`（签名失效）。见第 5 章 |
+| 修改镜像的 iDRAC 校验失败，想恢复官方 BIOS | Dell 13G 的 iDRAC **官方 BIOS 恢复**路径可用，iDRAC 校验只认官方镜像，可用它重新刷新最新版官方 BIOS；这与“修改镜像不能通过正常固件更新校验”是两件事。见第 5.2 节 |
+| 刷写中断/失败或刷错导致无法启动 | 两条独立路线：① 用原始镜像备份经 SPI 编程器离线重刷；② 13G 通过 iDRAC 官方 BIOS 恢复刷新官方 BIOS。二者都不是 E5 v4 应急启动；不要混用。见第 5.2 节 |
+| 降压过多导致死机或不稳定 | 应急方案：换上 E5 **v4** CPU 即可正常亮机——被擦除的只是 Haswell-EP 家族（306F2/F3/F4）微码，v4 的 406F1 微码原样保留，注入的驱动检查 CPUID 后在 v4 上直接空操作。亮机后刷回官方镜像，或降低降压参数重刷。见第 5.2 节与 [faq.md](faq.md) |
+| 刷入后没有解锁 / 倍频未变化 | 检查：① CPU 是否为 E5 v3 且 CPUID 为 306F2/F3/F4（v4 会被拒绝）；② 是否使用 `--ffs` 注入驱动（13G 隐含 `--fit-patch` 擦除 Haswell-EP 微码）；③ 前条件检查是否失败（`IA32_BIOS_SIGN_ID` 微码修订不为 0 或 MSR 0x194 bit 20 已置位——OC lock 在复位前保持，需重启）；④ 参数块是否损坏（损坏块让驱动变成空操作；用 `$d params <file>` 检查）；⑤ 参数是否作用于预期路（不带路号作用于第 1 路，其余路默认镜像第 1 路）；⑥ 镜像是否 `verify` PASS 且注入了正确驱动。 |
+| 运行时调参器改倍频无效 | OC lock（MSR 0x194 bit 20）已置位——在复位前保持；重启后再试。FIVR 偏移也会在重启时清零。 |
+| FIVR "bug"（SVID 遥测屏蔽）没生效 | 该位只在 VCCIN = 1800 mV 时生效；其他 VCCIN 值需要完全断电（冷启动）后生效，热重启不行。`svid on` 的路若未指定 `vccin` 会自动配验证过的 1800 mV，除非点名了它的 `vccin`。 |
+| 非 Dell 板 S3 唤醒后解锁丢失 | DXE 驱动只在正常启动被 dispatch，S3 resume 路径不会重新跑 DXE。使用 `turboedge-pei.ffs`（IA32 PEIM）注入 PEI 卷，每次启动（含 resume）重新应用参数。注意 64 位 PEI core 会静默跳过 IA32 PEIM；真机 S3 唤醒验证尚待社区回报。见第 8.3 节与 [faq.md](faq.md) |
+| Dell 机器需要 PEI 模块吗？ | 不需要。Dell PowerEdge 不支持 S3（R730 实测 `powercfg /a` 全部睡眠状态“系统固件不支持此待机状态”）；`dellimg --ffs` 会拒绝 PEIM。 |
+| `dellimg --ffs` 拒绝 PEI 模块 | 预期行为：PEIM 属于主板 PEI 卷，用 UEFITool 手动注入非 Dell 主板；Dell 镜像不需要它。 |
+| `tune` 拒绝 `cpu3`..`cpu8` | 模板是旧 v6 双路块（96 字节，2 路），物理节区装不下 336 字节 v7；用 `bake` 生成新的 v7 驱动（8 路 slot）。旧 v6 驱动在 2 路机上的行为与新版一致。 |
+| 13G 镜像里驱动/NVMe 被放进“非默认卷” | 正常：指定的卷放不下时会自动尝试其他有空间的卷（另一个压缩 DXE 卷，再不行外层 FV）并在输出里注明。实测落位见第 8.2 节与 [validation.md](validation.md) |
+| 想确认某 BIOS 版本是否存在静态差异 | 见 [validation.md](validation.md) 第 8 节：105 个版本与 R630 2.19.0 寄存器引用相同；其余 62 个的模块差异逐项列出。静态指纹不是运行追踪，也不属于硬件测试；首次刷写优先用 R630/R730/R730xd 或 R430 的 2.19.0 |
+| 4 路 / 8 路机是否已验证 | 参数块 v7 与 8 路 slot 已结构级测试；2 路机行为与旧版完全一致；4 路/8 路机的多路枚举真机验证尚未完成。见 [validation.md](validation.md) 第 12 节 |
+| 我的硬件/BIOS 版本不在验证列表 | 除 R730（双 E5-2643 v3，BIOS 2.19.0）与 R720（12G，NVMe 插入镜像）及上述结构验证范围外的硬件均未真机验证；先查阅 [validation.md](validation.md) 与 [faq.md](faq.md) |
+
+更多问题（为什么需要移除微码、DXE 与 PEI 区别、VCCIN 与 SVID 关系、OC_LOCK 语义、为什么 12G/11G 只支持 NVMe 等）见 [faq.md](faq.md)；机制细节见 [architecture.md](architecture.md)；完整验证数据与已知限制见 [validation.md](validation.md)。

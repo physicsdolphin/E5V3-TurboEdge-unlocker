@@ -1,80 +1,233 @@
-# 常见问题与原理（FAQ）
+# 常见问题（FAQ）
 
 [中文](../README.md) | [English](../README.en.md)
 
-## 工作原理：微码补丁与 OC mailbox
+本页以问答形式回答使用与理解本项目时最常见的问题。每个回答先给出直接结论，再给必要的技术细节；更深入的机制见 [architecture.md](architecture.md)，完整验证数据见 [validation.md](validation.md)，操作步骤见 [getting-started.md](getting-started.md)，命令行参考见 [dellimg.md](dellimg.md)，逆向报告见 [ser8989-re.md](ser8989-re.md)。
 
-Haswell-EP 内置基础微码 ROM；BIOS 还会从 flash 加载一份补丁（306F2），它——除其他作用外——堵住了超频 mailbox 的口子。若 306F2 补丁不在 flash/FIT 里，CPU 跑基础 ROM 微码（`IA32_BIOS_SIGN_ID` 读到 0），OC mailbox（MSR 0x150）接受电压/倍频命令，且 MSR 0x194 bit 20（OC lock）未被固件置位。驱动从 mailbox 读每路的最大倍频，编程 Core/Cache/SA 电压偏移、固定 VCCIN（± SVID 遥测 "FIVR bug" 位）、uncore 倍频窗口（MSR 0x620），把最大倍频复制进 MSR 0x1AD/0x1AE 并在 0x1AF 置激活信号量，然后按配置决定是否设 OC lock。除微码删除外一切皆易失、重启即清零；Haswell-EP 家族微码（306F2 量产 + 306F3/F4 ES/QS 步进）删除是唯一的永久 flash 改动，刷回官方镜像即可还原。
+## 机制与兼容性
 
-参数块（`TECF` v7）带 8 路 slot：驱动开机经 MP Services 枚举在位 package 逐路编程（每路单独检查 OC lock）；2 路机器只有前两路在位，slot 3..8 自然闲置，行为与旧版双路驱动完全一致。
+### TurboEdge 实际上改变了什么？
 
+**一句话：** 它在修改过的 Dell PowerEdge 13G BIOS 中擦除 Haswell-EP 微码补丁、注入一个在启动时编程 OC mailbox/MSR 的驱动，使 E5 v3 可以全核解锁、FIVR/SVID 降压与 uncore 调节；另外提供 12G/11G 的 NVMe 启动支持和非 Dell 主板的 PEI 模块。
 
-## 验证机器
+具体改动分两层：
 
-真机验证在**同一台机器**上先后完成两轮（KM6P8 固件为 R630/R730/R730xd 共用，机器自报型号 R730）：
+* **镜像层（持久）**：13G 上 `dellimg --ffs` 注入 `turboedge-dxe.ffs` 并隐含 `--fit-patch`（擦除 Haswell-EP 家族微码 306F2/F3/F4 并修复 FIT，406F1 保留）；可选 `--nvme` 插入 NVMe 驱动；`--brand`（默认开）把 POST 横幅型号行的 `PowerEdge` 改成 `TurboEdge`。刷回官方镜像即还原。
+* **运行时层（易失）**：驱动每次启动从 `TECF` 参数块读取配置，通过 OC mailbox（MSR 0x150）与 MSR 设置 Core/Cache/SA 电压偏移、固定 VCCIN、SVID 遥测屏蔽、uncore 窗口、Turbo 倍频 MSR，并可选置 OC_LOCK。FIVR 偏移等在复位时清零；详见 [architecture.md](architecture.md) 第 3–8、14 节。
 
-1. **ser8989 血统**：二进制补丁的闭源 `ser8989` 驱动——解锁时序的原始真机验证，以及 Dell 特有发现（过早 dispatch、ConOut 卡死、仅 MP Services 的 DEPEX），完整分析见 [ser8989-re.md](ser8989-re.md)。
-2. **本项目 Rust 驱动**：双 E5-2643 v3（BIOS 2.19.0，镜像由该机自己的芯片读出构建，NVRAM 设置保留）——逐核心数倍频档位（CPU1 37/37/36/36/35/35，CPU2 34/34/33/33/32/32）、单路 SVID 屏蔽 + 单路固定 VCCIN、双路独立 uncore 窗口（一路钉死 30，另一路 10..35 仍可闲时降频）、核心电压偏置，全部在 OS 内确认生效。
+### 为什么 Xeon E5 v3 默认 Turbo 倍频受限？
 
-另有 R720（12G，EFIL 兼容层）的 `NvmExpressDxe` 插入镜像实机刷写运行。
+**一句话：** Xeon 的熔丝只定义了一个按活跃核心数递减的 Turbo 倍频表，且服务器 BIOS 加载的微码补丁封堵了超频 mailbox。
 
-## 13G 产品线验证（167 版本）
+Haswell-EP 在熔丝里定义单核最大倍频与多核较低档位。没有解锁时，CPU 在所有核心满载时只能运行较低的多核倍频；BIOS 加载的微码补丁（如 306F2）使 OC mailbox 不接受超频写入，并可能由固件设置 OC lock。解锁的原理是让 CPU 运行基础微码 ROM（`IA32_BIOS_SIGN_ID` 读到 0）从而开放 OC mailbox，再把熔丝单核最大倍频请求到全部核心档位（或按 `bins` 逐档指定）。详见 [architecture.md](architecture.md) 第 1、2、6 节。
 
-Dell 支持站上 13G Xeon E5 服务器仍在列的每个 BIOS 版本都下载并跑过管线（SHA-256 与官网核对）：**167 个版本，1.0.x 到 2.19.0**——R630/R730/R730xd（26）、R430/R530/T430（22）、T630（24）、M630/FC630（24）、FC430（22）、C4130（27）、C6320（22）。
+### 为什么必须移除 Haswell-EP 微码？
 
-**驱动对固件的要求**（`dellimg info`，静态）：
+**一句话：** 因为 306F2（以及 ES/QS 的 306F3/F4）微码补丁会堵住超频 mailbox；不移除它，驱动的前条件检查会让它安全空操作，不会进行解锁编程。
 
-| 前条件 | 版本 |
-|---|---|
-| 0x310000 处的外层固件卷带两个压缩 DXE 卷 | 167 / 167 |
-| `CpuMpDxe` 在场并产生驱动等待的 MP Services 协议 | 167 / 167 |
-| `CpuMpDxe` 使用 MSR 0x1AD/0x1AE/0x1AF/0x8B、`PpmInitialize` 使用 MSR 0x194/0x1AD/0x1AE/0x1AF——与验证镜像相同的寄存器组 | 167 / 167 |
-| 306F2 补丁微码在场且带 FIT 表项（13 个偏移上的 15 个修订版） | 167 / 167 |
-| DXE 卷内不存在会躲过擦除的第二份 306F2 | 167 / 167 |
-| 放得下 4706 字节的驱动 | 167 / 167 |
+Haswell-EP 内置基础微码 ROM；BIOS 还会从 flash 加载补丁微码。若 Haswell-EP 家族补丁仍在 flash/FIT 中，OC mailbox 不接受电压/倍频命令。`dellimg --fit-patch` 擦除整个 Haswell-EP 家族（306F2 量产 + 306F3/F4 ES/QS），删除其 FIT 表项并修复 FIT 表——只擦 306F2 不够，否则 ES/QS 芯片还会加载 306F3/F4 补丁。这是唯一的永久 flash 改动，刷回官方镜像即可还原；406F1（Broadwell）补丁保留不动。驱动在编程前会检查 CPUID ∈ {306F2, 306F3, 306F4}、`IA32_BIOS_SIGN_ID`（MSR 0x8B）高 32 位为 0、MSR 0x194 bit20 为 0。详见 [architecture.md](architecture.md) 第 2 节与 [ser8989-re.md](ser8989-re.md) §5、§7。
 
-**完整管线**（`--nvme 5 --ffs turboedge-dxe.ffs`，167 / 167）：输出重新解析时所有校验和完好（`verify` PASS）；对输出重跑同样变换是逐字节空操作且每步都报告已做过；从提取的 `payload/*.hdr` 出发与从 `.exe` 出发得到相同镜像。Linux 包的读取也验证过：其中 19 个（每产品线 3 个）与 Windows 包产出完全相同的镜像。
+### 修改在重启后仍然生效吗？
 
-**默认参数下文件的落位**：`NvmExpressDxe_5` 在 147 个版本进卷 1，20 个版本进卷 2（卷 1 太小）；TurboEdge 驱动在 144 个版本进卷 2——即验证过的落位——21 个版本进卷 1（卷 2 几乎满），2 个版本进外层卷（M630 2.1.5 与 2.18.1，放入 NVMe 驱动后没有压缩卷还有空间）。
+**一句话：** 分两部分：微码擦除是永久的；FIVR 电压偏移等运行时设置是易失的，重启清零后由驱动/PEIM 重新应用。
 
-**与验证镜像的差异。** 105 个版本与 R630 2.19.0 用完全相同的模块引用驱动所用的寄存器。其余 62 个仅在下述模块上有差异：
+* **永久**：Haswell-EP 家族微码擦除 + FIT 修复（唯一永久 flash 改动），以及镜像里的驱动/NVMe 驱动/参数块/品牌名；刷回官方镜像即还原。
+* **易失**：FIVR 偏移（重启即清零）、固定 VCCIN、SVID 屏蔽、uncore 窗口、Turbo 倍频设置；每次启动由 `turboedge-dxe`（正常启动）或 `turboedge-pei`（每次启动，含 S3 resume）按参数块重新应用。
+* **复位前保持**：OC lock（MSR 0x194 bit 20）在同一 boot 会话内保持置位，直到复位；置位后运行时调参器无法再编程倍频/电压，重启重试。
+* FIVR "bug"（SVID 遥测屏蔽）只在 VCCIN 1800 mV 时生效；其他 VCCIN 值需要完全断电后生效，热重启不行。
 
-* 35 个版本（全部 1.x，覆盖每条产品线）：`PerformanceControlDxe` 也引用倍频寄存器 0x1AD/0x1AE/0x1AF。它跑在驱动之前还是之后、是否会撤销解锁，未做考察。
-* 9 个版本（2.0.1 – 2.4.2）：`DellHiiSetup` 引用 uncore 寄存器 0x620——只在构建了 uncore 窗口的驱动时相关。
-* 1 个版本（FC430 2.16.0）：`PchSpiSmm` 引用 0x194。
-* 其余是反方向——比 2.19.0 引用更少这些寄存器的模块（57 个版本的 `DellBdsDxe`、46 个版本的 `DapcSmm`）。
+详见 [architecture.md](architecture.md) 第 8、14 节。
 
-寄存器引用是静态指纹（同一模块里 `wrmsr`/`rdmsr` 旁边的 MSR 立即数），不是运行追踪；本节内容不属于硬件测试。第一次刷请用 R630/R730/R730xd 或 R430 的 2.19.0——与验证镜像最接近的版本。
+### 为什么电压偏移可以复位，而 OC_LOCK 要保持到复位？
 
-## 12G/11G 产品线验证（EFI 兼容层，200 版本）
+**一句话：** 两者都在复位时清除；区别是 OC_LOCK 在**复位前**持续阻断重写，而 FIVR 偏移是易失状态、复位时清零但本身不构成锁。
 
-这一代 BIOS 原生不认识 NVMe 硬盘：插入 `NvmExpressDxe` 后，12G/11G 机器即可原生从 PCIe 接口上的任意 NVMe 硬盘（PCIe 转接卡、U.2 背板均可）启动操作系统，无需引导链上的任何额外软件。
+FIVR 偏移写入 FIVR 状态，重启/复位即清零；OC_LOCK 是 `MSR 0x194`（`MSR_FLEX_RATIO`）bit 20，置位后在当前 boot 会话内保持（sticky），并阻断后续的倍频/电压邮箱重编程。因此：在没有复位的情况下用运行时调参器改参数会因锁而失败；重启后锁和易失偏移一起清零，驱动/PEIM 在下次启动按 `TECF` 参数块重新应用。详见 [architecture.md](architecture.md) 第 8、14 节。
 
-Dell 12G（Rx20，8 MiB 镜像）和 11G（Rx10，4 MiB 镜像）PowerEdge 的 BIOS 是带 UEFI 兼容层的老式固件：一个 `EFIL` 容器装着 `Efildr64` 加载模块加四个 `0x40` 字节描述符——裸 `EfiLdr` PE、压缩的 DxeIpl 与 DxeCore PE、以及压缩的 `DXEMain` DXE 卷（12G：LZMA-alone；11G：Tiano/EFI 5-bit Huffman）。`dellimg` 把 `NvmExpressDxe`（或驱动 FFS）插入该 DXE 卷的自由空间起点，把改后的卷重压缩回原描述符槽（新流必须不大于旧流；剩余填 `0xFF`），只改描述符里的存储大小字段，并保持 EFIL 总大小、`Efildr64` 模块大小和最后 `0x20000` 字节 boot block 不变。`--hdr-out` 把改后镜像写回原 `$RBU` 包装；其 Dell 签名不再有效，请刷裸镜像（编程器/SPI），别指望厂商升级流程接受 `.hdr`。
+### VCCIN 和 SVID 是什么关系？
 
-**覆盖**：Dell 列出的 14 个 12G 产品（**151 个版本**，1.0.4–2.9.0；R720xd 与 R720 共用包，XC720xd 无独立 BIOS 条目）和 8 个 11G 产品（**49 个版本**，1.0.5–6.6.0；PE VRTX 用 M520/M620/M820 刀片包）：**200 个包、123 个唯一镜像，200/200 含带一个 `DXEMain` DXE 卷的 EFIL 层。** 该集合中不存在无 UEFI 层的纯 legacy 镜像。
+**一句话：** SVID 遥测屏蔽位（"FIVR bug" 位）挂在固定 VCCIN 的命令（cmd 0x13）载荷上；没有 VCCIN 命令就没有可挂载的载荷。
 
-| 系列 | 版本 | 唯一镜像 | EFIL + DXEMain | `--nvme 4` OK + 校验 raw/.hdr | 流余量（旧 − 新） | 改后最小自由空间 |
-|---|---:|---:|---:|---:|---:|---:|
-| 12G（Rx20，LZMA） | 151 | 91 | 151/151 | 151/151 | 0x23ce..0x3555 | 0x356b0 |
-| 11G（Rx10，Tiano） | 49 | 32 | 49/49 | 49/49 | 0x2b6f..0x438a | 0x149238 |
-| **合计** | **200** | **123** | **200/200** | **200/200** | **0x23ce..0x438a** | **0x356b0** |
+* `vccin <mV|none>`（1000…2500）通过 OC mailbox cmd `0x8000_0013` 设置固定 VCCIN；low 16 位是以 SVID quanta 表示的电压：`quanta = trunc(mV / 0.97) = (mV * 100) / 97`（1800 mV → 1855 = `0x73F`；1850 mV → 1907 = `0x773`）。
+* `svid [1..8] on|off` 设置该命令 payload 的 bit31（SVID 遥测/FIVR "bug" 屏蔽）。
+* `svid on` 的路若没有显式给 `vccin`，自动配置验证过的 **1800 mV**（除非点名了它的 `vccin`）；`vccin none` 时 SVID 位无法生效。
+* 默认预设是 `vccin 1800`、`svid on`，即载荷 `0x8000_073F`。
 
-**金标准核对**：R720 2.9.0 输出 SHA-256 为 `68e3216906b43221e050a3ddcd7bc2e9e4f4b31a3d7021e62c0331a79d37a3f1`（与金标准精确一致；R620/T620 2.9.0 共用同一输入镜像、产出相同输出）；R420 2.9.0 输出 SHA-256 为 `993915dd7682a9b2cfae4bae6a19ce460914e6636d5fa819fc8c5da9627b3d82`（与金标准精确一致；R320/R520 2.9.0 共用）。金标准 FFS 偏移保持不变（R720 `0x7c57f0`、R420 `0x7c3610`）。对改后裸镜像重跑同一 `--nvme 4` 报告 `ALREADY DONE` 并写出逐字节相同的镜像。R720 的插入镜像已实机刷写运行。
+详见 [architecture.md](architecture.md) 第 5 节与 [ser8989-re.md](ser8989-re.md) §5.2。
 
-**变体扫描**：每条产品线的最新 BIOS（14 个唯一镜像、22 个型号条目）上，`5`、`4`、`small`、`min` 四个变体全部插入且 `verify` PASS：56/56 唯一镜像变体运行、88/88 型号-变体行。
+### 为什么 VCCIN 有特殊的 1800 mV 行为？
 
-## 压缩流与可复现性
+**一句话：** 硬件只在 VCCIN = 1800 mV 时立即启用 FIVR "bug"（SVID 遥测屏蔽）；其他 VCCIN 值需要完全断电后才生效。
 
-`dellimg` 从头到尾是纯 Rust——不需要 C 工具链和外部 `lzma` 二进制——并写出标准的 EDK2/Tiano 流格式。13G 用真机验证过的 GUIDed-LZMA 参数（16 MiB 词典、lc3/lp0/pb2、64 fast bytes）；12G 用按 7-Zip `-mx=9` 归一化的 LZMA-alone（273 fast bytes、152 match cycles），与 R720/R420 金标准镜像逐字节一致；11G 用内置 Tiano/EFI 5-bit Huffman 压缩器。每条重压缩的流都会再解码（LZMA 用独立解码器，Tiano 用 EDK2 兼容解码器）比对后才写出。`bake` 构建驱动时使用隔离的 `target/bake` 目录，参数环境永远不会污染共享缓存；相同源码必得相同字节（`/Brepro`）。
+这是 S3TurboTool 帮助文档也记载的硬件限制（见 [ser8989-re.md](ser8989-re.md) §5.2）：FIVR "bug" 只在 VCCIN 1800 mV 时生效；如果你设置 `svid on` 且 VCCIN 是其他值，该位要等到**完全断电**才生效，热重启不行。`svid on` 的路未指定 `vccin` 时自动配 1800 mV 就是为了命中这个验证过的生效点。详见 [architecture.md](architecture.md) 第 5、14 节。
 
-## 安全须知
+### 为什么支持 E5 v3 而拒绝 E5 v4？
 
-* 刷写有变砖风险。**修改过的 BIOS 无法通过 iDRAC 的固件校验**，厂商在线升级流程不会接受它：必须拆下主板，在背面找到 BIOS 芯片（SOP-16 封装），用 SPI 编程器（CH341A + 夹具）离线刷写。动手前对任何要刷的镜像跑 `dellimg verify`，并保留一份原始镜像备份。
-* 刷写失败的恢复路径：SPI 刷写不稳定救不回来时，除了用原始镜像备份重新编程器刷入之外，还可以从 **iDRAC 带外管理**重新刷新最新版官方 BIOS——iDRAC 的校验只认官方镜像，恰好可以用来救砖。
-* 降压过多导致死机的应急方案：换上一颗 E5 **v4** CPU 即可正常亮机——所有鸡血补丁都不影响 v4：被擦除的只是 Haswell-EP 家族（306F2/F3/F4）微码，v4 的 406F1 微码原样保留，注入的驱动检查 CPUID 后在 v4 上直接空操作。亮机之后刷回官方镜像，或改低降压参数重刷。
-* FIVR 偏移是易失的（重启即清零）；OC lock 在复位前保持。锁置位后，运行时调参器无法再编程倍频——重启重试。
-* FIVR "bug"（SVID 遥测屏蔽）只在 VCCIN 1800 mV 时生效；其他 VCCIN 值需要**完全断电**后生效，热重启不行。
-* Dell PowerEdge 不支持 S3 待机（R730 实测：Windows `powercfg /a` 报告 S1/S2/S3/休眠/S0 低电量待机全部"系统固件不支持此待机状态"），因此 Dell 镜像管线故意不包含 ser8989 的 S3-resume DEPEX 路径，也不注入 PEI 模块——`turboedge-pei` 是给支持 S3 的非 Dell 主板准备的（见下一条）。
-* **`turboedge-pei`（PEI 模块）**：DXE 驱动只在正常启动被 dispatch，S3 resume 路径不会重新跑 DXE——睡眠唤醒后解锁丢失。这是 [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) 的痛点，上游与 ser8989 的解法都是在 PEI 阶段再放一个模块（`S3TurboHack`，逆向见 [docs/ser8989-re.md](docs/ser8989-re.md) §10）。我们的 PEIM 与 DXE 驱动共用同一参数块和同一套前条件，每次启动（含 resume）重新应用；注入方法、单路/多路行为与注意事项见 README「非 Dell 主板（PEI 模块）」。注意它是 IA32 模块——X99 时代 AMI 固件是 32 位 PEI core，64 位 PEI 固件会静默跳过它。
-* 仅支持 E5 **v3** CPU（CPUID 306F2/F3/F4：量产与 ES/QS 步进都放行，门槛与 freecableguy/v3x4 一致）。v4（Broadwell，406F1）不受底层硬件漏洞支持——驱动检查 CPUID 后会礼貌拒绝（这正是上一条 v4 应急亮机能工作的原因）。
+**一句话：** 底层可用的 OC mailbox/电压漏洞属于 Haswell-EP（E5 v3，CPUID 306F2/F3/F4）；E5 v4 是 Broadwell-EP（CPUID 406F1），不受这套硬件机制支持，驱动做 CPUID 检查后会礼貌拒绝。
+
+驱动前条件要求 `CPUID(1).EAX ∈ {0x306F2, 0x306F3, 0x306F4}`（量产与 ES/QS 步进，门槛与 freecableguy/v3x4 一致）；其他任何 CPUID（包括 Broadwell 406F1）都返回 `EFI_SUCCESS` 空操作而不编程。拒绝 v4 也正是 v4 能安全用于应急启动的原因。详见 [architecture.md](architecture.md) 第 2.3、14.4 节。
+
+### E5 v4 能用于应急启动恢复吗？
+
+**一句话：** 能——这是已确立的机制，适用于本文档描述的 13G 实现；换上一颗受支持的 E5 v4 即可在修改过的固件下启动，然后恢复官方 BIOS 或重配修改。
+
+机制步骤：
+
+1. 修改过的 13G BIOS 移除 Haswell-EP 微码家族（CPUID 306F2/F3/F4）。
+2. Broadwell 微码家族（包括 CPUID 406F1）保留。
+3. TurboEdge 驱动在执行解锁序列前检查 CPUID。
+4. 因此 E5 v4 处理器不会执行 Haswell-EP 解锁路径。
+5. 装上受支持的 E5 v4 处理器，系统即可在修改过的固件下正常启动。
+6. 启动后可刷回官方 BIOS 镜像，或重新配置修改（例如降低降压参数后重刷）。
+
+适用范围限于本文档描述的 13G 实现，不是任意主板/固件故障的通用恢复方案。常见场景是降压过多导致死机：换 E5 v4 亮机后刷回官方镜像或降低降压参数重刷。详见 [getting-started.md](getting-started.md) 第 5.2 节。
+
+### iDRAC 能恢复官方 BIOS 吗？
+
+**一句话：** 能。Dell PowerEdge 13G 的官方 BIOS 恢复路径（iDRAC 带外管理）可用；iDRAC 校验只认官方镜像，可用于重新刷新最新版官方 BIOS。
+
+务必区分三件事：
+
+* **修改过的 BIOS 镜像无法通过 Dell 正常固件签名校验**——所以厂商在线升级流程不接受它；
+* **iDRAC 官方 BIOS 恢复（13G）**——这是独立可用的官方恢复路径，只接受官方镜像，可用于救砖；
+* **SPI 编程器恢复**——用原始镜像备份离线重刷，是第三条独立路线。
+
+修改镜像不能通过正常校验，并不意味着 iDRAC 官方恢复机制不可用。详见 [getting-started.md](getting-started.md) 第 5.2 节与 [README.md](../README.md) 的重要安全信息。
+
+### 修改过的 BIOS 能通过常规 Dell 更新流程升级吗？
+
+**一句话：** 不能。修改过的镜像无法通过 Dell 的固件校验，厂商在线升级流程/常规更新不接受它。
+
+13G 上必须拆下主板，在背面找到 BIOS 芯片（SOP-16 封装），用 SPI 编程器（CH341A + 夹具）离线刷写**裸镜像**（`--out` 的 `.bin`）。`--hdr-out` 写出的 `$RBU` `.hdr` 包装其 Dell 签名已经失效，不要指望厂商升级流程接受 `.hdr`，也别去刷它。刷写前务必 `dellimg verify` 并保留原始镜像备份。详见 [getting-started.md](getting-started.md) 第 5、6、9、10 章。
+
+### DXE 和 PEI 有什么区别？
+
+**一句话：** 它们是 UEFI 启动的两个不同阶段：PEI 是早期初始化阶段（PEIM 按 PEI DEPEX 分发，通过 PPI 通信），DXE 是驱动执行阶段（DXE 驱动按 DEPEX 分发，通过 Protocol 通信）；**S3 resume 会重新走 PEI，但不会重新 dispatch DXE 驱动**。
+
+* **PEI（Pre-EFI Initialization）**：内存/芯片组早期初始化；PEI core 按 section type `0x1B` 的 PEI DEPEX 分发 PEIM，PEIM 之间通过 PPI 通信。`turboedge-pei` 是一个 IA32 PEIM。
+* **DXE（Driver Execution Environment）**：DXE core 按 section type `0x13` 的 DEPEX 分发 DXE 驱动，驱动通过 Protocol 通信，提供 Boot/Runtime Services。`turboedge-dxe` 是一个 UEFI boot-service DXE 驱动，DEPEX 仅依赖 MP Services。
+* 正常启动两者都经过；S3 睡眠唤醒路径走 PEI 恢复，**不会重新 dispatch DXE 驱动**。因此 Dell 13G 无 S3，DXE 驱动足够；支持 S3 的非 Dell X99 主板需要 PEI 模块。详见 [architecture.md](architecture.md) 第 9、10、11 节。
+
+### 为什么 S3 resume 需要 PEI 模块？
+
+**一句话：** 因为 DXE 驱动只在正常启动被 dispatch，S3 唤醒时不会重新运行 DXE，睡眠后解锁会丢失；PEIM 在 PEI 阶段每次启动（包括 resume）都会执行。
+
+这是 [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) 讨论并验证过的痛点与解法：上游与 ser8989 的解法都是在 PEI 阶段再放一个模块（`S3TurboHack`，逆向见 [ser8989-re.md](ser8989-re.md) §10）。我们的 `turboedge-pei.ffs` 与 DXE 驱动共用同一套参数语法/`TECF` 块格式与前条件，每次启动（含 resume）重新应用；它是 **IA32** PEIM（X99 时代 AMI 固件为 32 位 PEI core；64 位 PEI 固件会静默跳过它）。注入方法见 [getting-started.md](getting-started.md) 第 8.3 节。真机 S3 唤醒验证尚待社区回报；目前构建、FFS 容器与参数管线已验证。
+
+### 为什么 Dell PowerEdge 的工作流和 X99 主板不同？
+
+**一句话：** Dell 13G 没有 S3、BIOS 是带签名的官方镜像，且 `dellimg` 管理的是完整 13G/12G/11G 官方镜像管线；X99 主板是手动改装，需要 UEFITool 注入 PEI/DXE 卷并自行移除微码，所以走独立的 PEI 交付路径。
+
+* **Dell 13G**：官方 BIOS 升级包 → `dellimg` 提取、擦 Haswell-EP 家族微码并修 FIT、注入 `turboedge-dxe.ffs`、按需插入 NVMe 驱动 → `verify` → SPI 离线刷裸镜像。Dell 不支持 S3（R730 实测 `powercfg /a` 报告 S1/S2/S3/休眠/S0 低电量待机全部“系统固件不支持此待机状态”），所以 Dell 镜像管线不含 S3-resume DEPEX 路径，也不注入 PEI 模块；`dellimg --ffs` 会拒绝 PEIM。
+* **非 Dell X99**：手动改装路线——用微码工具（如 mmtool）移除 306F2 微码，再用 UEFITool 把 `turboedge-pei.ffs` 插入 PEI 卷（Insert after 任意 PEIM；没有空位时可 Replace as is `PchS3Peim`，但会失去真正的 PCH S3 恢复模块，优先插入）。也可与 `turboedge-dxe.ffs` 同装：PEI 先跑设 OC lock，DXE 看到锁已置位自动跳过；双装时建议 PEI 版 `beep off`。`turboedge-pei` 与 Dell 镜像管线无关。详见 [getting-started.md](getting-started.md) 第 8.3 节与 [architecture.md](architecture.md) 第 11 节。
+
+## 安全与恢复
+
+### 如果刷写失败或系统无法启动，有哪些恢复路径？
+
+**一句话：** 三条相互独立、机理不同的路径：E5 v4 应急启动、13G iDRAC 官方 BIOS 恢复、SPI 编程器 + 原始备份；按故障类型选择，不要合并成一个通用流程。
+
+1. **E5 v4 应急启动**：适用于设置/降压导致的不稳定或死机；换 E5 v4 亮机（Broadwell 406F1 微码保留，驱动 CPUID 检查跳过 Haswell-EP 路径），随后刷回官方 BIOS 或降低参数重刷。范围限于本文档描述的 13G 实现。
+2. **iDRAC 官方 BIOS 恢复（Dell 13G）**：使用 iDRAC 带外管理重新刷新最新版官方 BIOS；iDRAC 只接受官方镜像。修改镜像无法通过正常 Dell 签名校验不等于 iDRAC 恢复不可用。这是独立的官方恢复路径。
+3. **SPI 编程器恢复**：拆机、背面 SOP-16 BIOS 芯片、CH341A + 夹具，用原始镜像备份离线重刷。与上述两条独立。
+
+详见 [getting-started.md](getting-started.md) 第 5.2、12 章。
+
+### 为什么驱动设计上不碰 ConOut？
+
+**一句话：** Dell PowerEdge 13G 上驱动可能被过早 dispatch（控制台栈尚未建立），ser8989 的无条件 `ConOut->OutputString` 会在 "Loading BIOS Drivers" 卡死 POST；TurboEdge 因此完全不碰 ConOut，只用 PC 扬声器 beep 报告状态。
+
+ser8989 驱动的 DEPEX 依赖 5 个协议（含 S3 Save State 等）导致过早 dispatch；已验证修复是移除 S3 Save State GUID 并 NOP 两处 print 调用（两者都必须做；只移除 GUID 不够）。本项目重写的设计约束：DEPEX 仅依赖 MP Services、不碰 ConOut、失败一律返回 `EFI_SUCCESS`（调优驱动绝不阻断启动）。详见 [architecture.md](architecture.md) 第 9.3、10 节与 [ser8989-re.md](ser8989-re.md) §2、§3。
+
+## 使用与参数
+
+### 我的机器/BIOS 是否受支持？验证到了什么程度？
+
+**一句话：** 解锁/降压仅限 Dell 13G + E5 v3（CPUID 306F2/F3/F4）；真机验证只在 R730 双 E5-2643 v3 BIOS 2.19.0 与 R720（12G NVMe）上做过，167/200 是固件管线/结构验证，不是机器数量。
+
+* **真机硬件验证**：Dell R730（双 E5-2643 v3，BIOS 2.19.0）——ser8989 血统驱动与 `turboedge-dxe` 先后验证；逐核心数档位 CPU1 `37/37/36/36/35/35`、CPU2 `34/34/33/33/32/32`，单路 SVID 屏蔽 + 固定 VCCIN，双路独立 uncore 窗口（一路钉死 30，另一路 10..35 可闲时降频），核心电压偏置全部在 OS 内确认。R720（12G）NVMe 插入镜像已实机刷写运行。
+* **13G 固件管线验证**：167 个 BIOS 版本（1.0.x–2.19.0）通过静态分析/变换/完整性/金标准核对（167/167）——**不代表 167 台物理机测试**。
+* **11G/12G 固件管线验证**：200 个包、123 个唯一镜像，NVMe 插入结构验证（200/200）——**不代表 Turbo Unlock 在这些机器上可用**。
+* **未验证**：其他硬件/BIOS 版本；4 路/8 路机多路枚举（v7 参数块仅结构测试，2 路行为与旧版一致）；`bins` 9C–18C 通道写入（已按 architecture.md §6.3 布局实现；真机验证样本 ≤6C，平坦倍频不受影响）；`turboedge-pei` 真机 S3 resume（构建/FFS/参数管线已验证）。
+* 首次刷写建议用 R630/R730/R730xd 或 R430 的 2.19.0（与验证镜像最接近）；静态差异见 [validation.md](validation.md) 第 8 节。
+
+详见 [validation.md](validation.md)。
+
+### 为什么要区分真机验证、固件管线验证和单元测试？
+
+**一句话：** 因为它们证明的范围完全不同：真机验证证明实际启动与 OS 内生效；固件管线验证只证明官方镜像被正确解析、变换并逐字节核对；单元/结构测试只证明代码逻辑与格式正确。
+
+例如 167/167 表示 167 个官方 BIOS 版本都成功经过镜像管线，**不表示** 167 台机器被刷过；200/200 表示 12G/11G 200 个包的 NVMe 驱动插入结构完整，**不表示** 12G/11G 支持 Turbo Unlock（它们本来就不参与解锁/降压）。详见 [validation.md](validation.md) 第 1 节。
+
+### 12G/11G 为什么只支持 NVMe？
+
+**一句话：** 它们的 BIOS 是带 EFIL UEFI 兼容层的老式固件，改造只针对 NVMe 启动——`dellimg` 向 `DXEMain` DXE 卷插入 `NvmExpressDxe` 并重压缩回原描述符槽；这一代不参与 Turbo Unlock/降压。
+
+12G（Rx20，8 MiB）/11G（Rx10，4 MiB）BIOS 原生不认识 NVMe；插入 `NvmExpressDxe` 后可从 PCIe NVMe 硬盘（PCIe 转接卡、U.2 背板）原生启动 OS，无需引导链额外软件。20 个包 / 123 个唯一镜像中 200/200 含 EFIL + `DXEMain`（无纯 legacy 镜像）。注意：NVMe 功能与超频无关，不代表 Turbo Unlock 在这些机器上可用。详见 [validation.md](validation.md) 第 7、11 节。
+
+### 4 路 / 8 路机支持吗？验证过吗？
+
+**一句话：** 软件支持最多 8 路独立参数（`TECF` v7 8 slot，同一套驱动开机按在位 package 逐路编程），2 路机行为与旧版完全一致；但 4 路/8 路多路枚举尚未真机验证，仅结构级测试。
+
+* `cpu2..cpu8 same|off|custom` 与 `core2`..`uncore8`、`bins2`..`bins8` 等参数可为每路设置独立值；R930（4 路）/8 路 EX 板在 [dellimg.md](dellimg.md) 有参数示例。
+* slot 3..8 在 2 路机上自然不在位（`None`）被跳过；R730 双路验证过。
+* 真机未覆盖 4 路/8 路多路枚举；不要假设 R930/EX 板已经有硬件验证结论。详见 [validation.md](validation.md) 第 5.3、12 节与 [architecture.md](architecture.md) 第 12 节。
+
+### 驱动的配置在哪里？怎么改参数而不重新编译？
+
+**一句话：** 配置是驱动 PE 节 `.tepara` 中的 336 字节 `TECF` v7 参数块（带校验和，8 路 slot）；`dellimg tune` 只改写参数块和校验和，无需编译器，结果与 `bake` 逐字节相同。
+
+```bash
+$d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33 beep low
+$d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...
+$d params dist/turboedge-dxe.ffs
+```
+
+* 驱动没有命令行；开机读回参数块，块损坏（校验和不对）则驱动变为空操作；块是唯一真相来源（不比较编译期常量），所以 `tune` 改块有效。
+* 旧 v6 双路驱动（96 字节块）仍被 `tune`/`params` 识别显示；`tune` 对 v6 模板写回 v6 并拒绝 `cpu3`..`cpu8`（节区只有 96 字节），8 路参数用 `bake` 新建 v7 驱动。
+* 不带路号的旋钮作用于第 1 路；未单独寻址的路镜像第 1 路（`cpu2..cpu8` 默认 `same`）；未提到的旋钮保持模板原值/默认值；越界拒绝。
+* 同一组参数作为 `TURBOEDGE_*` 环境变量供 `cargo dxe` / `cargo pei` / `dellimg bake` 使用；`dellimg params` 打印确切集合。PEI 与 DXE 使用相同参数语法/格式，但是两个独立产物，各自 `bake`/`tune`。
+
+完整参数表、值域、默认值与典型工作流见 [dellimg.md](dellimg.md)；参数块布局见 [architecture.md](architecture.md) 第 13 节。
+
+### `svid on` 会自动设置 1800 mV 吗？
+
+**一句话：** 会——`svid` 位挂在该路 VCCIN 命令上；若 `svid on` 的路没有显式给 `vccin`，会自动配验证过的 1800 mV，除非点名了它的 `vccin`。
+
+同样，如果该路 `vccin none`，则没有 VCCIN 命令可挂，SVID 位不生效。硬件上只有 VCCIN=1800 mV 时 FIVR "bug" 立即生效；其他值需要完全断电。详见 [architecture.md](architecture.md) 第 5 节与 [dellimg.md](dellimg.md) 参数表。
+
+### 为什么 `--ffs` 会拒绝 PEI 模块？
+
+**一句话：** 因为 PEIM 属于主板 PEI 卷，而 `dellimg` 只管理 Dell 镜像的 DXE 卷；Dell 无 S3，不需要 PEI 模块。
+
+`dellimg --ffs` 明确拒绝 PEIM（type `0x06`）；非 Dell X99 主板用 UEFITool 把 `turboedge-pei.ffs` 插入 PEI 卷。详见 [getting-started.md](getting-started.md) 第 8.3 节与 [architecture.md](architecture.md) 第 11 节。
+
+### `--brand` 改了什么？
+
+**一句话：** 默认开启的 `--brand` 把平台表（`DpiPlatformIdPei`，POST 横幅型号行的字符串来源）里的 `PowerEdge` 等长原位改成 `TurboEdge`；其余模块字符串（包括 PK 证书里的 ASCII `Dell UEFI PK PowerEdge`）一律不动，`--no-brand` 保持原样。
+
+这是默认行为，所以默认修改后的 BIOS 启动横幅型号行显示 `TurboEdge`；它不是解锁机制的一部分，不需要时用 `--no-brand`。详见 [dellimg.md](dellimg.md) 与 [validation.md](validation.md) 第 11.1 节。
+
+### 怎么确认镜像和驱动类型没问题？
+
+**一句话：** 每次刷写前跑 `dellimg verify <image.bin>`（重新解析、逐项校验和，必须 PASS），并可用 `dellimg info` / `dellimg params` 查看镜像构成、已做变换与驱动携带的参数。
+
+```bash
+$d verify r630.bin r430.bin
+$d info r730.bin
+$d params r730.bin
+```
+
+`verify` 不替代原始镜像备份；退出码 `0` 成功、`1` 错误、`2` 用法错误、`3` 已有 TurboEdge DXE 未被替换（提示模式答否）。完整说明见 [dellimg.md](dellimg.md) 与 [getting-started.md](getting-started.md) 第 9 章。
+
+### 为什么 `tune` 在旧 v6 模板上拒绝 `cpu3`..`cpu8`？
+
+**一句话：** 因为 v6 双路驱动 PE 节区物理上只有 96 字节参数块，装不下 336 字节的 v7 块。
+
+`tune` 对 v6 模板写回 v6 并拒绝 `cpu3`..`cpu8`；`bake` 永远产出 v7（336 字节、8 路 slot）。新驱动默认参数在 ≤2 路机器上的行为与 v6 旧驱动完全一致（slot 3..8 不在位，自动跳过）。详见 [architecture.md](architecture.md) 第 13.3 节与 [dellimg.md](dellimg.md)。
+
+### 降压过多导致死机怎么办？
+
+**一句话：** 换上 E5 v4 CPU 应急亮机（所有鸡血补丁不影响 v4：只擦除了 Haswell-EP 家族 306F2/F3/F4 微码，v4 的 406F1 保留，驱动 CPUID 检查后直接空操作），亮机后刷回官方镜像或降低降压参数重刷。
+
+该机制适用范围限于本文档描述的 13G 实现，不是任意固件/主板故障的通用恢复方案。其它恢复路径（iDRAC 官方 BIOS 恢复、SPI 编程器恢复）相互独立，见 [getting-started.md](getting-started.md) 第 5.2、12 章。

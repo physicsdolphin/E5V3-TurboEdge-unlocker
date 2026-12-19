@@ -2,7 +2,7 @@
 
 [中文](../README.md) | [English](../README.en.md)
 
-`dellimg` 是一个单一二进制的镜像管线：读官方 Dell 升级包（或裸镜像 / 芯片读出），提取 4/8/16 MiB BIOS 镜像，按需做变换（NVMe 驱动插入、TurboEdge 驱动注入 + 306F2 微码擦除 + FIT 修复、POST 横幅改名），写出校验完好的镜像。本文是它的完整参数参考；工作原理与验证数据见 [faq.md](faq.md)。
+`dellimg` 是一个单一二进制的镜像管线：读官方 Dell 升级包（或裸镜像 / 芯片读出），提取 4/8/16 MiB BIOS 镜像，按需做变换（NVMe 驱动插入、TurboEdge 驱动注入 + 306F2/F3/F4 微码擦除 + FIT 修复、POST 横幅改名），写出校验完好的镜像。本文是它的完整参数参考；工作原理见 [architecture.md](architecture.md)，验证数据见 [validation.md](validation.md)，按步骤操作见 [getting-started.md](getting-started.md)，常见问题见 [faq.md](faq.md)。
 
 本文与 `dellimg --help` 内容一致（帮助文本即从同一规范生成）。
 
@@ -22,7 +22,7 @@ dellimg verify <image.bin>...
 | 命令 | 作用 |
 |---|---|
 | `<输入> --out <输出>` | 提取镜像并应用变换。输入按**内容**识别（不按扩展名）：官方 `.exe` 安装包、`payload/*.hdr`、带 `$RBU` 包装的 `.BIN`、裸镜像均可。没有变换时输出 = 提取结果。已处理过的镜像可以喂回来继续增量操作（如从芯片读出构建、保留 NVRAM） |
-| `bake` | 带参数编译 TurboEdge DXE 并包进 FFS（需要仓库源码；用隔离的 `target/bake` 目录，不污染共享构建缓存）。产出 v7 参数块（8 路 slot）。`--repo` 指定源码仓库位置（默认上溯当前目录）。**`--pei`**（作为第一个参数）改为编译 `turboedge-pei`（`i686-unknown-uefi`，需要 `rustup target add i686-unknown-uefi`）并打包成 PEIM FFS（type `0x06`）：同一套参数、同一套默认值，供 UEFITool 注入非 Dell 主板的 PEI 卷（PEI depex = `PUSH {PI-spec MP-services PPI} OR PUSH {AMI 变体} END`）。参数块在 PEI 与 DXE 产物之间不通用——各自 `bake`/`tune` |
+| `bake` | 带参数编译 TurboEdge DXE 并包进 FFS（需要仓库源码；用隔离的 `target/bake` 目录，不污染共享构建缓存）。产出 v7 参数块（8 路 slot）。`--repo` 指定源码仓库位置（默认上溯当前目录）。**`--pei`**（作为第一个参数）改为编译 `turboedge-pei`（`i686-unknown-uefi`，需要 `rustup target add i686-unknown-uefi`）并打包成 PEIM FFS（type `0x06`）：同一套参数、同一套默认值，供 UEFITool 注入非 Dell 主板的 PEI 卷（PEI depex = `PUSH {PI-spec MP-services PPI} OR PUSH {AMI 变体} END`）。PEI 与 DXE 使用同一套参数语法与 `TECF` 块格式，但两者是独立产物、各自 `bake`/`tune`（不能把 DXE 产物的参数块直接当作 PEI 产物使用） |
 | `tune` | 不需要编译器：读模板 FFS，只重写 `TECF` 参数块及其校验和，其余与 `bake` 产出逐字节相同。v7 模板写回 v7（336 字节，8 路）；旧 v6 双路模板（96 字节节区装不下 336）写回 v6 并拒绝 `cpu3`..`cpu8`——8 路参数请 `bake` 新驱动。对 PEIM 模板同样适用（类型无关，按 `TECF` 定位） |
 | `pack` | 把一个 PE 驱动（`.efi`）包进 DXE 驱动 FFS 容器（type `0x07`，DEPEX 仅 MP Services） |
 | `pack-pei` | 把一个 PE 模块（`.efi`）包进 PEIM FFS 容器（type `0x06`，PEI depex = 两个 MP-services PPI 的 OR） |
@@ -50,7 +50,7 @@ dellimg verify <image.bin>...
 ### 卷放置与回填规则
 
 * **13G**：文件进入你指定的卷；该卷放不下时自动尝试下一个有空间的卷（另一个压缩 DXE 卷，再不行外层 FV），并在输出里注明。
-* **12G/11G EFIL**：改后的 DXE 卷必须重压缩回原描述符槽——新压缩流**不得大于**旧流，槽内剩余空间填 `0xFF`；EFIL 总大小、`Efildr64` 模块大小、末尾 `0x20000` 字节 boot block 全部保持不变。实测全系列余量见 [faq.md](faq.md)。
+* **12G/11G EFIL**：改后的 DXE 卷必须重压缩回原描述符槽——新压缩流**不得大于**旧流，槽内剩余空间填 `0xFF`；EFIL 总大小、`Efildr64` 模块大小、末尾 `0x20000` 字节 boot block 全部保持不变。实测全系列余量见 [validation.md](validation.md) 第 7.2 节。
 * **幂等**：重复的变换会被报告（`ALREADY DONE`）而不是重做——相同的 `NvmExpressDxe`、已擦除的 306F2、逐字节相同的 TurboEdge DXE 都让镜像原样通过。镜像里**永远不会**出现两个 TurboEdge DXE。分步做与一次做完产出相同镜像（顺序任意）。
 
 ## 驱动参数（`bake` / `tune` 共用）
@@ -153,4 +153,4 @@ $d tune dist/turboedge-pei.ffs pei.ffs -- core -50 uncore 12 33   # 无编译器
 $d params dist/turboedge-pei.ffs
 ```
 
-硬件生效语义（哪些易失、哪些永久、OC lock 的粘性、VCCIN 1800 的特殊性）见 [faq.md](faq.md) 安全须知与工作原理章节；变砖恢复（SOP-16 编程器、iDRAC 带外救砖、v4 应急亮机）见安全须知。
+硬件生效语义（哪些易失、哪些永久、OC lock 的粘性、VCCIN 1800 的特殊性）见 [architecture.md](architecture.md) 第 8、14 节与 [faq.md](faq.md)；变砖与刷写恢复（SOP-16 SPI 编程器、Dell 13G iDRAC 官方 BIOS 恢复、E5 v4 应急启动）见 [getting-started.md](getting-started.md) 第 5、12 章与 [README.md](../README.md) 的重要安全信息。
