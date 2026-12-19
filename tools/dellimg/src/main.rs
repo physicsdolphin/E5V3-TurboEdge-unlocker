@@ -134,12 +134,6 @@ struct Args {
     brand_given: bool,
 }
 
-/// `--brand` touches exactly one module: DpiPlatformIdDxe, the product/
-/// platform table whose strings are the runtime source of the POST banner's
-/// model line (next to the BIOS version and the iDRAC IP) and of the SMBIOS
-/// product name. Everything else keeps Dell's stock strings — in particular
-/// the setup text, the SMBIOS builder and the ME/ASF blob.
-const BRAND_MODULES: &[&str] = &["1649B71E214FEC4DB2B0AEBE971F01B3"];
 
 fn val<'a>(av: &'a [String], i: &mut usize, flag: &str) -> &'a str {
     *i += 1;
@@ -354,26 +348,6 @@ fn cmd_image(a: &Args) -> i32 {
     let ffs_fv = if is_efi && !a.ffs_fv_given { 1 } else { a.ffs_fv };
     let mut changed = false;
 
-    // ---- --brand (13G only; on by default, --no-brand opts out) ---------
-    if a.brand {
-        match &mut image {
-            AnyImage::Gen13(im) => {
-                let hits = im.brand("PowerEdge", "TurboEdge", BRAND_MODULES);
-                if hits.is_empty() {
-                    println!("--brand: ALREADY DONE - no \"PowerEdge\" left in the display modules; nothing changed");
-                } else {
-                    for (name, n) in &hits {
-                        println!("--brand: {n} × \"PowerEdge\" → \"TurboEdge\" in {name}");
-                    }
-                    changed = true;
-                }
-            }
-            _ if a.brand_given => die("--brand: only supported for 13G outer-FV images"),
-            // the default silently skips image shapes without Dell boot strings
-            _ => {}
-        }
-    }
-
     // ---- --nvme ---------------------------------------------------------
     if let Some(variant) = &a.nvme {
         let set = nvme_set(a).unwrap_or_else(|e| die(e));
@@ -488,6 +462,28 @@ fn cmd_image(a: &Args) -> i32 {
         die(e);
     }
     changed |= was_dirty;
+
+    // ---- --brand (13G only; on by default, --no-brand opts out) ---------
+    // Runs on the flushed image: the POST banner's model line comes from
+    // DpiPlatformIdPei, a raw uncompressed module behind the microcode whose
+    // UTF-16 strings are the only plain-text "PowerEdge" outside the
+    // compressed volumes (the PK certificate stores ASCII).
+    if a.brand {
+        match &mut image {
+            AnyImage::Gen13(im) => {
+                let n = im.brand("PowerEdge", "TurboEdge");
+                if n == 0 {
+                    println!("--brand: ALREADY DONE - no plain-text \"PowerEdge\" model strings left; nothing changed");
+                } else {
+                    println!("--brand: {n} × \"PowerEdge\" → \"TurboEdge\" (POST banner model strings)");
+                    changed = true;
+                }
+            }
+            _ if a.brand_given => die("--brand: only supported for 13G outer-FV images"),
+            // the default silently skips image shapes without Dell boot strings
+            _ => {}
+        }
+    }
 
     // Never two drivers in one image.
     let left = image.find_all(is_turboedge);

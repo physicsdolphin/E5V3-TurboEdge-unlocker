@@ -456,14 +456,16 @@ impl Image {
         }
     }
 
-    /// `--brand`: same-length replacement inside the named display-string
-    /// modules of every compressed volume; returns (file label, count).
-    pub fn brand(&mut self, from: &str, to: &str, names: &[&str]) -> Vec<(String, usize)> {
-        let mut out = Vec::new();
-        for c in self.containers.iter_mut() {
-            out.extend(c.replace_in_modules(from, to, names));
-        }
-        out
+    /// `--brand`: same-length UTF-16 replacement over the raw image. The
+    /// compressed volumes hold no plain-text "PowerEdge", so this reaches
+    /// exactly the uncompressed DpiPlatformIdPei model table behind the
+    /// microcode — the POST banner's data source; the PK certificate stores
+    /// ASCII and is untouched.
+    pub fn brand(&mut self, from: &str, to: &str) -> usize {
+        assert_eq!(from.len(), to.len());
+        let f: Vec<u8> = from.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let t: Vec<u8> = to.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        crate::fw::replace_all(&mut self.img, &f, &t)
     }
 
     /// Insert `ffs` into volume `n` — a compressed DXE volume (1-based) or 0
@@ -738,25 +740,32 @@ mod tests {
     }
 
     #[test]
-    fn brand_touches_only_the_whitelisted_modules_across_volumes() {
-        let title = ffs_file(hex16("45024B26CB90B14A9A80C23328617A37"), FFS_TYPE_DRIVER, "", b"PowerEdge");
-        let hii = ffs_file(guid(7), FFS_TYPE_DRIVER, "DellHiiSetup", b"PowerEdge");
-        let other = ffs_file(guid(8), FFS_TYPE_DRIVER, "DellSmbiosTableBuildDxe", b"PowerEdge");
-        let vol1 = fv(0x48 + align(title.len(), 8) + 0x40, &[&title]);
-        let vol2 = fv(0x48 + align(hii.len(), 8) + align(other.len(), 8) + 0x40, &[&hii, &other]);
-        let (c1, c2) = (container(&vol1), container(&vol2));
+    fn brand_patches_the_plain_text_model_table_only() {
+        // like DpiPlatformIdPei: UTF-16 model strings stored raw, outside the
+        // compressed volumes; the volumes and an ASCII certificate stay stock
+        let a = driver(guid(1), "A");
+        let vol1 = fv(0x48 + align(a.len(), 8) + 0x40, &[&a]);
+        let (c1, c2) = (container(&vol1), container(&fv(0x48, &[])));
         let mut img = fv(0x2000, &[&c1, &c2]);
         img.resize(img.len() + 0x100, 0xFF);
+        let pei: Vec<u8> = "PowerEdge R730\0\0PowerEdge R630"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        img.extend_from_slice(&pei);
+        img.extend_from_slice(b"Dell UEFI PK PowerEdge"); // ASCII certificate
         let mut im = Image::open(img.clone()).unwrap();
-        let hits = im.brand("PowerEdge", "TurboEdge", &["45024B26CB90B14A9A80C23328617A37", "DellHiiSetup"]);
-        assert_eq!(hits.len(), 2);
-        im.flush().unwrap();
-        // the branded image differs from its input, and the untouched module
-        // still carries the stock word
-        assert_ne!(im.img, img);
-        let reopened = Image::open(im.img.clone()).unwrap();
-        let smb = reopened.find_all(|f| f.windows(9).any(|w| w == b"PowerEdge"));
-        assert_eq!(smb.len(), 1);
+        let n = im.brand("PowerEdge", "TurboEdge");
+        assert_eq!(n, 2); // both UTF-16 model strings, never the ASCII one
+        let plain: Vec<u8> = "TurboEdge R730\0\0TurboEdge R630"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(im.img.windows(plain.len()).any(|w| w == plain));
+        assert!(im.img.windows(9).any(|w| w == b"PowerEdge")); // PK certificate untouched
+        // a second run has nothing left to do
+        let mut again = Image::open(im.img).unwrap();
+        assert_eq!(again.brand("PowerEdge", "TurboEdge"), 0);
     }
 
     #[test]

@@ -430,7 +430,7 @@ fn lzma_stream_of(file: &[u8]) -> Result<Vec<u8>, String> {
 
 /// In-place same-length replacement: overwrite every occurrence of `from`
 /// with `to`, return how many.
-fn replace_all(buf: &mut [u8], from: &[u8], to: &[u8]) -> usize {
+pub fn replace_all(buf: &mut [u8], from: &[u8], to: &[u8]) -> usize {
     assert_eq!(from.len(), to.len(), "in-place replacement must keep the length");
     let mut n = 0;
     let mut i = 0;
@@ -444,15 +444,6 @@ fn replace_all(buf: &mut [u8], from: &[u8], to: &[u8]) -> usize {
         }
     }
     n
-}
-
-/// Refresh the FFS data-checksum byte after the body changed (only
-/// meaningful with FFS_ATTRIB_CHECKSUM set; the 0xAA marker stays otherwise).
-fn fix_ffs_data_checksum(ffs: &mut [u8]) {
-    if ffs.len() >= 24 && ffs[19] & 0x40 != 0 {
-        let sum: u64 = ffs[24..].iter().map(|&b| b as u64).sum();
-        ffs[17] = (0u64.wrapping_sub(sum) & 0xFF) as u8;
-    }
 }
 
 /// A compressed DXE volume as it sits in the outer FV: one FFS file whose
@@ -511,36 +502,6 @@ impl Container {
             self.dirty = true;
         }
         removed
-    }
-
-    /// In-place same-length replacement of `from` with `to` — in both the
-    /// ASCII and the UTF-16LE encodings — inside the top-level files whose UI
-    /// name or GUID hex matches one of `names`. Returns (file name, count)
-    /// for the files that changed and keeps FFS data checksums valid.
-    pub fn replace_in_modules(&mut self, from: &str, to: &str, names: &[&str]) -> Vec<(String, usize)> {
-        assert_eq!(from.len(), to.len());
-        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
-        let (fa, ta, fu, tu) = (from.as_bytes(), to.as_bytes(), utf16(from), utf16(to));
-        let hit = |m: &Module| names.iter().any(|n| m.name.eq_ignore_ascii_case(n) || guid_hex(&m.guid).eq_ignore_ascii_case(n));
-        // top-level files only: a nested FV's offsets are relative to itself
-        let targets: Vec<Module> = walk_fv(&self.vol)
-            .into_iter()
-            .filter(|(off, _sz)| ffs_type(&self.vol[*off..]) != FFS_TYPE_FFS_PAD)
-            .map(|(off, sz)| module_of_ffs(off, self.vol[off..off + sz].to_vec()))
-            .filter(&hit)
-            .collect();
-        let mut out = Vec::new();
-        for m in targets {
-            let end = m.off + m.ffs.len();
-            let n = replace_all(&mut self.vol[m.off..end], fa, ta) + replace_all(&mut self.vol[m.off..end], &fu, &tu);
-            if n > 0 {
-                fix_ffs_data_checksum(&mut self.vol[m.off..end]);
-                self.dirty = true;
-                let label = if m.name.is_empty() { guid_hex(&m.guid) } else { m.name.clone() };
-                out.push((label, n));
-            }
-        }
-        out
     }
 
     /// Insert `ffs` right after the last DXE-driver (type 0x07) file — or, in
@@ -936,57 +897,6 @@ mod tests {
     }
 
     const WATCHED: [u32; 2] = [0x1AD, 0x8B];
-
-    #[test]
-    fn brand_replaces_only_whitelisted_modules_in_both_encodings() {
-        let mut body = Vec::new();
-        body.extend("PowerEdge R730".encode_utf16().flat_map(u16::to_le_bytes));
-        body.extend_from_slice(b"MDL_PowerEdge");
-        let hii = ffs_file(guid(1), FFS_TYPE_DRIVER, "DellHiiSetup", &body);
-        let smb = ffs_file(guid(2), FFS_TYPE_DRIVER, "DellSmbiosTableBuildDxe", &body);
-        let vol = fv(0x400 + align(hii.len(), 8) + align(smb.len(), 8), &[&hii, &smb]);
-        let mut c = container_open(&test_data::container(&vol), 0).unwrap();
-        let hits = c.replace_in_modules("PowerEdge", "TurboEdge", &["DellHiiSetup"]);
-        assert_eq!(hits, vec![("DellHiiSetup".to_string(), 2)]);
-        let count = |vol: &[u8], word: &str| {
-            (0..vol.len())
-                .filter(|&i| vol[i..].starts_with(word.as_bytes()))
-                .count()
-                + (0..vol.len())
-                    .filter(|&i| vol[i..].starts_with(&word.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>()))
-                    .count()
-        };
-        assert_eq!(count(&c.vol, "TurboEdge"), 2); // UTF-16 + ASCII in the HII module
-        assert_eq!(count(&c.vol, "PowerEdge"), 2); // both still in the SMBIOS module
-        // a second run has nothing left to do
-        assert!(c.replace_in_modules("PowerEdge", "TurboEdge", &["DellHiiSetup"]).is_empty());
-    }
-
-    #[test]
-    fn brand_fixes_the_ffs_data_checksum() {
-        let mut f = ffs_file(guid(3), FFS_TYPE_DRIVER, "DellHiiSetup", b"PowerEdge");
-        f[19] |= 0x40; // FFS_ATTRIB_CHECKSUM: the body is covered from now on
-        f[17] = 0x00; // and stale
-        let vol = fv(0x400 + align(f.len(), 8), &[&f]);
-        let mut c = container_open(&test_data::container(&vol), 0).unwrap();
-        c.replace_in_modules("PowerEdge", "TurboEdge", &["DellHiiSetup"]);
-        let (off, sz) = c.files()[0];
-        let file = &c.vol[off..off + sz];
-        let sum: u64 = file[24..].iter().map(|&b| b as u64).sum();
-        assert_eq!(file[17], (0u64.wrapping_sub(sum) & 0xFF) as u8);
-        assert!(file[24..].windows(9).any(|w| w == b"TurboEdge"));
-    }
-
-    #[test]
-    fn brand_matches_a_module_by_its_guid_hex_when_it_has_no_ui_name() {
-        // the boot title module carries its GUID as its name in flash
-        let g = hex16("45024B26CB90B14A9A80C23328617A37");
-        let f = ffs_file(g, FFS_TYPE_DRIVER, "", b"PowerEdge");
-        let vol = fv(0x400 + align(f.len(), 8), &[&f]);
-        let mut c = container_open(&test_data::container(&vol), 0).unwrap();
-        let hits = c.replace_in_modules("PowerEdge", "TurboEdge", &[&guid_hex(&g)]);
-        assert_eq!(hits, vec![(guid_hex(&g), 1)]);
-    }
 
     #[test]
     fn container_round_trips_and_inserts_after_the_last_driver() {
