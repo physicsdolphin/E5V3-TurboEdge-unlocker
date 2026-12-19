@@ -78,8 +78,11 @@ fn main() {
         "TURBOEDGE_SA_MV",
         "TURBOEDGE_VCCIN_MV",
         "TURBOEDGE_SVID",
+        "TURBOEDGE_SVID2",
         "TURBOEDGE_UNCORE_MIN",
         "TURBOEDGE_UNCORE_MAX",
+        "TURBOEDGE_RATIO",
+        "TURBOEDGE_RING",
         "TURBOEDGE_CPU2",
         "TURBOEDGE_CPU2_CORE_MV",
         "TURBOEDGE_CPU2_CACHE_MV",
@@ -87,6 +90,8 @@ fn main() {
         "TURBOEDGE_CPU2_VCCIN_MV",
         "TURBOEDGE_CPU2_UNCORE_MIN",
         "TURBOEDGE_CPU2_UNCORE_MAX",
+        "TURBOEDGE_CPU2_RATIO",
+        "TURBOEDGE_CPU2_RING",
         "TURBOEDGE_TURBO",
         "TURBOEDGE_OC_LOCK",
         "TURBOEDGE_BEEP",
@@ -102,8 +107,17 @@ fn main() {
     // The SVID flag rides on the VCCIN command: without a VCCIN there is nothing to ride on.
     let svid = if vccin == "none" { "0".to_string() } else { choice("TURBOEDGE_SVID", "on", &[("on", "1"), ("off", "0")]) };
     println!("cargo::rustc-env=TURBOEDGE_SVID={svid}");
-    println!("cargo::rustc-env=TURBOEDGE_UNCORE_MIN={}", checked_opt("TURBOEDGE_UNCORE_MIN", "none", 10, 33));
-    println!("cargo::rustc-env=TURBOEDGE_UNCORE_MAX={}", checked_opt("TURBOEDGE_UNCORE_MAX", "none", 10, 33));
+    // The second socket's own SVID bit; `all` follows TURBOEDGE_SVID.
+    let svid2 = match env_or("TURBOEDGE_SVID2", "all").as_str() {
+        "all" => svid.clone(),
+        v => choice("TURBOEDGE_SVID2", v, &[("on", "1"), ("off", "0")]),
+    };
+    println!("cargo::rustc-env=TURBOEDGE_SVID2={svid2}");
+    println!("cargo::rustc-env=TURBOEDGE_UNCORE_MIN={}", checked_opt("TURBOEDGE_UNCORE_MIN", "none", 8, 63));
+    println!("cargo::rustc-env=TURBOEDGE_UNCORE_MAX={}", checked_opt("TURBOEDGE_UNCORE_MAX", "none", 8, 63));
+    // All-core / ring ratio requests; none = the fused maximum (the unlock).
+    println!("cargo::rustc-env=TURBOEDGE_RATIO={}", checked_opt("TURBOEDGE_RATIO", "none", 8, 120));
+    println!("cargo::rustc-env=TURBOEDGE_RING={}", checked_opt("TURBOEDGE_RING", "none", 8, 120));
     let cpu2 = choice("TURBOEDGE_CPU2", "same", &[("same", "same"), ("off", "off"), ("custom", "custom")]);
     println!("cargo::rustc-env=TURBOEDGE_CPU2={cpu2}");
     // The second socket's own values, for TURBOEDGE_CPU2=custom (SVID is shared).
@@ -111,8 +125,10 @@ fn main() {
     println!("cargo::rustc-env=TURBOEDGE_CPU2_CACHE_MV={}", checked("TURBOEDGE_CPU2_CACHE_MV", env_or("TURBOEDGE_CPU2_CACHE_MV", "0"), -1000, 1000));
     println!("cargo::rustc-env=TURBOEDGE_CPU2_SA_MV={}", checked("TURBOEDGE_CPU2_SA_MV", env_or("TURBOEDGE_CPU2_SA_MV", "0"), -1000, 1000));
     println!("cargo::rustc-env=TURBOEDGE_CPU2_VCCIN_MV={}", checked_opt("TURBOEDGE_CPU2_VCCIN_MV", "none", 1000, 2500));
-    println!("cargo::rustc-env=TURBOEDGE_CPU2_UNCORE_MIN={}", checked_opt("TURBOEDGE_CPU2_UNCORE_MIN", "none", 10, 33));
-    println!("cargo::rustc-env=TURBOEDGE_CPU2_UNCORE_MAX={}", checked_opt("TURBOEDGE_CPU2_UNCORE_MAX", "none", 10, 33));
+    println!("cargo::rustc-env=TURBOEDGE_CPU2_UNCORE_MIN={}", checked_opt("TURBOEDGE_CPU2_UNCORE_MIN", "none", 8, 63));
+    println!("cargo::rustc-env=TURBOEDGE_CPU2_UNCORE_MAX={}", checked_opt("TURBOEDGE_CPU2_UNCORE_MAX", "none", 8, 63));
+    println!("cargo::rustc-env=TURBOEDGE_CPU2_RATIO={}", checked_opt("TURBOEDGE_CPU2_RATIO", "none", 8, 120));
+    println!("cargo::rustc-env=TURBOEDGE_CPU2_RING={}", checked_opt("TURBOEDGE_CPU2_RING", "none", 8, 120));
     println!("cargo::rustc-env=TURBOEDGE_TURBO={}", choice("TURBOEDGE_TURBO", "on", &[("on", "1"), ("off", "0")]));
     println!("cargo::rustc-env=TURBOEDGE_OC_LOCK={}", choice("TURBOEDGE_OC_LOCK", "on", &[("on", "1"), ("off", "0")]));
     println!("cargo::rustc-env=TURBOEDGE_BEEP={}", choice("TURBOEDGE_BEEP", "off", &[("low", "4000"), ("med", "1000"), ("high", "256"), ("off", "0")]));

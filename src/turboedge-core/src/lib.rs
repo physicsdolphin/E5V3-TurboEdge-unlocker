@@ -91,9 +91,15 @@ pub struct CpuConfig {
     /// SVID telemetry / FIVR "bug" disable (bit 31 of the cmd 0x13 payload).
     /// Only meaningful together with `vccin_mv: Some(_)`.
     pub svid_disable: bool,
-    /// Uncore ratio window `(min, max)` in 100 MHz units, 10..=33.
-    /// `None` = do not touch MSR 0x620.
+    /// Uncore ratio window `(min, max)` in 100 MHz units, 8..=63 (the
+    /// hardware clamps what it does not like). `None` = do not touch MSR 0x620.
     pub uncore: Option<(u8, u8)>,
+    /// All-core ratio to request instead of the fused maximum read from the
+    /// mailbox (8..=120). `None` = the fused maximum, ser8989 behavior.
+    pub core_ratio: Option<u8>,
+    /// Ring / cache ratio for the cmd 0x211 request byte (8..=120).
+    /// `None` = the fused maximum.
+    pub ring_ratio: Option<u8>,
 }
 
 impl CpuConfig {
@@ -105,6 +111,8 @@ impl CpuConfig {
         vccin_mv: None,
         svid_disable: false,
         uncore: None,
+        core_ratio: None,
+        ring_ratio: None,
     };
 }
 
@@ -132,6 +140,7 @@ pub enum ConfigError {
     VccinOutOfRange(i32),
     UncoreOutOfRange(u8),
     UncoreMinAboveMax(u8, u8),
+    RatioOutOfRange(u8),
     SvidWithoutVccin,
 }
 
@@ -142,7 +151,8 @@ impl fmt::Display for ConfigError {
             ConfigError::CacheOffsetOutOfRange(v) => write!(f, "cache offset {v} mV outside ±1000"),
             ConfigError::SaOffsetOutOfRange(v) => write!(f, "SA offset {v} mV outside ±1000"),
             ConfigError::VccinOutOfRange(v) => write!(f, "VCCIN {v} mV outside 1000..=2500"),
-            ConfigError::UncoreOutOfRange(v) => write!(f, "uncore ratio {v} outside 10..=33"),
+            ConfigError::UncoreOutOfRange(v) => write!(f, "uncore ratio {v} outside 8..=63"),
+            ConfigError::RatioOutOfRange(v) => write!(f, "ratio {v} outside 8..=120"),
             ConfigError::UncoreMinAboveMax(a, b) => write!(f, "uncore min {a} above max {b}"),
             ConfigError::SvidWithoutVccin => {
                 write!(f, "svid_disable requires an explicit vccin_mv (payload rides on cmd 0x13)")
@@ -161,7 +171,7 @@ fn check_offset(v: i32, e: impl Fn(i32) -> ConfigError) -> Result<(), ConfigErro
 
 impl CpuConfig {
     /// Validate ranges (S3TurboTool parity: offsets ±1000 mV, VCCIN
-    /// 1000–2500 mV, uncore 10–33 with min ≤ max).
+    /// 1000–2500 mV, uncore 8–63 with min ≤ max, ratios 8–120).
     pub fn validate(&self) -> Result<(), ConfigError> {
         check_offset(self.core_mv, ConfigError::CoreOffsetOutOfRange)?;
         check_offset(self.cache_mv, ConfigError::CacheOffsetOutOfRange)?;
@@ -173,12 +183,17 @@ impl CpuConfig {
         }
         if let Some((min, max)) = self.uncore {
             for r in [min, max] {
-                if !(10..=33).contains(&r) {
+                if !(8..=63).contains(&r) {
                     return Err(ConfigError::UncoreOutOfRange(r));
                 }
             }
             if min > max {
                 return Err(ConfigError::UncoreMinAboveMax(min, max));
+            }
+        }
+        for r in [self.core_ratio, self.ring_ratio].into_iter().flatten() {
+            if !(8..=120).contains(&r) {
+                return Err(ConfigError::RatioOutOfRange(r));
             }
         }
         if self.svid_disable && self.vccin_mv.is_none() {
@@ -291,17 +306,21 @@ pub fn program_steps<'a>(
 ) -> &'a [Step] {
     assert!(out.len() >= MAX_STEPS, "step buffer too small");
     let mut s = StepBuf::new(out);
-    if cfg.core_mv != 0 {
+    // The low byte of the offset commands is the ratio request for that
+    // domain: the fused maximum by default, or a value of the user's choosing.
+    let core_ratio = cfg.core_ratio.unwrap_or(caps.core_max_ratio);
+    let ring_ratio = cfg.ring_ratio.unwrap_or(caps.cache_max_ratio);
+    if cfg.core_mv != 0 || cfg.core_ratio.is_some() {
         s.push(Step::Mailbox {
             cmd: mailbox_cmd::SET_CORE_OFFSET,
-            data: voltage_payload(cfg.core_mv) | caps.core_max_ratio as u32,
+            data: voltage_payload(cfg.core_mv) | u32::from(core_ratio),
             check_status: true,
         });
     }
-    if cfg.cache_mv != 0 {
+    if cfg.cache_mv != 0 || cfg.ring_ratio.is_some() {
         s.push(Step::Mailbox {
             cmd: mailbox_cmd::SET_CACHE_OFFSET,
-            data: voltage_payload(cfg.cache_mv) | caps.cache_max_ratio as u32,
+            data: voltage_payload(cfg.cache_mv) | u32::from(ring_ratio),
             check_status: true,
         });
     }
@@ -323,7 +342,9 @@ pub fn program_steps<'a>(
         s.push(Step::MsrWriteLowPreserveHigh { msr: MSR_UNCORE_RATIO_LIMIT, low: uncore_dword(min, max) });
     }
     if turbo_unlock {
-        let rep = replicate_ratio(caps.core_max_ratio);
+        // The chosen ratio (default: the fused maximum) into every bin —
+        // that is the all-core unlock.
+        let rep = replicate_ratio(cfg.core_ratio.unwrap_or(caps.core_max_ratio));
         s.push(Step::MsrWrite { msr: MSR_TURBO_RATIO_LIMIT, value: u64::from(rep) << 32 | u64::from(rep) });
         s.push(Step::MsrWrite { msr: MSR_TURBO_RATIO_LIMIT_SECONDARY, value: u64::from(rep) << 32 | u64::from(rep) });
         s.push(Step::MsrWrite {
@@ -470,6 +491,8 @@ mod tests {
             vccin_mv: Some(1800),
             svid_disable: true,
             uncore: None,
+            core_ratio: None,
+            ring_ratio: None,
         };
         let caps = Caps { core_max_ratio: 33, cache_max_ratio: 33 };
         let mut buf = [STEP_PLACEHOLDER; MAX_STEPS];
@@ -498,6 +521,8 @@ mod tests {
             vccin_mv: Some(1800),
             svid_disable: true,
             uncore: Some((12, 33)),
+            core_ratio: None,
+            ring_ratio: None,
         };
         let caps = Caps { core_max_ratio: 33, cache_max_ratio: 33 };
         let mut buf = [STEP_PLACEHOLDER; MAX_STEPS];
@@ -526,6 +551,8 @@ mod tests {
             vccin_mv: Some(1800),
             svid_disable: false,
             uncore: Some((33, 33)),
+            core_ratio: None,
+            ring_ratio: None,
         };
         let caps = Caps { core_max_ratio: 29, cache_max_ratio: 27 };
         let mut buf = [STEP_PLACEHOLDER; MAX_STEPS];
@@ -589,11 +616,11 @@ mod tests {
             Err(ConfigError::VccinOutOfRange(999))
         );
         assert_eq!(
-            CpuConfig { uncore: Some((34, 33)), ..CpuConfig::IDENTITY }.validate(),
-            Err(ConfigError::UncoreOutOfRange(34))
+            CpuConfig { uncore: Some((64, 33)), ..CpuConfig::IDENTITY }.validate(),
+            Err(ConfigError::UncoreOutOfRange(64))
         );
         assert_eq!(
-            CpuConfig { uncore: Some((30, 20)), ..CpuConfig::IDENTITY }.validate(),
+            CpuConfig { uncore: Some((30, 20)), core_ratio: Some(7), ..CpuConfig::IDENTITY }.validate(),
             Err(ConfigError::UncoreMinAboveMax(30, 20))
         );
         assert_eq!(

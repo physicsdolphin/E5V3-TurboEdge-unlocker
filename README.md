@@ -27,7 +27,7 @@ Haswell-EP ships with an on-die base microcode ROM; the BIOS also loads a patch 
 ## Quick start
 
 ```bash
-# host-side unit tests: 20 in turboedge-core, 15 in dellimg
+# host-side unit tests: 21 in turboedge-core, 15 in dellimg
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -50,15 +50,15 @@ The other deliverables are the compiled PE images: `turboedge-dxe.efi` (the bare
 
 | file | sha256 |
 |---|---|
-| `turboedge-dxe.efi` | `e24bed4446da55b1124de30768e442b09a676c2ef53e42a29e4d3a7e0959e0d8` |
-| `turboedge-dxe.ffs` | `3c3cf02e682903e91c28e3ecdf913861c77742a01f7b28e177ccf04454102407` |
+| `turboedge-dxe.efi` | `233dbf39099e6f275d0f2a98fa5acfa70159d7b98cbf91b01362b0fc53f6f0d0` |
+| `turboedge-dxe.ffs` | `0dcae052ddcc72bdd666fccabec914164f3c75c95b3d9d845f533c91b5b0c4ce` |
 | `turboedge.efi` | `17878a3c59fcf078c5a96c7c87ccafdbb66c70b196e2b1fc4da62fa4192e1d22` |
 
-Identical sources give identical bytes (`/Brepro`: the PE time stamp is a content hash), so a rebuilt default driver must reproduce these hashes. A driver built with other parameters differs in exactly its 48-byte parameter block and 8 bytes of that time stamp.
+Identical sources give identical bytes (`/Brepro`: the PE time stamp is a content hash), so a rebuilt default driver must reproduce these hashes. A driver built with other parameters differs in exactly its 56-byte parameter block and 8 bytes of that time stamp.
 
 ### Driver parameters
 
-The driver has no command line. Its configuration is a 48-byte parameter block (`TECF`, in its own `.tepara` section, with a checksum) that the driver reads back at boot: the block is the **only** place the values live — the code does not depend on them. A damaged block (failed checksum) makes the driver a no-op instead of applying unknown values.
+The driver has no command line. Its configuration is a 56-byte parameter block (`TECF`, in its own `.tepara` section, with a checksum) that the driver reads back at boot: the block is the **only** place the values live — the code does not depend on them. A damaged block (failed checksum) makes the driver a no-op instead of applying unknown values.
 
 There are two ways to get an FFS with the parameters you want, and they give the same driver:
 
@@ -70,16 +70,18 @@ $d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33
 $d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33
 ```
 
-`tune` changes the 48 bytes of the block and its checksum, nothing else: the result differs from `bake` only in 8 bytes of content-keyed linker time stamp that firmware never reads. Start from the default build, or from a tuned one to move on from there (`dellimg params <file>` shows what a driver or image currently carries).
+`tune` changes the 56 bytes of the block and its checksum, nothing else: the result differs from `bake` only in 8 bytes of content-keyed linker time stamp that firmware never reads. Start from the default build, or from a tuned one to move on from there (`dellimg params <file>` shows what a driver or image currently carries).
 
 | parameter | meaning |
 |---|---|
 | `core`, `cache`, `sa` `<mV>` | FIVR voltage offsets, −1000…1000 (0 = leave alone) |
 | `vccin` `<mV\|none>` | fixed VCCIN, 1000…2500 |
-| `svid` `on\|off` | the SVID-telemetry "FIVR bug" bit that rides on the VCCIN command; `svid on` gives a socket without a VCCIN the validated 1800 mV unless its `vccin` is named |
-| `uncore` `<min> <max>\|none` | uncore ratio window, 10…33 (MSR 0x620) |
+| `svid` `[1\|2]` `on\|off` | the SVID-telemetry "FIVR bug" bit, one per socket; rides on that socket's VCCIN command — `svid on` gives a socket without a VCCIN the validated 1800 mV unless its `vccin` is named |
+| `uncore` `<min> <max>\|none` | uncore ratio window, 8…63 (MSR 0x620); the hardware clamps what it does not like |
 | `cpu2` `same\|off\|custom` | second socket: same as the first / untouched / its own values |
 | `core2`, `cache2`, `sa2`, `vccin2`, `uncore2` | the second socket's own values (implies `cpu2 custom`) |
+| `ratio` `[1\|2]` `<n\|none>` | all-core ratio to request instead of the fused single-core maximum (8…120): the value written to the mailbox request byte and to every bin of MSR 0x1AD/0x1AE/0x1AF. `ratio` with no number of cores = the fused maximum (the unlock as ser8989 does it) |
+| `ring` `[1\|2]` `<n\|none>` | ring / cache ratio of the cache-domain mailbox request (8…120), same default |
 | `turbo` `on\|off` | the all-core unlock (MSR 0x1AD/0x1AE/0x1AF) |
 | `lock` `on\|off` | lock the overrides (MSR 0x194 bit 20) once programmed |
 | `beep` `off\|low\|med\|high` | one confirmation tone |

@@ -89,6 +89,8 @@ const fn cpu1_config() -> CpuConfig {
             (Some(min), Some(max)) => Some((min, max)),
             _ => None,
         },
+        core_ratio: parse_opt_u8(env!("TURBOEDGE_RATIO")),
+        ring_ratio: parse_opt_u8(env!("TURBOEDGE_RING")),
     }
 }
 
@@ -111,11 +113,19 @@ const fn cpu2_config(cpu1: CpuConfig) -> CpuConfig {
                 Some(v) => Some(v as u16),
                 None => None,
             },
-            svid_disable: cpu1.svid_disable,
+            svid_disable: if str_eq(env!("TURBOEDGE_SVID2"), "1") {
+                true
+            } else if str_eq(env!("TURBOEDGE_SVID2"), "0") {
+                false
+            } else {
+                cpu1.svid_disable // "all"
+            },
             uncore: match (min, max) {
                 (Some(min), Some(max)) => Some((min, max)),
                 _ => None,
             },
+            core_ratio: parse_opt_u8(env!("TURBOEDGE_CPU2_RATIO")),
+            ring_ratio: parse_opt_u8(env!("TURBOEDGE_CPU2_RING")),
         }
     }
 }

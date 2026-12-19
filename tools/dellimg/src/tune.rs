@@ -18,8 +18,10 @@ const DEFAULT_VCCIN_MV: u16 = 1800;
 
 pub const PARAMS_HELP: &str = "parameters (the words of the Shell application; a knob without a 2 goes to both sockets):
   core|cache|sa <mV>     core2|cache2|sa2 <mV>     voltage offsets, -1000..1000 (0 = leave alone)
+  ratio <n|none>        ratio2 <n|none>           all-core ratio instead of the fused maximum (8..120)
+  ring <n|none>         ring2 <n|none>            ring / cache ratio instead of the fused maximum
   vccin <mV|none>       vccin2 <mV|none>          fixed VCCIN, 1000..2500 mV
-  svid on|off                                     SVID-telemetry \"FIVR bug\" bit; rides on a VCCIN,
+  svid [1|2] on|off                               SVID-telemetry \"FIVR bug\" bit per socket; rides on a VCCIN,
                                                  so a socket left without one gets 1800 mV
   uncore <min> <max>    uncore2 <min> <max>       uncore ratio window, 10..33; or uncore none
   cpu2 same|off|custom                            second socket: same as the first / untouched / its own
@@ -37,6 +39,8 @@ enum Second {
 struct Tune {
     cpu: [CpuConfig; 2],
     svid: bool,
+    /// `None` follows `svid` (TURBOEDGE_SVID2=all).
+    svid2: Option<bool>,
     turbo_unlock: bool,
     oc_lock: bool,
     beep: Option<BeepTone>,
@@ -46,15 +50,24 @@ struct Tune {
 impl Tune {
     /// The `build.rs` defaults: the hardware-validated R630 preset.
     fn build_defaults() -> Tune {
-        let cpu = CpuConfig { core_mv: -25, cache_mv: 0, sa_mv: 0, vccin_mv: Some(1800), svid_disable: true, uncore: None };
-        Tune { cpu: [cpu; 2], svid: true, turbo_unlock: true, oc_lock: true, beep: None, second: Second::Follow }
+        let cpu = CpuConfig { core_mv: -25, cache_mv: 0, sa_mv: 0, vccin_mv: Some(1800), svid_disable: true, uncore: None, core_ratio: None, ring_ratio: None };
+        Tune { cpu: [cpu; 2], svid: true, svid2: None, turbo_unlock: true, oc_lock: true, beep: None, second: Second::Follow }
     }
 
     /// The configuration a block describes; nothing is edited yet.
     fn from_block(b: ParamBlock) -> Tune {
         let cfg = b.to_config();
         let second = if b.flags & flags::CPU2_SAME != 0 { Second::Follow } else if b.cpu2.is_identity() { Second::Off } else { Second::Own };
-        Tune { cpu: [cfg.cpu1, cfg.cpu2], svid: b.svid(), turbo_unlock: cfg.turbo_unlock, oc_lock: cfg.oc_lock, beep: cfg.beep, second }
+        let svid2 = b.svid2();
+        Tune {
+            cpu: [cfg.cpu1, cfg.cpu2],
+            svid: b.svid(),
+            svid2: (svid2 != b.svid()).then_some(svid2),
+            turbo_unlock: cfg.turbo_unlock,
+            oc_lock: cfg.oc_lock,
+            beep: cfg.beep,
+            second,
+        }
     }
 
     /// The block for everything said so far; out-of-range values are refused
@@ -62,9 +75,10 @@ impl Tune {
     fn block(&self) -> Result<ParamBlock, String> {
         // The SVID flag rides on the VCCIN command; nothing to ride on, no flag.
         let svid = self.svid && self.cpu[0].vccin_mv.is_some();
+        let svid2 = self.svid2.unwrap_or(self.svid) && self.cpu[1].vccin_mv.is_some();
         let cfg = Config {
             cpu1: CpuConfig { svid_disable: svid, ..self.cpu[0] },
-            cpu2: CpuConfig { svid_disable: svid && self.cpu[1].vccin_mv.is_some(), ..self.cpu[1] },
+            cpu2: CpuConfig { svid_disable: svid2, ..self.cpu[1] },
             turbo_unlock: self.turbo_unlock,
             oc_lock: self.oc_lock,
             beep: self.beep,
@@ -92,8 +106,18 @@ impl Tune {
             ("TURBOEDGE_SA_MV", c1.sa_mv.to_string()),
             ("TURBOEDGE_VCCIN_MV", opt(c1.vccin_mv)),
             ("TURBOEDGE_SVID", if self.svid { "on".into() } else { "off".into() }),
+            (
+                "TURBOEDGE_SVID2",
+                match self.svid2 {
+                    None => "all".into(),
+                    Some(true) => "on".into(),
+                    Some(false) => "off".into(),
+                },
+            ),
             ("TURBOEDGE_UNCORE_MIN", c1.uncore.map(|w| w.0.to_string()).unwrap_or_else(|| "none".into())),
             ("TURBOEDGE_UNCORE_MAX", c1.uncore.map(|w| w.1.to_string()).unwrap_or_else(|| "none".into())),
+            ("TURBOEDGE_RATIO", c1.core_ratio.map(|r| r.to_string()).unwrap_or_else(|| "none".into())),
+            ("TURBOEDGE_RING", c1.ring_ratio.map(|r| r.to_string()).unwrap_or_else(|| "none".into())),
         ];
         match self.second {
             Second::Follow => e.push(("TURBOEDGE_CPU2", "same".into())),
@@ -107,6 +131,8 @@ impl Tune {
                     ("TURBOEDGE_CPU2_VCCIN_MV", opt(c2.vccin_mv)),
                     ("TURBOEDGE_CPU2_UNCORE_MIN", c2.uncore.map(|w| w.0.to_string()).unwrap_or_else(|| "none".into())),
                     ("TURBOEDGE_CPU2_UNCORE_MAX", c2.uncore.map(|w| w.1.to_string()).unwrap_or_else(|| "none".into())),
+                    ("TURBOEDGE_CPU2_RATIO", c2.core_ratio.map(|r| r.to_string()).unwrap_or_else(|| "none".into())),
+                    ("TURBOEDGE_CPU2_RING", c2.ring_ratio.map(|r| r.to_string()).unwrap_or_else(|| "none".into())),
                 ]);
             }
         }
@@ -148,8 +174,8 @@ impl Tune {
         while i < toks.len() {
             let t = toks[i].as_str();
             let (name, s): (Option<&str>, usize) = match t {
-                "core" | "cache" | "sa" | "vccin" | "uncore" => (Some(t), 0),
-                "core2" | "cache2" | "sa2" | "vccin2" | "uncore2" => (Some(&t[..t.len() - 1]), 1),
+                "core" | "cache" | "sa" | "vccin" | "uncore" | "ratio" | "ring" | "svid" => (Some(t), 0),
+                "core2" | "cache2" | "sa2" | "vccin2" | "uncore2" | "ratio2" | "ring2" | "svid2" => (Some(&t[..t.len() - 1]), 1),
                 _ => (None, 0),
             };
             if let Some(name) = name {
@@ -162,6 +188,16 @@ impl Tune {
                         vccin_given[s] = true;
                         c.vccin_mv = vccin("vccin", take(toks, &mut i, "vccin")?)?;
                     }
+                    "svid" => {} // handled after the match, with self.svid / self.svid2
+                    "ratio" | "ring" => {
+                        let word = take(toks, &mut i, name)?;
+                        let r = if word == "none" { None } else { Some(num(name, word)? as u8) };
+                        if name == "ratio" {
+                            c.core_ratio = r;
+                        } else {
+                            c.ring_ratio = r;
+                        }
+                    }
                     _ => {
                         let min = take(toks, &mut i, "uncore min")?;
                         c.uncore = if min == "none" {
@@ -172,16 +208,21 @@ impl Tune {
                         };
                     }
                 }
+                if name == "svid" {
+                    let on = switch("svid", take(toks, &mut i, "svid")?)?;
+                    svid_given = true;
+                    if s == 0 {
+                        self.svid = on;
+                    } else {
+                        self.svid2 = Some(on);
+                    }
+                }
                 // a knob addressed to the second socket
                 if s == 1 {
                     own = true;
                 }
             } else {
                 match t {
-                    "svid" => {
-                        svid_given = true;
-                        self.svid = switch("svid", take(toks, &mut i, "svid")?)?;
-                    }
                     "turbo" => self.turbo_unlock = switch("turbo", take(toks, &mut i, "turbo")?)?,
                     "lock" => self.oc_lock = switch("lock", take(toks, &mut i, "lock")?)?,
                     "beep" => {
@@ -215,9 +256,10 @@ impl Tune {
         }
         // `svid on` rides on a VCCIN: a socket left without one gets the
         // validated 1800 mV, unless its VCCIN was named explicitly.
-        if svid_given && self.svid {
+        if svid_given {
             for (s, c) in self.cpu.iter_mut().enumerate() {
-                if c.vccin_mv.is_none() && !vccin_given[s] && (s == 0 || self.second != Second::Off) {
+                let on = if s == 0 { self.svid } else { self.svid2.unwrap_or(self.svid) };
+                if on && c.vccin_mv.is_none() && !vccin_given[s] && (s == 0 || self.second != Second::Off) {
                     c.vccin_mv = Some(DEFAULT_VCCIN_MV);
                 }
             }
@@ -443,11 +485,25 @@ mod tests {
         let b = tuned(&base, "core -50 core2 -40 vccin2 none");
         assert_eq!((b.cpu1.core_mv, b.cpu2.core_mv, b.cpu2.vccin_mv), (-50, -40, 0));
         assert_eq!(b.flags & flags::CPU2_SAME, 0);
+        let b = tuned(&base, "ratio 33 ring 30");
+        assert_eq!((b.cpu1.core_ratio, b.cpu2.core_ratio, b.cpu1.ring_ratio, b.cpu2.ring_ratio), (33, 33, 30, 30));
+        assert!(format!("{b}").contains("; ratio 33 fixed"));
+        let b = tuned(&base, "ratio2 31 ring2 none");
+        assert_eq!((b.cpu2.core_ratio, b.cpu2.ring_ratio), (31, 0));
         let b = tuned(&base, "core -50 cpu2 off");
         assert!(b.cpu2.is_identity());
         let b = tuned(&base, "cpu2 custom core2 -30 cache2 -10 uncore2 12 30");
         assert_eq!((b.cpu2.core_mv, b.cpu2.cache_mv, b.cpu2.uncore_min, b.cpu2.uncore_max), (-30, -10, 12, 30));
         assert_eq!(b.cpu1.core_mv, -25);
+        assert_eq!((b.svid(), b.svid2()), (true, true));
+        let b = tuned(&base, "svid2 off");
+        assert_eq!((b.svid(), b.svid2()), (true, false));
+        assert!(format!("{}", b.knobs()).contains("TURBOEDGE_SVID=on TURBOEDGE_SVID2=off"));
+        let b = tuned(&base, "svid off svid2 on");
+        assert_eq!((b.svid(), b.svid2()), (false, true));
+        // cpu2 off: no VCCIN, so the second socket's SVID bit cannot ride
+        let b = tuned(&base, "cpu2 off svid2 on");
+        assert_eq!((b.svid(), b.svid2()), (true, false));
         // `cpu2 same` after a `*2` knob is the last word
         let b = tuned(&base, "core2 -40 cpu2 same");
         assert_eq!(b.flags & flags::CPU2_SAME, flags::CPU2_SAME);
@@ -485,7 +541,7 @@ mod tests {
             let mut t = Tune::from_block(base);
             t.apply(&toks(p)).and_then(|_| t.block()).is_err()
         };
-        for p in ["core -1500", "vccin 999", "uncore 40 33", "uncore2 33 12", "vccin2", "beep loud", "frequency 4300", "cpu2 maybe"] {
+        for p in ["core -1500", "vccin 999", "uncore 40 33", "uncore2 33 12", "vccin2", "beep loud", "frequency 4300", "cpu2 maybe", "ratio 200", "ring 7", "ratio2"] {
             assert!(refused(p), "{p}");
         }
         for p in ["cache 0", "vccin none svid on", "uncore none", "cpu2 off", "core2 -70 sa2 -5", "svid off"] {

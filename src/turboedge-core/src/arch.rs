@@ -7,6 +7,9 @@
 use core::arch::asm;
 
 /// `rdmsr` → (EAX, EDX).
+///
+/// # Safety
+/// `msr` must exist on the CPU; a reserved index raises #GP.
 #[inline]
 pub unsafe fn rdmsr(msr: u32) -> (u32, u32) {
     let (lo, hi): (u32, u32);
@@ -17,6 +20,9 @@ pub unsafe fn rdmsr(msr: u32) -> (u32, u32) {
 }
 
 /// `wrmsr` with the value split per the register pair.
+///
+/// # Safety
+/// `msr` must exist and accept the written value; reserved bits raise #GP.
 #[inline]
 pub unsafe fn wrmsr(msr: u32, lo: u32, hi: u32) {
     unsafe {
@@ -25,6 +31,9 @@ pub unsafe fn wrmsr(msr: u32, lo: u32, hi: u32) {
 }
 
 /// Full 64-bit write helper: value = EDX:EAX.
+///
+/// # Safety
+/// Same contract as [`wrmsr`].
 #[inline]
 pub unsafe fn wrmsr64(msr: u32, value: u64) {
     unsafe { wrmsr(msr, value as u32, (value >> 32) as u32) }
@@ -33,6 +42,9 @@ pub unsafe fn wrmsr64(msr: u32, value: u64) {
 /// `cpuid` leaf → EAX (all we need: CPUID(1).EAX stepping check).
 /// EBX/ECX/EDX are clobbered (EBX is LLVM-reserved on this target and needs
 /// no declaration).
+///
+/// # Safety
+/// `cpuid` never faults; the caller decides whether the leaf is meaningful.
 #[inline]
 pub unsafe fn cpuid_eax(leaf: u32) -> u32 {
     let a: u32;
@@ -42,11 +54,19 @@ pub unsafe fn cpuid_eax(leaf: u32) -> u32 {
     a
 }
 
+/// Byte out to an I/O port.
+///
+/// # Safety
+/// `port` must belong to a device that tolerates writes.
 #[inline]
 pub unsafe fn outb(port: u16, val: u8) {
     unsafe { asm!("out dx, al", in("dx") port, in("al") val, options(nostack, preserves_flags)) }
 }
 
+/// Byte in from an I/O port.
+///
+/// # Safety
+/// `port` must belong to a device that answers reads.
 #[inline]
 pub unsafe fn inb(port: u16) -> u8 {
     let v: u8;
@@ -74,6 +94,10 @@ unsafe fn beep_delay() {
 
 /// One PIT channel-2 beep. `divisor` is the tone (smaller = higher);
 /// 4000 = low, 1000 = medium, 256 = high (S3TurboTool "Тональность").
+/// Beep via PIT channel 2 for the ser8989 duration.
+///
+/// # Safety
+/// Fiddles with port 0x61 and PIT state; call before any other PIT user exists.
 pub unsafe fn pit_beep(divisor: u16) {
     unsafe {
         let saved = inb(0x61);

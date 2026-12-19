@@ -15,7 +15,9 @@
 //!
 //! Parameter keys (bare form applies to both sockets, `1`/`2` suffixes target
 //! one): `core|cache|sa <mV>`, `vccin <mV|none>`, `svid on|off`,
-//! `uncore <min> <max>|none`, `turbo on|off`, `lock on|off`,
+//! `uncore <min> <max>|none` (8..63), `ratio|ring <n|none>` (all-core / ring
+//! ratio instead of the fused maximum, 8..120; the `svid`/`ratio`/`ring`
+//! keys also take `1`/`2` suffixes), `turbo on|off`, `lock on|off`,
 //! `beep low|med|high|off`.
 
 #![no_std]
@@ -142,15 +144,14 @@ impl Out {
     fn hex(&mut self, digits: usize, mut v: u64) {
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let mut tmp = [0u8; 16];
-        for i in 0..digits {
-            tmp[i] = HEX[(v & 0xF) as usize];
+        for (i, slot) in tmp.iter_mut().enumerate().take(digits) {
+            *slot = HEX[(v & 0xF) as usize];
             v >>= 4;
         }
-        let mut i = digits;
-        while i > 0 {
-            i -= 1;
-            self.push(tmp[i]);
+        for &d in &tmp[..digits] {
+            self.push(d);
         }
+        // the digits were produced low-first, tmp[..digits] now reads high-first
     }
 
     fn u32_hex(&mut self, v: u32) {
@@ -434,8 +435,18 @@ fn parse_apply(toks: &[&[u16]]) -> Result<ApplyRequest, ParseError> {
             ("vccin", Some(0))
         } else if eq_ignore_case(t, "vccin2") {
             ("vccin", Some(1))
-        } else if eq_ignore_case(t, "svid") {
-            ("svid", None)
+        } else if eq_ignore_case(t, "svid") || eq_ignore_case(t, "svid1") {
+            ("svid", Some(0))
+        } else if eq_ignore_case(t, "svid2") {
+            ("svid", Some(1))
+        } else if eq_ignore_case(t, "ratio") || eq_ignore_case(t, "ratio1") {
+            ("ratio", Some(0))
+        } else if eq_ignore_case(t, "ratio2") {
+            ("ratio", Some(1))
+        } else if eq_ignore_case(t, "ring") || eq_ignore_case(t, "ring1") {
+            ("ring", Some(0))
+        } else if eq_ignore_case(t, "ring2") {
+            ("ring", Some(1))
         } else if eq_ignore_case(t, "uncore") {
             ("uncore", None)
         } else if eq_ignore_case(t, "turbo") {
@@ -484,8 +495,29 @@ fn parse_apply(toks: &[&[u16]]) -> Result<ApplyRequest, ParseError> {
             }
             "svid" => {
                 let on = read_on_off(next_tok(toks, &mut i)?)?;
-                for s in req.sockets.iter_mut() {
-                    s.cpu.svid_disable = on;
+                for &s in targets.iter() {
+                    req.sockets[s].cpu.svid_disable = on;
+                    req.sockets[s].present = true;
+                }
+            }
+            "ratio" | "ring" => {
+                let w = next_tok(toks, &mut i)?;
+                let r = if eq_ignore_case(w, "none") {
+                    None
+                } else {
+                    let v = parse_i32_tok(w).ok_or(ParseError::BadValue(base))?;
+                    if !(8..=120).contains(&v) {
+                        return Err(ParseError::BadValue(base));
+                    }
+                    Some(v as u8)
+                };
+                for &s in targets.iter() {
+                    if base == "ratio" {
+                        req.sockets[s].cpu.core_ratio = r;
+                    } else {
+                        req.sockets[s].cpu.ring_ratio = r;
+                    }
+                    req.sockets[s].present = true;
                 }
             }
             "uncore" => {
@@ -497,7 +529,7 @@ fn parse_apply(toks: &[&[u16]]) -> Result<ApplyRequest, ParseError> {
                 } else {
                     let min = parse_i32_tok(w).ok_or(ParseError::BadValue("uncore min"))?;
                     let max = parse_i32_tok(next_tok(toks, &mut i)?).ok_or(ParseError::BadValue("uncore max"))?;
-                    if !(10..=33).contains(&min) || !(10..=33).contains(&max) || min > max {
+                    if !(8..=63).contains(&min) || !(8..=63).contains(&max) || min > max {
                         return Err(ParseError::BadValue("uncore"));
                     }
                     for s in req.sockets.iter_mut() {
@@ -779,7 +811,8 @@ fn config_error_str(e: ConfigError) -> &'static str {
         ConfigError::CacheOffsetOutOfRange(_) => "cache offset outside ±1000 mV",
         ConfigError::SaOffsetOutOfRange(_) => "sa offset outside ±1000 mV",
         ConfigError::VccinOutOfRange(_) => "vccin outside 1000..2500 mV",
-        ConfigError::UncoreOutOfRange(_) => "uncore ratio outside 10..33",
+        ConfigError::UncoreOutOfRange(_) => "uncore ratio outside 8..63",
+        ConfigError::RatioOutOfRange(_) => "ratio outside 8..120",
         ConfigError::UncoreMinAboveMax(_, _) => "uncore min above max",
         ConfigError::SvidWithoutVccin => "svid requires an explicit vccin",
     }
@@ -789,7 +822,11 @@ fn config_error_str(e: ConfigError) -> &'static str {
 // Entry
 // ---------------------------------------------------------------------------
 
+/// UEFI image entry point. The firmware hands us a valid handle and system
+/// table (and this binary is only ever run by a firmware/Shell that did so),
+/// which is why dereferencing them here does not need an `unsafe` wrapper.
 #[no_mangle]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
     let mut out = Out::new(st);
     out.str("\nTurboEdge v");
