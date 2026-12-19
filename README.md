@@ -6,9 +6,11 @@ A clean-room, fully source-owned Rust successor to the closed-source `ser8989` D
 
 ## Status
 
-* **Hardware-validated**: the unlock sequence on a Dell R630 (dual E5-2678 v3, BIOS 2.19.0), using the patched ser8989 driver this project was derived from. The Dell-specific findings (early dispatch, ConOut hang, DEPEX) are in [docs/ser8989-re.md](docs/ser8989-re.md).
-* **Structurally verified, not yet flashed**: the Rust `turboedge-dxe` driver and the images `dellimg` produces. The encodings are unit-tested against the hardware-validated payloads, and the complete pipeline was run over **every BIOS version Dell lists for the generation — 167 versions across the 7 product lines** ([below](#validation-across-the-13g-line-up)). The driver fits in every one of them and each one carries the firmware structures it depends on.
-* **Not verified**: anything on hardware other than that one R630 — in particular the Rust driver itself, and the BIOS versions whose firmware differs statically from the validated image (listed below).
+* **Hardware-validated on two machines**:
+  * Dell R630 (dual E5-2678 v3, BIOS 2.19.0) with the patched ser8989 driver this project was derived from — the original unlock sequence and the Dell-specific findings (early dispatch, ConOut hang, DEPEX) in [docs/ser8989-re.md](docs/ser8989-re.md).
+  * Dell R730 (dual E5-2643 v3, BIOS 2.19.0, image built from the machine's own flash readout so its NVRAM settings survived) with the Rust `turboedge-dxe` driver: per-core-count turbo bins (37/37/36/36/35/35 on CPU1, 34/34/33/33/32/32 on CPU2), per-socket SVID disable + fixed VCCIN on one socket only, per-socket uncore windows (a pinned 30 and a 10..35 window that still throttles down at idle), and a core offset — all confirmed from the OS.
+* **Structurally verified**: the complete pipeline was run over **every BIOS version Dell lists for the generation — 167 versions across the 7 product lines** ([below](#validation-across-the-13g-line-up)). The driver fits in every one of them and each one carries the firmware structures it depends on. Encodings are unit-tested against the hardware-validated payloads.
+* **Not verified**: anything on hardware other than those two machines, and the BIOS versions whose firmware differs statically from the validated image (listed below).
 
 ## What is in the box
 
