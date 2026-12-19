@@ -26,9 +26,10 @@ pub const PARAMS_HELP: &str = "parameters (the words of the Shell application; a
   vccin <mV|none>       vccin2 <mV|none>          fixed VCCIN, 1000..2500 mV
   svid [1|2] on|off                               SVID-telemetry \"FIVR bug\" bit per socket; rides on a VCCIN,
                                                  so a socket left without one gets 1800 mV
-  uncore <min> <max>    uncore2 <min> <max>       uncore ratio window, 10..33; or uncore none
+  uncore <min> <max>    uncore2 <min> <max>       uncore ratio window, 8..63; or uncore none
   cpu2 same|off|custom                            second socket: same as the first / untouched / its own
-  turbo on|off   lock on|off   beep off|low|med|high";
+  turbo [1|2] on|off    lock [1|2] on|off          turbo unlock / OC lock per socket (bare = both)
+  beep off|low|med|high";
 
 /// What a parameter list adds up to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,6 +47,9 @@ struct Tune {
     svid2: Option<bool>,
     turbo_unlock: bool,
     oc_lock: bool,
+    /// `None` follows the first socket's switches (`TURBOEDGE_TURBO2=all`).
+    turbo2: Option<bool>,
+    lock2: Option<bool>,
     beep: Option<BeepTone>,
     second: Second,
 }
@@ -54,7 +58,7 @@ impl Tune {
     /// The `build.rs` defaults: the hardware-validated R630 preset.
     fn build_defaults() -> Tune {
         let cpu = CpuConfig { core_mv: -25, cache_mv: 0, sa_mv: 0, vccin_mv: Some(1800), svid_disable: true, uncore: None, core_ratio: None, ring_ratio: None, bins: None };
-        Tune { cpu: [cpu; 2], svid: true, svid2: None, turbo_unlock: true, oc_lock: true, beep: None, second: Second::Follow }
+        Tune { cpu: [cpu; 2], svid: true, svid2: None, turbo_unlock: true, oc_lock: true, turbo2: None, lock2: None, beep: None, second: Second::Follow }
     }
 
     /// The configuration a block describes; nothing is edited yet.
@@ -68,6 +72,8 @@ impl Tune {
             svid2: (svid2 != b.svid()).then_some(svid2),
             turbo_unlock: cfg.turbo_unlock,
             oc_lock: cfg.oc_lock,
+            turbo2: (cfg.turbo_unlock2 != cfg.turbo_unlock).then_some(cfg.turbo_unlock2),
+            lock2: (cfg.oc_lock2 != cfg.oc_lock).then_some(cfg.oc_lock2),
             beep: cfg.beep,
             second,
         }
@@ -84,6 +90,8 @@ impl Tune {
             cpu2: CpuConfig { svid_disable: svid2, ..self.cpu[1] },
             turbo_unlock: self.turbo_unlock,
             oc_lock: self.oc_lock,
+            turbo_unlock2: self.turbo2.unwrap_or(self.turbo_unlock),
+            oc_lock2: self.lock2.unwrap_or(self.oc_lock),
             beep: self.beep,
         };
         // build.rs refuses an offset beyond ±1000 mV instead of clamping it
@@ -149,7 +157,21 @@ impl Tune {
         };
         e.extend([
             ("TURBOEDGE_TURBO", onoff(self.turbo_unlock)),
+            (
+                "TURBOEDGE_TURBO2",
+                match self.turbo2 {
+                    Some(v) => onoff(v),
+                    None => "all".into(),
+                },
+            ),
             ("TURBOEDGE_OC_LOCK", onoff(self.oc_lock)),
+            (
+                "TURBOEDGE_OC_LOCK2",
+                match self.lock2 {
+                    Some(v) => onoff(v),
+                    None => "all".into(),
+                },
+            ),
             ("TURBOEDGE_BEEP", beep.into()),
         ]);
         e
@@ -196,7 +218,7 @@ impl Tune {
                     "svid" => {} // handled after the match, with self.svid / self.svid2
                     "bins" => {
                         let word = take(toks, &mut i, "bins")?;
-                        c.bins = parse_bins(&word)?;
+                        c.bins = parse_bins(word)?;
                     }
                     "ratio" | "ring" => {
                         let word = take(toks, &mut i, name)?;
@@ -232,8 +254,24 @@ impl Tune {
                 }
             } else {
                 match t {
-                    "turbo" => self.turbo_unlock = switch("turbo", take(toks, &mut i, "turbo")?)?,
-                    "lock" => self.oc_lock = switch("lock", take(toks, &mut i, "lock")?)?,
+                    "turbo" | "turbo1" | "turbo2" => {
+                        let on = switch("turbo", take(toks, &mut i, "turbo")?)?;
+                        if t.ends_with('2') {
+                            self.turbo2 = Some(on);
+                            own = true;
+                        } else {
+                            self.turbo_unlock = on;
+                        }
+                    }
+                    "lock" | "lock1" | "lock2" => {
+                        let on = switch("lock", take(toks, &mut i, "lock")?)?;
+                        if t.ends_with('2') {
+                            self.lock2 = Some(on);
+                            own = true;
+                        } else {
+                            self.oc_lock = on;
+                        }
+                    }
                     "beep" => {
                         self.beep = match take(toks, &mut i, "beep")? {
                             "off" => None,
@@ -578,6 +616,32 @@ mod tests {
         // and the word alone was not there: nothing changes
         let b = tuned(&base, "core -40");
         assert_eq!((b.cpu1.vccin_mv, b.flags & flags::SVID_DISABLE), (0, 0));
+    }
+
+    #[test]
+    fn turbo_and_lock_per_socket() {
+        let base = Tune::build_defaults().block().unwrap();
+        // bare = both sockets
+        let b = tuned(&base, "turbo off");
+        assert_eq!(b.flags & flags::TURBO_UNLOCK, 0);
+        assert_eq!(b.flags & flags::TURBO_UNLOCK_CPU2, 0);
+        let b = tuned(&base, "lock off lock2 off");
+        assert_eq!(b.flags & flags::OC_LOCK, 0);
+        assert_eq!(b.flags & flags::OC_LOCK_CPU2, 0);
+        // `2` alone splits the sockets while CPU1 keeps its switch
+        let b = tuned(&base, "turbo2 off lock2 off");
+        assert_eq!(b.flags & flags::TURBO_UNLOCK, flags::TURBO_UNLOCK);
+        assert_eq!(b.flags & flags::TURBO_UNLOCK_CPU2, 0);
+        assert_eq!(b.flags & flags::OC_LOCK, flags::OC_LOCK);
+        assert_eq!(b.flags & flags::OC_LOCK_CPU2, 0);
+        assert!(format!("{b}").contains("beep off; CPU2 turbo off; CPU2 lock off"));
+        // the baked environment reproduces the same block
+        let env = Tune::from_block(b).env();
+        let get = |k: &str| env.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(get("TURBOEDGE_TURBO"), "on");
+        assert_eq!(get("TURBOEDGE_TURBO2"), "off");
+        assert_eq!(get("TURBOEDGE_OC_LOCK"), "on");
+        assert_eq!(get("TURBOEDGE_OC_LOCK2"), "off");
     }
 
     #[test]

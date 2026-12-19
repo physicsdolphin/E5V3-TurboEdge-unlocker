@@ -14,10 +14,10 @@ A clean-room, fully source-owned Rust successor to the closed-source `ser8989` D
 
 | component | what it is |
 |---|---|
-| `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, and the `TECF` parameter block format — 20 unit tests aligned to hardware-validated builds. Linked into both front-ends; not deployed on its own |
+| `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, and the `TECF` parameter block format — 23 unit tests aligned to hardware-validated builds. Linked into both front-ends; not deployed on its own |
 | `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Dual-socket, **no ConOut by design**, MP-Services-only DEPEX; its configuration is a checked parameter block read back at boot |
 | `src/turboedge-efi` | UEFI Shell application: runtime tuning and per-socket diagnostics from a USB stick |
-| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official package (Windows or Linux), extract, insert drivers, erase the 306F2 microcode, repair the FIT, pack FFS, report, verify, `bake`/`tune` — 15 unit tests |
+| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official package (Windows or Linux), extract, insert drivers, erase the 306F2 microcode, repair the FIT, pack FFS, report, verify, `bake`/`tune` — 16 unit tests |
 | `tools/nvmexpressdxe` | `NvmExpressDxe` driver variants selectable through `dellimg --nvme` |
 
 ## How it works
@@ -27,7 +27,7 @@ Haswell-EP ships with an on-die base microcode ROM; the BIOS also loads a patch 
 ## Quick start
 
 ```bash
-# host-side unit tests: 21 in turboedge-core, 15 in dellimg
+# host-side unit tests: 23 in turboedge-core, 16 in dellimg
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -50,9 +50,9 @@ The other deliverables are the compiled PE images: `turboedge-dxe.efi` (the bare
 
 | file | sha256 |
 |---|---|
-| `turboedge-dxe.efi` | `2b4ff945ce6062603a03c78bb674eca6a4150bb406674aa44a24c38e7a28af5a` |
-| `turboedge-dxe.ffs` | `58141a24777ea68ee9c47efcdeba4b9b5c2460e3388451706b114effa2ed7ebe` |
-| `turboedge.efi` | `17878a3c59fcf078c5a96c7c87ccafdbb66c70b196e2b1fc4da62fa4192e1d22` |
+| `turboedge-dxe.efi` | `adca93c91b3ee92d3ac5007c6add036123b21e65827ad7cfc1578e20e1ecc709` |
+| `turboedge-dxe.ffs` | `5a9a090b067199836cb1f104e581d01e315550a5e695167a3dc92254eb5438ab` |
+| `turboedge.efi` | `e973878320bd78abde439d4252583589cb04df601959d1b665430b330f534881` |
 
 Identical sources give identical bytes (`/Brepro`: the PE time stamp is a content hash), so a rebuilt default driver must reproduce these hashes. A driver built with other parameters differs in exactly its 96-byte parameter block and 8 bytes of that time stamp.
 
@@ -83,13 +83,13 @@ $d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 vccin 1850 un
 | `ratio` `[1\|2]` `<n\|none>` | all-core ratio to request instead of the fused single-core maximum (8…120): the value written to the mailbox request byte and to every bin of MSR 0x1AD/0x1AE/0x1AF. `ratio` with no number of cores = the fused maximum (the unlock as ser8989 does it) |
 | `ring` `[1\|2]` `<n\|none>` | ring / cache ratio of the cache-domain mailbox request (8…120), same default |
 | `bins` `[1\|2]` `<list\|none>` | per-active-core-count ratios, 1C through 18C: 1..=18 comma-separated values in one token (e.g. `bins 36,35,34,32`), trailing bins inherit the last value, 0 = the `ratio` / fused default. Written to the 18 byte lanes of MSR 0x1AD (1–8C), 0x1AE (9–16C) and 0x1AF (17–18C + the activation semaphore) |
-| `turbo` `on\|off` | the all-core unlock (MSR 0x1AD/0x1AE/0x1AF) |
-| `lock` `on\|off` | lock the overrides (MSR 0x194 bit 20) once programmed |
+| `turbo` `[1\|2]` `on\|off` | the all-core unlock (MSR 0x1AD/0x1AE/0x1AF), one switch per socket |
+| `lock` `[1\|2]` `on\|off` | lock the overrides (MSR 0x194 bit 20) once programmed, one switch per socket |
 | `beep` `off\|low\|med\|high` | one confirmation tone |
 
 A knob without a `2` applies to both sockets while `cpu2` is `same`. Unlisted knobs keep the value they had (`bake` starts from the defaults, `tune` from the template); anything out of range is refused.
 
-The same parameters are environment variables for `cargo dxe` — `TURBOEDGE_CORE_MV`, `TURBOEDGE_CACHE_MV`, `TURBOEDGE_SA_MV`, `TURBOEDGE_VCCIN_MV`, `TURBOEDGE_SVID`, `TURBOEDGE_UNCORE_MIN`, `TURBOEDGE_UNCORE_MAX`, `TURBOEDGE_CPU2`, then for `TURBOEDGE_CPU2=custom` `TURBOEDGE_CPU2_CORE_MV`, `TURBOEDGE_CPU2_CACHE_MV`, `TURBOEDGE_CPU2_SA_MV`, `TURBOEDGE_CPU2_VCCIN_MV`, `TURBOEDGE_CPU2_UNCORE_MIN`, `TURBOEDGE_CPU2_UNCORE_MAX`, and `TURBOEDGE_TURBO`, `TURBOEDGE_OC_LOCK`, `TURBOEDGE_BEEP`; `dellimg params` prints the exact set a driver was built with. `bake` is that, in one command.
+The same parameters are environment variables for `cargo dxe` — `TURBOEDGE_CORE_MV`, `TURBOEDGE_CACHE_MV`, `TURBOEDGE_SA_MV`, `TURBOEDGE_VCCIN_MV`, `TURBOEDGE_SVID`, `TURBOEDGE_UNCORE_MIN`, `TURBOEDGE_UNCORE_MAX`, `TURBOEDGE_CPU2`, then for `TURBOEDGE_CPU2=custom` `TURBOEDGE_CPU2_CORE_MV`, `TURBOEDGE_CPU2_CACHE_MV`, `TURBOEDGE_CPU2_SA_MV`, `TURBOEDGE_CPU2_VCCIN_MV`, `TURBOEDGE_CPU2_UNCORE_MIN`, `TURBOEDGE_CPU2_UNCORE_MAX`, and `TURBOEDGE_TURBO`, `TURBOEDGE_TURBO2`, `TURBOEDGE_OC_LOCK`, `TURBOEDGE_OC_LOCK2` (`all` follows the first socket), `TURBOEDGE_BEEP`; `dellimg params` prints the exact set a driver was built with. `bake` is that, in one command.
 
 ### `dellimg`
 

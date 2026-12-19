@@ -756,7 +756,7 @@ mod tests {
     /// The 48 TECF bytes of a configuration (repr(C), no padding).
     fn tecf_bytes(core_mv: i32) -> Vec<u8> {
         let cpu = CpuConfig { core_mv, cache_mv: 0, sa_mv: 0, vccin_mv: Some(1800), svid_disable: true, uncore: None, core_ratio: None, ring_ratio: None, bins: None };
-        let cfg = Config { cpu1: cpu, cpu2: cpu, turbo_unlock: true, oc_lock: true, beep: None };
+        let cfg = Config { cpu1: cpu, cpu2: cpu, turbo_unlock: true, oc_lock: true, turbo_unlock2: true, oc_lock2: true, beep: None };
         let b = ParamBlock::encode(&cfg);
         unsafe { core::ptr::read(&b as *const ParamBlock as *const [u8; turboedge_core::params::PARAM_SIZE]).to_vec() }
     }

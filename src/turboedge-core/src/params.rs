@@ -13,11 +13,13 @@
 //!
 //! ```text
 //! 0x00  magic    "TECF"
-//! 0x04  version  u16 = 5
+//! 0x04  version  u16 = 6
 //! 0x06  size     u16 = 96
 //! 0x08  flags    u32  bit0 turbo unlock, bit1 OC lock, bit2 CPU2 = CPU1,
 //!                    bit3 SVID/FIVR-bug disable for CPU1, bit4 for CPU2
-//!                    (each rides on that socket's VCCIN command)
+//!                    (each rides on that socket's VCCIN command);
+//!                    bit5 turbo unlock for CPU2, bit6 OC lock for CPU2
+//!                    (bits 0/1 are CPU1's)
 //! 0x0C  beep     u16  PIT divisor of the completion beep, 0 = silent
 //! 0x0E  checksum u16  sum of every byte of the block with this field zero
 //! 0x10  cpu1     CpuParams (40 bytes: offsets, VCCIN, uncore window,
@@ -30,7 +32,7 @@ use core::fmt;
 use crate::{BeepTone, Config, ConfigError, CpuConfig, TURBO_BINS};
 
 pub const PARAM_MAGIC: [u8; 4] = *b"TECF";
-pub const PARAM_VERSION: u16 = 5;
+pub const PARAM_VERSION: u16 = 6;
 pub const PARAM_SIZE: usize = 96;
 
 pub mod flags {
@@ -41,6 +43,10 @@ pub mod flags {
     /// The second socket's own SVID bit (version 3; before it, CPU2 shared
     /// CPU1's). Still "rides on a VCCIN": no VCCIN command, no effect.
     pub const SVID_DISABLE_CPU2: u32 = 1 << 4;
+    /// Turbo unlock / OC lock for the second socket (version 6; bits 0/1
+    /// remain the first socket's).
+    pub const TURBO_UNLOCK_CPU2: u32 = 1 << 5;
+    pub const OC_LOCK_CPU2: u32 = 1 << 6;
 }
 
 /// Per-socket values. Untouched knobs are zero: VCCIN 0, uncore 0/0,
@@ -311,6 +317,12 @@ impl ParamBlock {
         if cfg.oc_lock {
             b.flags |= flags::OC_LOCK;
         }
+        if cfg.turbo_unlock2 {
+            b.flags |= flags::TURBO_UNLOCK_CPU2;
+        }
+        if cfg.oc_lock2 {
+            b.flags |= flags::OC_LOCK_CPU2;
+        }
         if cpu_config_eq(&cfg.cpu2, &cfg.cpu1) {
             b.flags |= flags::CPU2_SAME;
         }
@@ -414,6 +426,8 @@ impl ParamBlock {
             cpu2: self.cpu2.to_config(self.svid2() && self.cpu2.vccin_mv != 0),
             turbo_unlock: self.flags & flags::TURBO_UNLOCK != 0,
             oc_lock: self.flags & flags::OC_LOCK != 0,
+            turbo_unlock2: self.flags & flags::TURBO_UNLOCK_CPU2 != 0,
+            oc_lock2: self.flags & flags::OC_LOCK_CPU2 != 0,
             beep: match self.beep_divisor {
                 4000 => Some(BeepTone::Low),
                 1000 => Some(BeepTone::Medium),
@@ -468,13 +482,30 @@ impl fmt::Display for ParamBlock {
         } else {
             writeln!(f, "CPU2: {}", CpuLine(self.cpu2, self.svid2()))?;
         }
+        // suffixes only when the second socket runs its own switches
+        let (turbo1, turbo2) = (
+            self.flags & flags::TURBO_UNLOCK != 0,
+            self.flags & flags::TURBO_UNLOCK_CPU2 != 0,
+        );
+        let (lock1, lock2) = (
+            self.flags & flags::OC_LOCK != 0,
+            self.flags & flags::OC_LOCK_CPU2 != 0,
+        );
         write!(
             f,
             "turbo unlock {}, OC lock {}, beep {}",
-            onoff(self.flags & flags::TURBO_UNLOCK != 0),
-            onoff(self.flags & flags::OC_LOCK != 0),
+            onoff(turbo1),
+            onoff(lock1),
             beep_name(self.beep_divisor)
-        )
+        )?;
+        if turbo2 != turbo1 {
+            write!(f, "; CPU2 turbo {}", onoff(turbo2))?;
+        }
+        if lock2 != lock1 {
+            write!(f, "; CPU2 lock {}", onoff(lock2))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -582,7 +613,6 @@ impl fmt::Display for Knobs<'_> {
                 write!(f, "none")?;
             }
             write!(f, " TURBOEDGE_CPU2_RATIO=")?;
-            write!(f, " TURBOEDGE_CPU2_RATIO=")?;
             if cpu2.core_ratio != 0 {
                 write!(f, "{}", cpu2.core_ratio)?;
             } else {
@@ -612,9 +642,11 @@ impl fmt::Display for Knobs<'_> {
         }
         write!(
             f,
-            " TURBOEDGE_TURBO={} TURBOEDGE_OC_LOCK={} TURBOEDGE_BEEP={}",
+            " TURBOEDGE_TURBO={} TURBOEDGE_TURBO2={} TURBOEDGE_OC_LOCK={} TURBOEDGE_OC_LOCK2={} TURBOEDGE_BEEP={}",
             onoff(b.flags & flags::TURBO_UNLOCK != 0),
+            onoff(b.flags & flags::TURBO_UNLOCK_CPU2 != 0),
             onoff(b.flags & flags::OC_LOCK != 0),
+            onoff(b.flags & flags::OC_LOCK_CPU2 != 0),
             beep
         )
     }
@@ -645,6 +677,8 @@ mod tests {
         cpu2: R630_CPU,
         turbo_unlock: true,
         oc_lock: true,
+        turbo_unlock2: true,
+        oc_lock2: true,
         beep: None,
     };
 
@@ -654,7 +688,13 @@ mod tests {
         assert!(b.is_valid());
         assert_eq!(
             b.flags,
-            flags::TURBO_UNLOCK | flags::OC_LOCK | flags::CPU2_SAME | flags::SVID_DISABLE | flags::SVID_DISABLE_CPU2
+            flags::TURBO_UNLOCK
+                | flags::OC_LOCK
+                | flags::CPU2_SAME
+                | flags::SVID_DISABLE
+                | flags::SVID_DISABLE_CPU2
+                | flags::TURBO_UNLOCK_CPU2
+                | flags::OC_LOCK_CPU2
         );
         assert_eq!(b.cpu1.vccin_mv, 1800);
         assert!(b.svid() && b.svid2());
@@ -679,15 +719,36 @@ mod tests {
             cpu2: CpuConfig::IDENTITY,
             turbo_unlock: false,
             oc_lock: true,
+            turbo_unlock2: true,
+            oc_lock2: false,
             beep: Some(BeepTone::High),
         };
         let b = ParamBlock::encode(&cfg);
-        assert_eq!(b.flags, flags::OC_LOCK);
+        assert_eq!(b.flags, flags::OC_LOCK | flags::TURBO_UNLOCK_CPU2);
         assert_eq!(b.beep_divisor, 256);
         assert_eq!((b.cpu1.uncore_min, b.cpu1.uncore_max), (12, 33));
         assert!(!b.svid());
         assert_eq!(ParamBlock::decode(&bytes_of(&b)).unwrap().to_config(), cfg);
         assert!(ParamBlock::decode(&bytes_of(&b)).unwrap().validate().is_ok());
+    }
+
+    #[test]
+    fn second_sockets_own_turbo_and_lock() {
+        let mut cfg = R630;
+        cfg.turbo_unlock2 = false;
+        cfg.oc_lock2 = false;
+        let b = ParamBlock::encode(&cfg);
+        assert!(b.is_valid());
+        // CPU1's bits keep the values CPU2 dropped
+        assert_eq!(
+            b.flags,
+            flags::TURBO_UNLOCK | flags::OC_LOCK | flags::CPU2_SAME | flags::SVID_DISABLE | flags::SVID_DISABLE_CPU2
+        );
+        assert!(format!("{b}").contains("beep off; CPU2 turbo off; CPU2 lock off"));
+        assert!(format!("{}", b.knobs()).contains(
+            "TURBOEDGE_TURBO=on TURBOEDGE_TURBO2=off TURBOEDGE_OC_LOCK=on TURBOEDGE_OC_LOCK2=off"
+        ));
+        assert_eq!(b.to_config(), cfg);
     }
 
     #[test]
@@ -708,8 +769,8 @@ mod tests {
     fn layout_is_the_documented_one() {
         let raw = bytes_of(&ParamBlock::encode(&R630));
         assert_eq!(&raw[..4], b"TECF");
-        assert_eq!(&raw[4..8], &[5, 0, 96, 0]);
-        assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()), 0b1_1111);
+        assert_eq!(&raw[4..8], &[6, 0, 96, 0]);
+        assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()), 0b111_1111);
         // cpu1.core_mv = -25 at 0x10, cpu2.core_mv at 0x24 (two's complement)
         assert_eq!(&raw[0x10..0x14], &(-25i32).to_le_bytes());
         assert_eq!(&raw[0x38..0x3C], &(-25i32).to_le_bytes()); // cpu2.core_mv
@@ -742,23 +803,25 @@ mod tests {
             format!("{}", b.knobs()),
             "TURBOEDGE_CORE_MV=-25 TURBOEDGE_CACHE_MV=0 TURBOEDGE_SA_MV=0 TURBOEDGE_VCCIN_MV=1800 \
              TURBOEDGE_SVID=on TURBOEDGE_SVID2=all TURBOEDGE_UNCORE_MIN=none TURBOEDGE_UNCORE_MAX=none TURBOEDGE_RATIO=none TURBOEDGE_RING=none TURBOEDGE_BINS=none TURBOEDGE_CPU2=same \
-             TURBOEDGE_TURBO=on TURBOEDGE_OC_LOCK=on TURBOEDGE_BEEP=off"
+             TURBOEDGE_TURBO=on TURBOEDGE_TURBO2=on TURBOEDGE_OC_LOCK=on TURBOEDGE_OC_LOCK2=on TURBOEDGE_BEEP=off"
         );
         let mut other = b;
         other.cpu2 = CpuParams::from_config(&CpuConfig::IDENTITY);
-        other.flags = flags::OC_LOCK | flags::SVID_DISABLE; // CPU2's SVID bit clear
+        other.flags = flags::OC_LOCK | flags::SVID_DISABLE; // CPU2's SVID / turbo / lock bits clear
         other.beep_divisor = 1000;
         other.checksum = other.checksum_value();
         assert_eq!(
             format!("{other}"),
             "CPU1: core -25 mV, cache 0 mV, SA 0 mV; VCCIN 1800 mV (SVID disable on); uncore untouched\n\
              CPU2: untouched (off)\n\
-             turbo unlock off, OC lock on, beep medium"
+             turbo unlock off, OC lock on, beep medium; CPU2 lock off"
         );
         assert!(format!("{}", other.knobs())
             .contains("TURBOEDGE_SVID2=off ")
             && format!("{}", other.knobs())
-                .ends_with("TURBOEDGE_CPU2=off TURBOEDGE_TURBO=off TURBOEDGE_OC_LOCK=on TURBOEDGE_BEEP=med"));
+                .ends_with(
+                    "TURBOEDGE_CPU2=off TURBOEDGE_TURBO=off TURBOEDGE_TURBO2=off TURBOEDGE_OC_LOCK=on TURBOEDGE_OC_LOCK2=off TURBOEDGE_BEEP=med",
+                ));
     }
 
     #[test]

@@ -124,7 +124,9 @@ fn main() {
         "TURBOEDGE_CPU2_RING",
         "TURBOEDGE_CPU2_BINS",
         "TURBOEDGE_TURBO",
+        "TURBOEDGE_TURBO2",
         "TURBOEDGE_OC_LOCK",
+        "TURBOEDGE_OC_LOCK2",
         "TURBOEDGE_BEEP",
     ] {
         println!("cargo::rerun-if-env-changed={key}");
@@ -164,7 +166,20 @@ fn main() {
     println!("cargo::rustc-env=TURBOEDGE_CPU2_RATIO={}", checked_opt("TURBOEDGE_CPU2_RATIO", "none", 8, 120));
     println!("cargo::rustc-env=TURBOEDGE_CPU2_RING={}", checked_opt("TURBOEDGE_CPU2_RING", "none", 8, 120));
     println!("cargo::rustc-env=TURBOEDGE_CPU2_BINS={}", checked_bins("TURBOEDGE_CPU2_BINS"));
-    println!("cargo::rustc-env=TURBOEDGE_TURBO={}", choice("TURBOEDGE_TURBO", "on", &[("on", "1"), ("off", "0")]));
-    println!("cargo::rustc-env=TURBOEDGE_OC_LOCK={}", choice("TURBOEDGE_OC_LOCK", "on", &[("on", "1"), ("off", "0")]));
+    let turbo = choice("TURBOEDGE_TURBO", "on", &[("on", "1"), ("off", "0")]);
+    println!("cargo::rustc-env=TURBOEDGE_TURBO={turbo}");
+    // The second socket's own switches; `all` follows the first socket's.
+    let turbo2 = match env_or("TURBOEDGE_TURBO2", "all").as_str() {
+        "all" => turbo.clone(),
+        v => choice("TURBOEDGE_TURBO2", v, &[("on", "1"), ("off", "0")]),
+    };
+    println!("cargo::rustc-env=TURBOEDGE_TURBO2={turbo2}");
+    let lock = choice("TURBOEDGE_OC_LOCK", "on", &[("on", "1"), ("off", "0")]);
+    println!("cargo::rustc-env=TURBOEDGE_OC_LOCK={lock}");
+    let lock2 = match env_or("TURBOEDGE_OC_LOCK2", "all").as_str() {
+        "all" => lock.clone(),
+        v => choice("TURBOEDGE_OC_LOCK2", v, &[("on", "1"), ("off", "0")]),
+    };
+    println!("cargo::rustc-env=TURBOEDGE_OC_LOCK2={lock2}");
     println!("cargo::rustc-env=TURBOEDGE_BEEP={}", choice("TURBOEDGE_BEEP", "off", &[("low", "4000"), ("med", "1000"), ("high", "256"), ("off", "0")]));
 }

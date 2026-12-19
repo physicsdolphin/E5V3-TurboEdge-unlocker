@@ -128,11 +128,13 @@ pub struct Config {
     pub cpu1: CpuConfig,
     pub cpu2: CpuConfig,
     /// Replicate the OC-mailbox max ratio into MSRs 0x1AD/0x1AE and set the
-    /// activation semaphore bit on 0x1AF.
+    /// activation semaphore bit on 0x1AF — on the **first** socket.
     pub turbo_unlock: bool,
-    /// Set MSR_FLEX_RATIO.OC_LOCK after programming (recommended: keeps any
-    /// later DXE driver from re-locking or rewriting the ratio MSRs).
+    /// Set MSR_FLEX_RATIO.OC_LOCK after programming, first socket.
     pub oc_lock: bool,
+    /// The same two switches for the second socket.
+    pub turbo_unlock2: bool,
+    pub oc_lock2: bool,
     /// Beep once on completion (PIT channel 2). DXE driver reports status
     /// exclusively this way — it must never touch ConOut (Dell lesson).
     pub beep: Option<BeepTone>,

@@ -177,6 +177,8 @@ pub const CONFIG: Config = Config {
     cpu2: cpu2_config(cpu1_config()),
     turbo_unlock: str_eq(env!("TURBOEDGE_TURBO"), "1"),
     oc_lock: str_eq(env!("TURBOEDGE_OC_LOCK"), "1"),
+    turbo_unlock2: str_eq(env!("TURBOEDGE_TURBO2"), "1"),
+    oc_lock2: str_eq(env!("TURBOEDGE_OC_LOCK2"), "1"),
     beep: beep_config(),
 };
 
@@ -371,7 +373,7 @@ pub extern "efiapi" fn efi_main(_image: Handle, st: *mut SystemTable) -> Status 
     // unconditionally; we skip the self-switch on 1S systems instead).
     if n >= 2 && mp.switch_bsp(n - 1) {
         if unsafe { rdmsr(MSR_FLEX_RATIO).0 } & OC_LOCK_BIT == 0 {
-            let _ = program_socket(&cfg.cpu2, cfg.turbo_unlock, cfg.oc_lock);
+            let _ = program_socket(&cfg.cpu2, cfg.turbo_unlock2, cfg.oc_lock2);
         }
         mp.switch_bsp(orig);
     }

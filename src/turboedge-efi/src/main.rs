@@ -19,8 +19,9 @@
 //! ratio instead of the fused maximum, 8..120), `bins <n,n,...|none>` (per-
 //! active-core-count ratios, 1C..: 1..=18 comma-separated values in one
 //! token, trailing bins inherit the last, 0 = default; the `svid`/`ratio`/
-//! `ring`/`bins` keys also take `1`/`2` suffixes), `turbo on|off`,
-//! `lock on|off`, `beep low|med|high|off`.
+//! `ring`/`bins`/`turbo`/`lock` keys also take `1`/`2` suffixes), `turbo
+//! on|off` (per-socket unlock), `lock on|off` (per-socket OC lock),
+//! `beep low|med|high|off`.
 
 #![no_std]
 #![no_main]
@@ -391,6 +392,8 @@ struct ApplyRequest {
     sockets: [SocketCfg; 2],
     turbo_unlock: bool,
     oc_lock: bool,
+    turbo_unlock2: bool,
+    oc_lock2: bool,
     beep: Option<BeepTone>,
 }
 
@@ -403,6 +406,8 @@ impl ApplyRequest {
             ],
             turbo_unlock: false,
             oc_lock: false,
+            turbo_unlock2: false,
+            oc_lock2: false,
             beep: None,
         }
     }
@@ -569,8 +574,18 @@ fn parse_apply(toks: &[&[u16]]) -> Result<ApplyRequest, ParseError> {
                     }
                 }
             }
-            "turbo" => req.turbo_unlock = read_on_off(next_tok(toks, &mut i)?)?,
-            "lock" => req.oc_lock = read_on_off(next_tok(toks, &mut i)?)?,
+            "turbo" | "turbo1" => {
+                let on = read_on_off(next_tok(toks, &mut i)?)?;
+                req.turbo_unlock = on;
+                req.turbo_unlock2 = on;
+            }
+            "turbo2" => req.turbo_unlock2 = read_on_off(next_tok(toks, &mut i)?)?,
+            "lock" | "lock1" => {
+                let on = read_on_off(next_tok(toks, &mut i)?)?;
+                req.oc_lock = on;
+                req.oc_lock2 = on;
+            }
+            "lock2" => req.oc_lock2 = read_on_off(next_tok(toks, &mut i)?)?,
             "beep" => {
                 let w = next_tok(toks, &mut i)?;
                 req.beep = if eq_ignore_case(w, "low") {
@@ -787,7 +802,7 @@ fn cmd_apply(out: &mut Out, st: *mut SystemTable, req: &ApplyRequest) {
                 out.str("CPU1: overclocking lock already set — skipped (reboot to retry)\n");
                 any_fail = true;
             } else {
-                match program_socket(&req.sockets[1].cpu, req.turbo_unlock, req.oc_lock) {
+                match program_socket(&req.sockets[1].cpu, req.turbo_unlock2, req.oc_lock2) {
                     Ok(caps) => {
                         out.str("CPU1: OK (core ratio ");
                         out.u64_dec(caps.core_max_ratio as u64);
