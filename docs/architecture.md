@@ -349,16 +349,16 @@ S3 resume（支持 S3 的非 Dell 主板）：
 * **Dell PowerEdge 无 S3**：R730 实测 Windows `powercfg /a` 报告 S1/S2/S3/休眠/S0 低电量待机全部“系统固件不支持此待机状态”。因此 Dell 镜像管线故意不包含 ser8989 的 S3-resume DEPEX 路径，也不注入 PEI 模块；`dellimg --ffs` 会拒绝 PEIM。
 * **非 Dell X99 平台**：DXE 驱动（`turboedge-dxe.ffs`）可注入 DXE 卷用于正常启动；S3 是真实场景（32 位 PEI core 的 AMI 固件），如需覆盖 resume 路径，可再/改注入 `turboedge-pei.ffs`（第 11 节）。
 
-### 9.3 Dell 特有发现：过早 dispatch 与 ConOut 卡死
+### 9.3 Dell 特有发现：S3 Save State 缺失、移除后过早 dispatch 与 ConOut 卡死
 
-ser8989 的 DXE 驱动 DEPEX 依赖 5 个协议（含 S3 Save State 等），在 Dell PowerEdge 13G 上会**过早 dispatch**（控制台栈尚未建立）。其无条件 `ConOut->OutputString` 调用因此会在 POST 的 "Loading BIOS Drivers" 处卡死。
+ser8989 的 DXE 驱动 DEPEX 依赖 5 个协议（含 S3 Save State 等）。**Dell PowerEdge 13G 固件缺少 S3 Save State DXE 协议，原驱动的 5 依赖 DEPEX 无法满足，因此无法运行**；移除 S3 Save State 依赖（GUID）后驱动才能运行，但此时会**过早 dispatch**（控制台栈尚未建立）。其无条件的 `ConOut->OutputString` 调用随即在 POST 的 "Loading BIOS Drivers" 处卡死。
 
 已验证的修复（以及本项目的设计约束）：
 
-* 原驱动移除 S3 Save State GUID 并 NOP 掉两处 print 调用（两者都必须做：只移除 GUID 不够）；
+* 为在 Dell 13G 上运行，原驱动先移除 S3 Save State GUID；移除后因过早 dispatch，还须 NOP 掉两处 print 调用（两者都必须做：只移除 GUID 不够）；
 * TurboEdge 重写**完全不触碰 ConOut**：DEPEX 只依赖 MP Services；状态只通过 PC 扬声器 beep 报告；
 * 所有失败路径返回 `EFI_SUCCESS`：调优驱动绝不能阻断它调优的机器的启动；
-* 由于 Dell 不支持 S3，不需要 ser8989 的 S3 Save State DEPEX 路径。
+* Dell 13G 固件不提供 S3 Save State DXE 协议（且不支持 S3），不需要 ser8989 的 S3 Save State DEPEX 路径。
 
 完整逆向见 [ser8989-re.md](ser8989-re.md) §2、§3、§9。
 

@@ -37,7 +37,7 @@ Only three functions exist. No imports, no relocations beyond the standard EFI r
 | `e857caf6-c046-45dc-be3f-ee0765fba887` | S3 Save State |
 | `3fdda605-a76e-4f46-ad29-12f4531b3d08` | MP Services |
 
-**Dell-critical fact**: on Dell PowerEdge 13G this DEPEX dispatches the driver very early (before the console stack exists), and the driver's unconditional `ConOut->OutputString` then hangs POST at "Loading BIOS Drivers". Removing the S3 Save State GUID from the DEPEX and NOPing both print calls is the proven fix (the removal alone is insufficient — both prints must die).
+**Dell-critical fact**: Dell PowerEdge 13G firmware lacks the S3 Save State DXE protocol, so the original 5-protocol DEPEX is never satisfied and the driver does not run there. Removing the S3 Save State GUID lets it dispatch — but very early (before the console stack exists), and the driver's unconditional `ConOut->OutputString` then hangs POST at "Loading BIOS Drivers". Removing the S3 Save State GUID and NOPing both print calls is the proven fix (the removal alone is insufficient — both prints must die).
 
 ## 3. `_ModuleEntryPoint` (RVA 0x1000)
 
@@ -218,7 +218,7 @@ The DXE dual-socket driver is a strict superset (its CPU2 payload is gated by pr
 
 ## 9. Known quirks & limitations
 
-* Both `ConOut->OutputString` calls are unconditional → fatal on any firmware that dispatches the driver before console init (Dell PowerEdge; fixed by the 2×3-byte NOP patches, or by design in the rewrite).
+* Both `ConOut->OutputString` calls are unconditional → fatal on any firmware that dispatches the driver before console init (on Dell PowerEdge 13G the S3 Save State dependency must first be removed so the driver can run at all, after which it dispatches early; fixed by the 2×3-byte NOP patches, or by design in the rewrite).
 * Mailbox-error path leaves the BSP switched to the other package.
 * FIVR offsets are volatile (lost on reset); OC_LOCK (MSR 0x194 bit 20) is sticky until reset — a runtime tuner that runs after the lock is set can no longer program ratios (voltage via mailbox is also blocked once locked).
 * VCCIN ≠ 1800 mV + previously-enabled FIVR bug: changes apply only after full power-off.

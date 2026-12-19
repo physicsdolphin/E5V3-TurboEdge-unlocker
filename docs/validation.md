@@ -21,7 +21,7 @@
 真机验证在**同一台机器**上先后完成两轮（KM6P8 固件为 R630/R730/R730xd 共用，机器自报型号 R730）：
 
 * **验证机**：Dell PowerEdge R730，双 Intel Xeon E5-2643 v3，BIOS 2.19.0。镜像由该机自己的芯片读出构建，保留 NVRAM 设置。
-* **第一轮（ser8989 血统）**：二进制补丁的闭源 `ser8989` 驱动——解锁时序的原始真机验证，以及 Dell 特有发现（过早 dispatch、ConOut 卡死、仅 MP Services 的 DEPEX），完整分析见 [ser8989-re.md](ser8989-re.md)。
+* **第一轮（ser8989 血统）**：二进制补丁的闭源 `ser8989` 驱动——解锁时序的原始真机验证，以及 Dell 特有发现（缺少 S3 Save State DXE 协议导致原驱动无法运行、移除该依赖后过早 dispatch、ConOut 卡死、仅 MP Services 的 DEPEX），完整分析见 [ser8989-re.md](ser8989-re.md)。
 * **第二轮（本项目 Rust 驱动）**：`turboedge-dxe` 在同一台机器上验证；逐核心数倍频档位、单路 SVID 屏蔽 + 单路固定 VCCIN、双路独立 uncore 窗口、核心电压偏置全部在 OS 内确认生效（见第 3、5 节）。
 * **R720（12G，EFIL 兼容层）**：`NvmExpressDxe` 插入镜像已实机刷写运行。
 
@@ -41,7 +41,8 @@
 
 闭源 `ser8989` DXETurboHack 驱动的二进制补丁（S3TurboTool 路线）完成了原始解锁时序的真机验证，并暴露/确认了 Dell PowerEdge 13G 的几个关键特性：
 
-* 驱动过早 dispatch；
+* Dell 13G 固件缺少 S3 Save State DXE 协议，原 5 依赖 DEPEX 无法满足，驱动无法运行；
+* 移除 S3 Save State 依赖后，驱动过早 dispatch（控制台栈尚未建立）；
 * 无条件 `ConOut->OutputString` 在 "Loading BIOS Drivers" 卡死 POST；
 * 修复为 DEPEX 只依赖 MP Services + 去掉两处 print 调用；详见 [ser8989-re.md](ser8989-re.md) §2、§3、§9。
 

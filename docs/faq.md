@@ -144,9 +144,9 @@ FIVR 偏移写入 FIVR 状态，重启/复位即清零；OC_LOCK 是 `MSR 0x194`
 
 ### 为什么驱动设计上不碰 ConOut？
 
-**一句话：** Dell PowerEdge 13G 上驱动可能被过早 dispatch（控制台栈尚未建立），ser8989 的无条件 `ConOut->OutputString` 会在 "Loading BIOS Drivers" 卡死 POST；TurboEdge 因此完全不碰 ConOut，只用 PC 扬声器 beep 报告状态。
+**一句话：** Dell PowerEdge 13G 固件缺少 S3 Save State DXE 协议，ser8989 原驱动的 5 依赖 DEPEX 无法满足、不能运行；移除该依赖后驱动会被过早 dispatch（控制台栈尚未建立），其无条件 `ConOut->OutputString` 会在 "Loading BIOS Drivers" 卡死 POST；TurboEdge 因此完全不碰 ConOut，只用 PC 扬声器 beep 报告状态。
 
-ser8989 驱动的 DEPEX 依赖 5 个协议（含 S3 Save State 等）导致过早 dispatch；已验证修复是移除 S3 Save State GUID 并 NOP 两处 print 调用（两者都必须做；只移除 GUID 不够）。本项目重写的设计约束：DEPEX 仅依赖 MP Services、不碰 ConOut、失败一律返回 `EFI_SUCCESS`（调优驱动绝不阻断启动）。详见 [architecture.md](architecture.md) 第 9.3、10 节与 [ser8989-re.md](ser8989-re.md) §2、§3。
+ser8989 驱动的 DEPEX 依赖 5 个协议（含 S3 Save State 等）；Dell 13G 上缺少 S3 Save State DXE 协议，原驱动因此无法运行。已验证的做法是移除 S3 Save State GUID 让它能运行，但移除后驱动会过早 dispatch，所以还必须 NOP 两处 print 调用（两者都必须做；只移除 GUID 不够）。本项目重写的设计约束：DEPEX 仅依赖 MP Services、不碰 ConOut、失败一律返回 `EFI_SUCCESS`（调优驱动绝不阻断启动）。详见 [architecture.md](architecture.md) 第 9.3、10 节与 [ser8989-re.md](ser8989-re.md) §2、§3。
 
 ## 使用与参数
 
