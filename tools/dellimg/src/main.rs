@@ -25,15 +25,17 @@
 mod fw;
 mod image;
 mod report;
+mod tune;
 
 use std::env;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fw::*;
+use turboedge_core::params::PARAM_SIZE;
 use image::{fit_patch, is_image_container, load_input, FitOutcome, Found, Image, NvmeSet, Placed};
 use report::{gather, info_human, info_tsv, verify_one, INFO_TSV_HEADER};
-use turboedge_core::params::PARAM_SIZE;
+use tune::{cmd_bake, cmd_tune, PARAMS_HELP};
 
 const USAGE: &str = "dellimg - Dell PowerEdge 13G BIOS image pipeline
 
@@ -41,6 +43,12 @@ usage:
   dellimg <package.exe|package.BIN|payload.hdr|image.bin> --out <out.bin> [transforms...]
         extract the 16 MB BIOS image and apply transforms; an image that
         already went through dellimg may be fed back in for further transforms
+  dellimg bake <out.ffs> [--repo <dir>] [--] <parameters...>
+                                     compile the TurboEdge DXE with these
+                                     parameters and wrap it (needs the sources)
+  dellimg tune <template.ffs> <out.ffs> [--] <parameters...>
+                                     the same, without a compiler: rewrite
+                                     the parameter block of a built driver
   dellimg pack <in.efi> <out.ffs>    wrap a PE driver in its FFS container
   dellimg params <file>...           show the TurboEdge DXE parameters inside a
                                      driver (.efi/.ffs), package or image
@@ -69,10 +77,17 @@ NvmExpressDxe, an already-erased 306F2 microcode or a byte-identical TurboEdge
 DXE leave the image unchanged. The image never ends up with more than one
 TurboEdge DXE.
 Exit codes: 0 ok, 1 error, 2 usage, 3 an existing TurboEdge DXE was not
-overwritten.";
+overwritten.
+
+parameters (bake / tune):
+PARAMS_HELP";
+
+fn usage_text() -> String {
+    USAGE.replacen("PARAMS_HELP", PARAMS_HELP, 1)
+}
 
 fn usage() -> ! {
-    eprintln!("{USAGE}");
+    eprintln!("{}", usage_text());
     std::process::exit(2);
 }
 
@@ -581,11 +596,13 @@ fn main() {
             let ok = av[1..].iter().map(|p| verify_one(Path::new(p), nvme.as_ref())).fold(true, |a, b| a & b);
             if ok { 0 } else { 1 }
         }
+        Some("bake") if av.len() >= 2 => cmd_bake(&av[1..], cmd_pack),
+        Some("tune") if av.len() >= 3 => cmd_tune(&av[1..]),
         Some("help") | Some("--help") | Some("-h") => {
-            println!("{USAGE}");
+            println!("{}", usage_text());
             0
         }
-        Some("pack" | "params" | "verify") => usage(),
+        Some("pack" | "params" | "verify" | "bake" | "tune") => usage(),
         _ => cmd_image(&parse_image_args(&av)),
     };
     std::process::exit(code);

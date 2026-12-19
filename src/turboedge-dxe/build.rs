@@ -66,6 +66,11 @@ fn main() {
     // Identical sources must give identical bytes: lld stamps a content hash
     // instead of the wall-clock time into the PE header.
     println!("cargo::rustc-link-arg=/Brepro");
+    // No debug directory (the PDB name and its content-keyed GUID): nothing
+    // in firmware reads it, and without it a driver whose parameter block was
+    // rewritten after the build (`dellimg tune`) is byte-identical to one
+    // compiled with those parameters (`dellimg bake`).
+    println!("cargo::rustc-link-arg=/DEBUG:NONE");
 
     for key in [
         "TURBOEDGE_CORE_MV",
@@ -76,6 +81,12 @@ fn main() {
         "TURBOEDGE_UNCORE_MIN",
         "TURBOEDGE_UNCORE_MAX",
         "TURBOEDGE_CPU2",
+        "TURBOEDGE_CPU2_CORE_MV",
+        "TURBOEDGE_CPU2_CACHE_MV",
+        "TURBOEDGE_CPU2_SA_MV",
+        "TURBOEDGE_CPU2_VCCIN_MV",
+        "TURBOEDGE_CPU2_UNCORE_MIN",
+        "TURBOEDGE_CPU2_UNCORE_MAX",
         "TURBOEDGE_TURBO",
         "TURBOEDGE_OC_LOCK",
         "TURBOEDGE_BEEP",
@@ -93,7 +104,15 @@ fn main() {
     println!("cargo::rustc-env=TURBOEDGE_SVID={svid}");
     println!("cargo::rustc-env=TURBOEDGE_UNCORE_MIN={}", checked_opt("TURBOEDGE_UNCORE_MIN", "none", 10, 33));
     println!("cargo::rustc-env=TURBOEDGE_UNCORE_MAX={}", checked_opt("TURBOEDGE_UNCORE_MAX", "none", 10, 33));
-    println!("cargo::rustc-env=TURBOEDGE_CPU2={}", choice("TURBOEDGE_CPU2", "same", &[("same", "same"), ("off", "off")]));
+    let cpu2 = choice("TURBOEDGE_CPU2", "same", &[("same", "same"), ("off", "off"), ("custom", "custom")]);
+    println!("cargo::rustc-env=TURBOEDGE_CPU2={cpu2}");
+    // The second socket's own values, for TURBOEDGE_CPU2=custom (SVID is shared).
+    println!("cargo::rustc-env=TURBOEDGE_CPU2_CORE_MV={}", checked("TURBOEDGE_CPU2_CORE_MV", env_or("TURBOEDGE_CPU2_CORE_MV", "0"), -1000, 1000));
+    println!("cargo::rustc-env=TURBOEDGE_CPU2_CACHE_MV={}", checked("TURBOEDGE_CPU2_CACHE_MV", env_or("TURBOEDGE_CPU2_CACHE_MV", "0"), -1000, 1000));
+    println!("cargo::rustc-env=TURBOEDGE_CPU2_SA_MV={}", checked("TURBOEDGE_CPU2_SA_MV", env_or("TURBOEDGE_CPU2_SA_MV", "0"), -1000, 1000));
+    println!("cargo::rustc-env=TURBOEDGE_CPU2_VCCIN_MV={}", checked_opt("TURBOEDGE_CPU2_VCCIN_MV", "none", 1000, 2500));
+    println!("cargo::rustc-env=TURBOEDGE_CPU2_UNCORE_MIN={}", checked_opt("TURBOEDGE_CPU2_UNCORE_MIN", "none", 10, 33));
+    println!("cargo::rustc-env=TURBOEDGE_CPU2_UNCORE_MAX={}", checked_opt("TURBOEDGE_CPU2_UNCORE_MAX", "none", 10, 33));
     println!("cargo::rustc-env=TURBOEDGE_TURBO={}", choice("TURBOEDGE_TURBO", "on", &[("on", "1"), ("off", "0")]));
     println!("cargo::rustc-env=TURBOEDGE_OC_LOCK={}", choice("TURBOEDGE_OC_LOCK", "on", &[("on", "1"), ("off", "0")]));
     println!("cargo::rustc-env=TURBOEDGE_BEEP={}", choice("TURBOEDGE_BEEP", "off", &[("low", "4000"), ("med", "1000"), ("high", "256"), ("off", "0")]));

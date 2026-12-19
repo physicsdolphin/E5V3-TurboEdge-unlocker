@@ -10,10 +10,11 @@
 //! * Every failure path returns `EFI_SUCCESS`: a tuning driver must never
 //!   block the boot of the machine it tunes.
 //!
-//! Configuration is baked at compile time (see `build.rs` env knobs). The
-//! same configuration is also exported as a `TECF` parameter block in its own
-//! PE section (`.tepara`), so `dellimg` can report which parameters an image
-//! carries; the entry point refuses to run if that block is damaged.
+//! Configuration is baked at compile time (see `build.rs` env knobs) into a
+//! `TECF` parameter block in its own PE section (`.tepara`) — and read back
+//! from that block at boot: the block is the only place the values live, so a
+//! block rewritten after the build (`dellimg tune <template.ffs>`) is as good
+//! as a build. The entry point refuses to run if the block is damaged.
 
 #![no_std]
 #![no_main]
@@ -91,8 +92,32 @@ const fn cpu1_config() -> CpuConfig {
     }
 }
 
+/// Second socket: `same` as the first, `off` (untouched), or `custom` with
+/// its own `TURBOEDGE_CPU2_*` knobs.
 const fn cpu2_config(cpu1: CpuConfig) -> CpuConfig {
-    if str_eq(env!("TURBOEDGE_CPU2"), "off") { CpuConfig::IDENTITY } else { cpu1 }
+    let mode = env!("TURBOEDGE_CPU2");
+    if str_eq(mode, "off") {
+        CpuConfig::IDENTITY
+    } else if str_eq(mode, "same") {
+        cpu1
+    } else {
+        let min = parse_opt_u8(env!("TURBOEDGE_CPU2_UNCORE_MIN"));
+        let max = parse_opt_u8(env!("TURBOEDGE_CPU2_UNCORE_MAX"));
+        CpuConfig {
+            core_mv: parse_i32(env!("TURBOEDGE_CPU2_CORE_MV")),
+            cache_mv: parse_i32(env!("TURBOEDGE_CPU2_CACHE_MV")),
+            sa_mv: parse_i32(env!("TURBOEDGE_CPU2_SA_MV")),
+            vccin_mv: match parse_opt_i32(env!("TURBOEDGE_CPU2_VCCIN_MV")) {
+                Some(v) => Some(v as u16),
+                None => None,
+            },
+            svid_disable: cpu1.svid_disable,
+            uncore: match (min, max) {
+                (Some(min), Some(max)) => Some((min, max)),
+                _ => None,
+            },
+        }
+    }
 }
 
 const fn beep_config() -> Option<BeepTone> {
@@ -104,6 +129,7 @@ const fn beep_config() -> Option<BeepTone> {
     }
 }
 
+/// What `build.rs` baked; used for nothing but filling [`PARAMS`].
 pub const CONFIG: Config = Config {
     cpu1: cpu1_config(),
     cpu2: cpu2_config(cpu1_config()),
@@ -112,18 +138,22 @@ pub const CONFIG: Config = Config {
     beep: beep_config(),
 };
 
-/// The same configuration, readable from the finished image (tools/dellimg
-/// `params`). `#[used]` alone does not survive linker section GC, so the
-/// entry point also reads the block back (see `params_intact`).
+/// The configuration the driver runs with, as stored in the image.
+/// `#[used]` alone does not survive linker section GC, so the entry point
+/// also reads the block back (see `params_intact`).
 #[used]
 #[link_section = ".tepara"]
 static PARAMS: ParamBlock = ParamBlock::encode(&CONFIG);
 
-/// Volatile copy of the on-image block, validated: a damaged block (or a
-/// linker that dropped the section) means "do not tune".
-fn params_intact() -> bool {
+/// The on-image block, self-consistent or `None`. Only the block's own
+/// checksum is checked — never the compiled value: comparing with `PARAMS`
+/// would let the compiler fold the baked parameters into immediates, and a
+/// block rewritten after the build (`dellimg tune`) would then be refused
+/// while the code still depended on it. Volatile, so the read is not folded
+/// either; `None` means the block is damaged and the driver does nothing.
+fn params() -> Option<ParamBlock> {
     let p: ParamBlock = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PARAMS)) };
-    p.is_valid() && p == PARAMS
+    p.is_valid().then_some(p)
 }
 
 // ---------------------------------------------------------------------------
@@ -267,9 +297,9 @@ fn program_socket(cfg: &CpuConfig, turbo_unlock: bool, oc_lock: bool) -> Result<
 #[no_mangle]
 pub extern "efiapi" fn efi_main(_image: Handle, st: *mut SystemTable) -> Status {
     // A tuning driver must never block boot: every exit is EFI_SUCCESS.
-    if !params_intact() {
-        return EFI_SUCCESS;
-    }
+    // The configuration comes from the on-image block, which may have been
+    // rewritten after the build (tools/dellimg `tune`).
+    let Some(cfg) = params().map(ParamBlock::to_config) else { return EFI_SUCCESS };
     let Some(mp) = Mp::locate(st) else { return EFI_SUCCESS };
 
     let n = mp.number_of_processors();
@@ -293,18 +323,18 @@ pub extern "efiapi" fn efi_main(_image: Handle, st: *mut SystemTable) -> Status 
     }
 
     // CPU A (the BSP we are on).
-    let _ = program_socket(&CONFIG.cpu1, CONFIG.turbo_unlock, CONFIG.oc_lock);
+    let _ = program_socket(&cfg.cpu1, cfg.turbo_unlock, cfg.oc_lock);
 
     // CPU B — only when a second socket exists (ser8989 switches to N-1
     // unconditionally; we skip the self-switch on 1S systems instead).
     if n >= 2 && mp.switch_bsp(n - 1) {
         if unsafe { rdmsr(MSR_FLEX_RATIO).0 } & OC_LOCK_BIT == 0 {
-            let _ = program_socket(&CONFIG.cpu2, CONFIG.turbo_unlock, CONFIG.oc_lock);
+            let _ = program_socket(&cfg.cpu2, cfg.turbo_unlock, cfg.oc_lock);
         }
         mp.switch_bsp(orig);
     }
 
-    if let Some(tone) = CONFIG.beep {
+    if let Some(tone) = cfg.beep {
         unsafe { pit_beep(tone.divisor()) };
     }
     EFI_SUCCESS

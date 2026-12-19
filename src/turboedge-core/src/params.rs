@@ -1,23 +1,24 @@
-//! Baked-parameter block — the machine-readable description of what a
-//! `turboedge-dxe` build does at boot.
+//! Baked-parameter block — the configuration a `turboedge-dxe` runs with.
 //!
-//! The driver's tuning values are compile-time constants (they turn into
-//! instruction immediates), so nothing inside a finished image could say
-//! "this is the −30 mV / uncore 12..33 build". The `TECF` block fixes that:
-//! the driver carries its whole configuration as one small `repr(C)` record
-//! in its own PE section, and `tools/dellimg` reads it back to show — before
-//! overwriting — which parameters an image already contains.
+//! The driver carries its whole configuration as one small `repr(C)` record
+//! in its own PE section and reads it back at boot: the block is the single
+//! source of truth, nothing else in the image depends on the tuning values.
+//! That is what makes a build a template — `tools/dellimg tune` rewrites the
+//! block (and its checksum) to derive any other parameter set from it.
+//!
+//! Version 1 blocks belonged to drivers that compiled the values into code
+//! and carried the block for information only; the driver refuses them.
 //!
 //! Layout (little-endian, 48 bytes, no padding):
 //!
 //! ```text
 //! 0x00  magic    "TECF"
-//! 0x04  version  u16 = 1
+//! 0x04  version  u16 = 2
 //! 0x06  size     u16 = 48
 //! 0x08  flags    u32  bit0 turbo unlock, bit1 OC lock, bit2 CPU2 = CPU1,
 //!                    bit3 SVID/FIVR-bug disable (rides on the VCCIN command)
 //! 0x0C  beep     u16  PIT divisor of the completion beep, 0 = silent
-//! 0x0E  checksum u16  sum of every other byte of the block
+//! 0x0E  checksum u16  sum of every byte of the block with this field zero
 //! 0x10  cpu1     CpuParams (16 bytes)
 //! 0x20  cpu2     CpuParams (16 bytes)
 //! ```
@@ -27,7 +28,7 @@ use core::fmt;
 use crate::{BeepTone, Config, ConfigError, CpuConfig};
 
 pub const PARAM_MAGIC: [u8; 4] = *b"TECF";
-pub const PARAM_VERSION: u16 = 1;
+pub const PARAM_VERSION: u16 = 2;
 pub const PARAM_SIZE: usize = 48;
 
 pub mod flags {
@@ -298,10 +299,12 @@ impl ParamBlock {
     /// The configuration this block describes (values as encoded; run
     /// [`ParamBlock::validate`] on the result for range checking).
     pub const fn to_config(self) -> Config {
+        // The flag rides on the VCCIN command: a socket without a VCCIN has
+        // nothing for it to ride on, whatever the global flag says.
         let svid = self.svid();
-        Config {
-            cpu1: self.cpu1.to_config(svid),
-            cpu2: self.cpu2.to_config(svid),
+        let cfg = Config {
+            cpu1: self.cpu1.to_config(svid && self.cpu1.vccin_mv != 0),
+            cpu2: self.cpu2.to_config(svid && self.cpu2.vccin_mv != 0),
             turbo_unlock: self.flags & flags::TURBO_UNLOCK != 0,
             oc_lock: self.flags & flags::OC_LOCK != 0,
             beep: match self.beep_divisor {
@@ -310,7 +313,8 @@ impl ParamBlock {
                 256 => Some(BeepTone::High),
                 _ => None,
             },
-        }
+        };
+        cfg
     }
 
     /// Range-check the described configuration.
@@ -409,10 +413,39 @@ impl fmt::Display for Knobs<'_> {
             1000 => "med",
             other => beep_name(other),
         };
+        let cpu2 = b.cpu2;
+        let custom = b.flags & flags::CPU2_SAME == 0 && !cpu2.is_identity();
+        write!(f, " TURBOEDGE_CPU2=")?;
+        if b.flags & flags::CPU2_SAME != 0 {
+            write!(f, "same")?;
+        } else if cpu2.is_identity() {
+            write!(f, "off")?;
+        } else {
+            write!(f, "custom")?;
+        }
+        if custom {
+            write!(f, " TURBOEDGE_CPU2_CORE_MV={} TURBOEDGE_CPU2_CACHE_MV={} TURBOEDGE_CPU2_SA_MV={} TURBOEDGE_CPU2_VCCIN_MV=", cpu2.core_mv, cpu2.cache_mv, cpu2.sa_mv)?;
+            if cpu2.vccin_mv != 0 {
+                write!(f, "{}", cpu2.vccin_mv)?;
+            } else {
+                write!(f, "none")?;
+            }
+            write!(f, " TURBOEDGE_CPU2_UNCORE_MIN=")?;
+            if cpu2.uncore_min != 0 {
+                write!(f, "{}", cpu2.uncore_min)?;
+            } else {
+                write!(f, "none")?;
+            }
+            write!(f, " TURBOEDGE_CPU2_UNCORE_MAX=")?;
+            if cpu2.uncore_max != 0 {
+                write!(f, "{}", cpu2.uncore_max)?;
+            } else {
+                write!(f, "none")?;
+            }
+        }
         write!(
             f,
-            " TURBOEDGE_CPU2={} TURBOEDGE_TURBO={} TURBOEDGE_OC_LOCK={} TURBOEDGE_BEEP={}",
-            if b.flags & flags::CPU2_SAME != 0 { "same" } else { "off" },
+            " TURBOEDGE_TURBO={} TURBOEDGE_OC_LOCK={} TURBOEDGE_BEEP={}",
             onoff(b.flags & flags::TURBO_UNLOCK != 0),
             onoff(b.flags & flags::OC_LOCK != 0),
             beep
@@ -499,7 +532,7 @@ mod tests {
     fn layout_is_the_documented_one() {
         let raw = bytes_of(&ParamBlock::encode(&R630));
         assert_eq!(&raw[..4], b"TECF");
-        assert_eq!(&raw[4..8], &[1, 0, 48, 0]);
+        assert_eq!(&raw[4..8], &[2, 0, 48, 0]);
         assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()), 0b1111);
         // cpu1.core_mv = -25 at 0x10, cpu2.core_mv at 0x20 (two's complement)
         assert_eq!(&raw[0x10..0x14], &(-25i32).to_le_bytes());
@@ -545,5 +578,31 @@ mod tests {
         );
         assert!(format!("{}", other.knobs())
             .ends_with("TURBOEDGE_CPU2=off TURBOEDGE_TURBO=off TURBOEDGE_OC_LOCK=on TURBOEDGE_BEEP=med"));
+    }
+
+    #[test]
+    fn second_socket_on_its_own() {
+        let mut cfg = R630;
+        cfg.cpu2 = CpuConfig { core_mv: -40, cache_mv: -10, sa_mv: 0, vccin_mv: None, svid_disable: false, uncore: Some((12, 30)) };
+        let b = ParamBlock::encode(&cfg);
+        assert!(b.is_valid());
+        assert_eq!(b.flags & flags::CPU2_SAME, 0);
+        assert!(format!("{b}").contains("CPU2: core -40 mV, cache -10 mV"));
+        assert!(format!("{}", b.knobs()).contains(
+            "TURBOEDGE_CPU2=custom TURBOEDGE_CPU2_CORE_MV=-40 TURBOEDGE_CPU2_CACHE_MV=-10 TURBOEDGE_CPU2_SA_MV=0 TURBOEDGE_CPU2_VCCIN_MV=none TURBOEDGE_CPU2_UNCORE_MIN=12 TURBOEDGE_CPU2_UNCORE_MAX=30"
+        ));
+        assert_eq!(b.to_config(), cfg);
+        // the layout did not change: only the version moved on
+        let mut v1 = bytes_of(&b);
+        assert_eq!(&v1[..4], b"TECF");
+        v1[4] = 1;
+        v1[14] = 0;
+        v1[15] = 0;
+        let sum: u16 = v1.iter().map(|&x| x as u16).sum();
+        let sum = sum.to_le_bytes();
+        v1[14] = (0u16.wrapping_sub(u16::from_le_bytes(sum))) as u8;
+        let c = 0u16.wrapping_sub(u16::from_le_bytes(sum));
+        v1[14..16].copy_from_slice(&c.to_le_bytes());
+        assert_eq!(ParamBlock::decode(&v1).unwrap_err(), ParamError::BadVersion(1));
     }
 }

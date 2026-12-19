@@ -127,6 +127,9 @@ fn classify(fv: usize, m: &Module, f: &mut Facts, nvme: Option<&NvmeSet>) {
             let blocks = tecf_blocks(pe);
             let params = match blocks.as_slice() {
                 [( _, b)] => Ok(*b),
+                [] if find_bytes(pe, b"TECF").is_some() => {
+                    Err("outdated parameter block: this driver was built before the block became its configuration - bake it again".into())
+                }
                 [] => Err("no readable TECF parameter block (not a TurboEdge build of this project?)".into()),
                 _ => Err("several TECF parameter blocks".into()),
             };

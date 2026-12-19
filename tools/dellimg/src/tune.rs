@@ -1,0 +1,481 @@
+//! `bake` and `tune`: two ways to the same FFS — compile the driver with the
+//! parameters given on the command line, or rewrite the parameter block of an
+//! already built driver. The block is the only place a driver keeps its
+//! configuration (its entry point reads it back at boot), so the two give the
+//! same block and differ only where a compiler would.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use turboedge_core::params::flags;
+use turboedge_core::{BeepTone, Config, CpuConfig};
+
+use crate::fw::*;
+use turboedge_core::params::PARAM_SIZE;
+
+pub const PARAMS_HELP: &str = "parameters (the words of the Shell application; a knob without a 2 goes to both sockets):
+  core|cache|sa <mV>     core2|cache2|sa2 <mV>     voltage offsets, -1000..1000 (0 = leave alone)
+  vccin <mV|none>       vccin2 <mV|none>          fixed VCCIN, 1000..2500 mV
+  svid on|off                                     SVID-telemetry \"FIVR bug\" bit (needs a VCCIN)
+  uncore <min> <max>    uncore2 <min> <max>       uncore ratio window, 10..33; or uncore none
+  cpu2 same|off|custom                            second socket: same as the first / untouched / its own
+  turbo on|off   lock on|off   beep off|low|med|high";
+
+/// What a parameter list adds up to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Second {
+    /// Follows the first socket (`cpu2 same`, or a template that had it so).
+    Follow,
+    Off,
+    Own,
+}
+
+struct Tune {
+    cpu: [CpuConfig; 2],
+    svid: bool,
+    turbo_unlock: bool,
+    oc_lock: bool,
+    beep: Option<BeepTone>,
+    second: Second,
+}
+
+impl Tune {
+    /// The `build.rs` defaults: the hardware-validated R630 preset.
+    fn build_defaults() -> Tune {
+        let cpu = CpuConfig { core_mv: -25, cache_mv: 0, sa_mv: 0, vccin_mv: Some(1800), svid_disable: true, uncore: None };
+        Tune { cpu: [cpu; 2], svid: true, turbo_unlock: true, oc_lock: true, beep: None, second: Second::Follow }
+    }
+
+    /// The configuration a block describes; nothing is edited yet.
+    fn from_block(b: ParamBlock) -> Tune {
+        let cfg = b.to_config();
+        let second = if b.flags & flags::CPU2_SAME != 0 { Second::Follow } else if b.cpu2.is_identity() { Second::Off } else { Second::Own };
+        Tune { cpu: [cfg.cpu1, cfg.cpu2], svid: b.svid(), turbo_unlock: cfg.turbo_unlock, oc_lock: cfg.oc_lock, beep: cfg.beep, second }
+    }
+
+    /// The block for everything said so far; out-of-range values are refused
+    /// here, as `build.rs` refuses them at build time.
+    fn block(&self) -> Result<ParamBlock, String> {
+        // The SVID flag rides on the VCCIN command; nothing to ride on, no flag.
+        let svid = self.svid && self.cpu[0].vccin_mv.is_some();
+        let cfg = Config {
+            cpu1: CpuConfig { svid_disable: svid, ..self.cpu[0] },
+            cpu2: CpuConfig { svid_disable: svid && self.cpu[1].vccin_mv.is_some(), ..self.cpu[1] },
+            turbo_unlock: self.turbo_unlock,
+            oc_lock: self.oc_lock,
+            beep: self.beep,
+        };
+        // build.rs refuses an offset beyond ±1000 mV instead of clamping it
+        for (i, c) in self.cpu.iter().enumerate() {
+            for (what, mv) in [("core", c.core_mv), ("cache", c.cache_mv), ("sa", c.sa_mv)] {
+                if !(-1000..=1000).contains(&mv) {
+                    return Err(format!("CPU{} {what}: {mv} mV is outside -1000..1000", i + 1));
+                }
+            }
+        }
+        cfg.cpu1.validate().map_err(|e| format!("CPU1: {e}"))?;
+        cfg.cpu2.validate().map_err(|e| format!("CPU2: {e}"))?;
+        Ok(ParamBlock::encode(&cfg))
+    }
+
+    /// The `TURBOEDGE_*` environment that bakes exactly this configuration.
+    fn env(&self) -> Vec<(&'static str, String)> {
+        let opt = |v: Option<u16>| v.map(|v| v.to_string()).unwrap_or_else(|| "none".into());
+        let (c1, c2) = (self.cpu[0], self.cpu[1]);
+        let mut e = vec![
+            ("TURBOEDGE_CORE_MV", c1.core_mv.to_string()),
+            ("TURBOEDGE_CACHE_MV", c1.cache_mv.to_string()),
+            ("TURBOEDGE_SA_MV", c1.sa_mv.to_string()),
+            ("TURBOEDGE_VCCIN_MV", opt(c1.vccin_mv)),
+            ("TURBOEDGE_SVID", if self.svid { "on".into() } else { "off".into() }),
+            ("TURBOEDGE_UNCORE_MIN", c1.uncore.map(|w| w.0.to_string()).unwrap_or_else(|| "none".into())),
+            ("TURBOEDGE_UNCORE_MAX", c1.uncore.map(|w| w.1.to_string()).unwrap_or_else(|| "none".into())),
+        ];
+        match self.second {
+            Second::Follow => e.push(("TURBOEDGE_CPU2", "same".into())),
+            Second::Off => e.push(("TURBOEDGE_CPU2", "off".into())),
+            Second::Own => {
+                e.push(("TURBOEDGE_CPU2", "custom".into()));
+                e.extend([
+                    ("TURBOEDGE_CPU2_CORE_MV", c2.core_mv.to_string()),
+                    ("TURBOEDGE_CPU2_CACHE_MV", c2.cache_mv.to_string()),
+                    ("TURBOEDGE_CPU2_SA_MV", c2.sa_mv.to_string()),
+                    ("TURBOEDGE_CPU2_VCCIN_MV", opt(c2.vccin_mv)),
+                    ("TURBOEDGE_CPU2_UNCORE_MIN", c2.uncore.map(|w| w.0.to_string()).unwrap_or_else(|| "none".into())),
+                    ("TURBOEDGE_CPU2_UNCORE_MAX", c2.uncore.map(|w| w.1.to_string()).unwrap_or_else(|| "none".into())),
+                ]);
+            }
+        }
+        let beep = match self.beep {
+            Some(BeepTone::Low) => "low",
+            Some(BeepTone::Medium) => "med",
+            Some(BeepTone::High) => "high",
+            None => "off",
+        };
+        e.extend([
+            ("TURBOEDGE_TURBO", onoff(self.turbo_unlock)),
+            ("TURBOEDGE_OC_LOCK", onoff(self.oc_lock)),
+            ("TURBOEDGE_BEEP", beep.into()),
+        ]);
+        e
+    }
+
+    /// Apply a parameter list (`core -50`, `vccin2 none`, `cpu2 off`, ...).
+    fn apply(&mut self, toks: &[String]) -> Result<(), String> {
+        let num = |what: &str, v: &str| v.parse::<i32>().map_err(|_| format!("{what}: {v:?} is not a number"));
+        let switch = |what: &str, v: &str| match v {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            _ => Err(format!("{what}: {v:?} (want on|off)")),
+        };
+        let vccin = |what: &str, v: &str| -> Result<Option<u16>, String> {
+            if v == "none" {
+                Ok(None)
+            } else if let Ok(n) = num(what, v) {
+                Ok(Some(n as u16))
+            } else {
+                Err(format!("{what}: {v:?} (want mV or none)"))
+            }
+        };
+        let (mut own, mut cpu2_given) = (false, false);
+        let mut i = 0;
+        while i < toks.len() {
+            let t = toks[i].as_str();
+            let (name, s): (Option<&str>, usize) = match t {
+                "core" | "cache" | "sa" | "vccin" | "uncore" => (Some(t), 0),
+                "core2" | "cache2" | "sa2" | "vccin2" | "uncore2" => (Some(&t[..t.len() - 1]), 1),
+                _ => (None, 0),
+            };
+            if let Some(name) = name {
+                let c = &mut self.cpu[s];
+                match name {
+                    "core" => c.core_mv = num("core", take(toks, &mut i, "core")?)?,
+                    "cache" => c.cache_mv = num("cache", take(toks, &mut i, "cache")?)?,
+                    "sa" => c.sa_mv = num("sa", take(toks, &mut i, "sa")?)?,
+                    "vccin" => c.vccin_mv = vccin("vccin", take(toks, &mut i, "vccin")?)?,
+                    _ => {
+                        let min = take(toks, &mut i, "uncore min")?;
+                        c.uncore = if min == "none" {
+                            None
+                        } else {
+                            let max = take(toks, &mut i, "uncore max")?;
+                            Some((num("uncore min", min)? as u8, num("uncore max", max)? as u8))
+                        };
+                    }
+                }
+                // a knob addressed to the second socket
+                if s == 1 {
+                    own = true;
+                }
+            } else {
+                match t {
+                    "svid" => self.svid = switch("svid", take(toks, &mut i, "svid")?)?,
+                    "turbo" => self.turbo_unlock = switch("turbo", take(toks, &mut i, "turbo")?)?,
+                    "lock" => self.oc_lock = switch("lock", take(toks, &mut i, "lock")?)?,
+                    "beep" => {
+                        self.beep = match take(toks, &mut i, "beep")? {
+                            "off" => None,
+                            "low" => Some(BeepTone::Low),
+                            "med" => Some(BeepTone::Medium),
+                            "high" => Some(BeepTone::High),
+                            v => return Err(format!("beep: {v:?} (want off|low|med|high)")),
+                        };
+                    }
+                    "cpu2" => {
+                        cpu2_given = true;
+                        self.second = match take(toks, &mut i, "cpu2")? {
+                            "same" => Second::Follow,
+                            "off" => Second::Off,
+                            "custom" => Second::Own,
+                            v => return Err(format!("cpu2: {v:?} (want same|off|custom)")),
+                        };
+                    }
+                    "--" => {}
+                    _ => return Err(format!("unknown parameter {t:?}")),
+                }
+            }
+            i += 1;
+        }
+        // A knob addressed to the second socket makes it its own, unless
+        // `cpu2 same|off|custom` was said explicitly.
+        if own && self.second == Second::Follow && !cpu2_given {
+            self.second = Second::Own;
+        }
+        match self.second {
+            Second::Follow => self.cpu[1] = self.cpu[0],
+            Second::Off => self.cpu[1] = CpuConfig::IDENTITY,
+            Second::Own => {}
+        }
+        Ok(())
+    }
+}
+
+/// The next token, as the value of `what`.
+fn take<'a>(toks: &'a [String], i: &mut usize, what: &str) -> Result<&'a str, String> {
+    *i += 1;
+    toks.get(*i).map(String::as_str).ok_or_else(|| format!("{what}: missing value"))
+}
+
+fn onoff(v: bool) -> String {
+    if v { "on".into() } else { "off".into() }
+}
+
+/// The 48 on-image bytes of a block (`repr(C)`, no padding).
+pub fn block_bytes(b: &ParamBlock) -> [u8; PARAM_SIZE] {
+    unsafe { core::ptr::read(b as *const ParamBlock as *const [u8; PARAM_SIZE]) }
+}
+
+fn print_block(b: &ParamBlock) {
+    for line in b.to_string().lines() {
+        println!("    {line}");
+    }
+}
+
+/// What `bake` / `tune` were given besides the parameters.
+struct Split<'a> {
+    paths: Vec<&'a str>,
+    repo: Option<&'a str>,
+    toks: Vec<String>,
+}
+
+/// Split `bake`/`tune` arguments: `--repo <dir>`, the positional paths,
+/// then everything from `--` on (or every token after the paths) as parameters.
+fn split<'a>(av: &'a [String], paths: usize) -> Result<Split<'a>, String> {
+    let (mut pos, mut repo, mut toks, mut all_params) = (Vec::new(), None, Vec::new(), false);
+    let mut i = 0;
+    while i < av.len() {
+        let a = av[i].as_str();
+        if all_params {
+            toks.push(a.to_owned());
+        } else if a == "--" {
+            all_params = true;
+        } else if a == "--repo" {
+            i += 1;
+            repo = Some(av.get(i).ok_or("--repo: missing directory")?.as_str());
+        } else if a.starts_with("--") {
+            return Err(format!("unknown option {a:?}"));
+        } else if pos.len() < paths {
+            pos.push(a);
+        } else {
+            toks.push(a.to_owned());
+        }
+        i += 1;
+    }
+    if pos.len() < paths {
+        return Err(format!("{} path argument(s) expected, {} given", paths, pos.len()));
+    }
+    Ok(Split { paths: pos, repo, toks })
+}
+
+/// The first directory up from here (or from the tool) that is this repository.
+fn find_repo(explicit: Option<&str>) -> PathBuf {
+    if let Some(r) = explicit {
+        return PathBuf::from(r);
+    }
+    let is_repo = |d: &Path| {
+        let t = std::fs::read_to_string(d.join("Cargo.toml")).unwrap_or_default();
+        t.contains("[workspace]") && d.join("src/turboedge-dxe").is_dir()
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.extend(cwd.ancestors().map(Path::to_path_buf));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        roots.extend(exe.ancestors().skip(1).map(Path::to_path_buf));
+    }
+    roots.into_iter().find(|d| is_repo(d)).unwrap_or_else(|| die("cannot find the repository (no --repo, and no workspace above the current directory or the tool)"))
+}
+
+/// `dellimg bake <out.ffs> [--repo <dir>] [--] <params...>`
+pub fn cmd_bake(av: &[String], pack: impl Fn(&Path, &Path)) -> i32 {
+    let Split { paths: pos, repo, toks } = split(av, 1).unwrap_or_else(|e| die(format!("bake: {e}")));
+    let mut t = Tune::build_defaults();
+    t.apply(&toks).unwrap_or_else(|e| die(format!("bake: {e}")));
+    let want = t.block().unwrap_or_else(|e| die(format!("bake: {e}")));
+    let repo = find_repo(repo);
+    let vars = t.env();
+    let env: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    println!("building turboedge-dxe in {}", repo.display());
+    let status = Command::new("cargo")
+        .current_dir(&repo)
+        .args(["build", "--release", "-p", "turboedge-dxe", "--target", "x86_64-unknown-uefi"])
+        .envs(env)
+        .status()
+        .unwrap_or_else(|e| die(format!("bake: cannot run cargo: {e}")));
+    if !status.success() {
+        die("bake: the build failed");
+    }
+    let pe = repo.join("target/x86_64-unknown-uefi/release/turboedge-dxe.efi");
+    let out = Path::new(pos[0]);
+    pack(&pe, out);
+    let ffs = crate::fw::read(out);
+    let got = tecf_in_ffs(&ffs)
+        .unwrap_or_else(|e| die(format!("bake: {e}")))
+        .unwrap_or_else(|| die("bake: the built driver carries no parameter block"))
+        .1;
+    if got != want {
+        die("bake: the built driver does not carry the requested parameters (stale build output?)");
+    }
+    println!("baked {} ({} bytes):", out.display(), ffs.len());
+    print_block(&got);
+    println!("    env: {}", got.knobs());
+    0
+}
+
+/// The parameter block of an FFS driver: (offset of its first byte in the
+/// file, block). `None` when the driver has none; an error for a driver whose
+/// block predates the block being the source of truth.
+fn tecf_in_ffs(ffs: &[u8]) -> Result<Option<(usize, ParamBlock)>, String> {
+    let mut found = Vec::new();
+    let mut old = None;
+    for s in sections(ffs) {
+        if !matches!(s.typ, SEC_TYPE_PE32 | SEC_TYPE_PIC) {
+            continue;
+        }
+        let pe = &ffs[s.off..s.off + s.len];
+        let mut at = find_bytes(pe, b"TECF");
+        while let Some(i) = at {
+            match ParamBlock::decode(&pe[i..]) {
+                Ok(b) => found.push((s.off + i, b)),
+                Err(e) => old = Some(e.to_string()),
+            }
+            at = find_bytes(&pe[i + 1..], b"TECF").map(|n| n + i + 1);
+        }
+    }
+    let old = old.unwrap_or_default();
+    match found.as_slice() {
+        [(at, b)] => Ok(Some((*at, *b))),
+        [] if !old.is_empty() => Err(format!(
+            "{old} - this driver was built before its parameter block became the configuration; \
+             bake the template again with the current sources"
+        )),
+        [] => Ok(None),
+        many => Err(format!("{} parameter blocks in one driver", many.len())),
+    }
+}
+
+/// `dellimg tune <template.ffs> <out.ffs> [--] <params...>`
+pub fn cmd_tune(av: &[String]) -> i32 {
+    let Split { paths: pos, toks, .. } = split(av, 2).unwrap_or_else(|e| die(format!("tune: {e}")));
+    let mut ffs = crate::fw::read(Path::new(pos[0]));
+    if !ffs_looks_complete(&ffs) {
+        die(format!("tune: {} is not a complete FFS file", pos[0]));
+    }
+    let Some((at, old)) = tecf_in_ffs(&ffs).unwrap_or_else(|e| die(format!("tune: {}: {e}", pos[0]))) else {
+        die(format!("tune: {} carries no TurboEdge parameter block", pos[0]))
+    };
+    println!("template {} ({} bytes):", pos[0], ffs.len());
+    print_block(&old);
+    let mut t = Tune::from_block(old);
+    t.apply(&toks).unwrap_or_else(|e| die(format!("tune: {e}")));
+    let new = t.block().unwrap_or_else(|e| die(format!("tune: {e}")));
+    if new == old {
+        println!("nothing to change - the template already carries these parameters");
+    }
+    ffs[at..at + PARAM_SIZE].copy_from_slice(&block_bytes(&new));
+    if ffs[19] & 0x40 != 0 {
+        // FFS_ATTRIB_CHECKSUM: the body is covered, the fixed 0xAA otherwise
+        let sum: u64 = ffs[24..].iter().map(|&b| b as u64).sum();
+        ffs[17] = (0u64.wrapping_sub(sum) & 0xFF) as u8;
+    }
+    fix_ffs_header_checksum(&mut ffs[..24]);
+    let out = Path::new(pos[1]);
+    std::fs::write(out, &ffs).unwrap_or_else(|e| die(format!("cannot write {}: {e}", out.display())));
+    println!("tuned {} ({:#x} byte(s) of the parameter block at {:#x} rewritten; checksum {:06x} -> {:#06x}):", out.display(), PARAM_SIZE, at, old.checksum, new.checksum);
+    print_block(&new);
+    println!("    env: {}", new.knobs());
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toks(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    fn tuned(base: &ParamBlock, s: &str) -> ParamBlock {
+        let mut t = Tune::from_block(*base);
+        t.apply(&toks(s)).unwrap();
+        t.block().unwrap()
+    }
+
+    #[test]
+    fn the_defaults_are_the_validated_preset() {
+        let t = Tune::build_defaults();
+        let b = t.block().unwrap();
+        assert!(b.is_valid());
+        assert_eq!(b.to_config().cpu1.core_mv, -25);
+        assert_eq!(b.to_config().cpu1.vccin_mv, Some(1800));
+        assert!(format!("{b}").contains("CPU2: same as CPU1"));
+        // the environment bakes the same block again
+        assert_eq!(t.env().iter().find(|(k, _)| *k == "TURBOEDGE_CPU2").map(|(_, v)| v.as_str()), Some("same"));
+    }
+
+    #[test]
+    fn a_knob_without_a_2_goes_to_both_sockets_until_cpu2_is_addressed() {
+        let base = Tune::build_defaults().block().unwrap();
+        let b = tuned(&base, "core -50");
+        assert_eq!((b.cpu1.core_mv, b.cpu2.core_mv), (-50, -50));
+        assert_eq!(b.flags & flags::CPU2_SAME, flags::CPU2_SAME);
+        let b = tuned(&base, "core -50 core2 -40 vccin2 none");
+        assert_eq!((b.cpu1.core_mv, b.cpu2.core_mv, b.cpu2.vccin_mv), (-50, -40, 0));
+        assert_eq!(b.flags & flags::CPU2_SAME, 0);
+        let b = tuned(&base, "core -50 cpu2 off");
+        assert!(b.cpu2.is_identity());
+        let b = tuned(&base, "cpu2 custom core2 -30 cache2 -10 uncore2 12 30");
+        assert_eq!((b.cpu2.core_mv, b.cpu2.cache_mv, b.cpu2.uncore_min, b.cpu2.uncore_max), (-30, -10, 12, 30));
+        assert_eq!(b.cpu1.core_mv, -25);
+        // `cpu2 same` after a `*2` knob is the last word
+        let b = tuned(&base, "core2 -40 cpu2 same");
+        assert_eq!(b.flags & flags::CPU2_SAME, flags::CPU2_SAME);
+    }
+
+    #[test]
+    fn tuning_from_a_tuned_block_moves_on_from_there() {
+        let base = Tune::build_defaults().block().unwrap();
+        let once = tuned(&base, "core -40 vccin 1850 beep low");
+        let twice = tuned(&once, "core -60");
+        assert_eq!((twice.cpu1.core_mv, twice.cpu2.core_mv, twice.cpu1.vccin_mv, twice.beep_divisor), (-60, -60, 1850, 4000));
+        assert_ne!(once.checksum, twice.checksum);
+    }
+
+    #[test]
+    fn out_of_range_and_unknown_words_are_refused() {
+        let base = Tune::build_defaults().block().unwrap();
+        let refused = |p: &str| {
+            let mut t = Tune::from_block(base);
+            t.apply(&toks(p)).and_then(|_| t.block()).is_err()
+        };
+        for p in ["core -1500", "vccin 999", "uncore 40 33", "uncore2 33 12", "vccin2", "beep loud", "frequency 4300", "cpu2 maybe"] {
+            assert!(refused(p), "{p}");
+        }
+        for p in ["cache 0", "vccin none svid on", "uncore none", "cpu2 off", "core2 -70 sa2 -5", "svid off"] {
+            assert!(!refused(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn the_block_of_an_ffs_is_found_and_rewritten_in_place() {
+        let pe = vec![0x4D, 0x5A, 0, 0, 0, 0];
+        let mut ffs = crate::fw::test_data::ffs_file(TURBOEDGE_DXE_GUID, FFS_TYPE_DRIVER, "TurboEdgeDxe", &pe);
+        assert!(tecf_in_ffs(&ffs).unwrap().is_none());
+        let mut with = pe.clone();
+        with.extend(std::iter::repeat_n(0x90, 8));
+        with.extend(block_bytes(&Tune::build_defaults().block().unwrap()));
+        ffs = crate::fw::test_data::ffs_file(TURBOEDGE_DXE_GUID, FFS_TYPE_DRIVER, "TurboEdgeDxe", &with);
+        let (at, b) = tecf_in_ffs(&ffs).unwrap().unwrap();
+        assert_eq!(&ffs[at..at + 4], b"TECF");
+        assert_eq!(b.to_config().cpu1.core_mv, -25);
+        // a version-1 block (a driver built before the block was the configuration) is refused
+        let mut v1 = ffs.clone();
+        v1[at + 4] = 1;
+        assert!(tecf_in_ffs(&v1).unwrap_err().contains("bake the template again"));
+        // a changed block still makes a complete FFS file
+        ffs[at..at + PARAM_SIZE].copy_from_slice(&block_bytes(&tuned(&b, "core -33")));
+        fix_ffs_header_checksum(&mut ffs[..24]);
+        assert!(ffs_looks_complete(&ffs));
+        assert_eq!(tecf_in_ffs(&ffs).unwrap().unwrap().1.cpu1.core_mv, -33);
+    }
+}

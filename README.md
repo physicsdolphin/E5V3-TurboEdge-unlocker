@@ -14,10 +14,10 @@ A clean-room, fully source-owned Rust successor to the closed-source `ser8989` D
 
 | component | what it is |
 |---|---|
-| `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, and the `TECF` parameter block format — 19 unit tests aligned to hardware-validated builds. Linked into both front-ends; not deployed on its own |
-| `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Dual-socket, **no ConOut by design**, MP-Services-only DEPEX; its configuration is baked in as a checked parameter block |
+| `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, and the `TECF` parameter block format — 20 unit tests aligned to hardware-validated builds. Linked into both front-ends; not deployed on its own |
+| `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Dual-socket, **no ConOut by design**, MP-Services-only DEPEX; its configuration is a checked parameter block read back at boot |
 | `src/turboedge-efi` | UEFI Shell application: runtime tuning and per-socket diagnostics from a USB stick |
-| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official package (Windows or Linux), extract, insert drivers, erase the 306F2 microcode, repair the FIT, pack FFS, report, verify — 9 unit tests |
+| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official package (Windows or Linux), extract, insert drivers, erase the 306F2 microcode, repair the FIT, pack FFS, report, verify, `bake`/`tune` — 14 unit tests |
 | `tools/nvmexpressdxe` | `NvmExpressDxe` driver variants selectable through `dellimg --nvme` |
 
 ## How it works
@@ -27,21 +27,18 @@ Haswell-EP ships with an on-die base microcode ROM; the BIOS also loads a patch 
 ## Quick start
 
 ```bash
-# host-side unit tests: 19 in turboedge-core, 9 in dellimg
+# host-side unit tests: 20 in turboedge-core, 14 in dellimg
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
 # build the UEFI front-ends (aliases in .cargo/config.toml); the builds are reproducible
 cargo uefi          # target/x86_64-unknown-uefi/release/turboedge-dxe.efi + turboedge-efi.efi
 cargo dxe           # or each front-end on its own (cargo efi)
-# custom baked driver config, defaults = the validated R630 preset
-TURBOEDGE_CORE_MV=-30 TURBOEDGE_UNCORE_MIN=12 TURBOEDGE_UNCORE_MAX=33 cargo dxe
-
-# build the image tool, wrap the driver in its FFS container, read back what it will do
+# build the image tool; one command compiles the driver with the given parameters and wraps it
 cargo build --release --manifest-path tools/dellimg/Cargo.toml
 d=tools/dellimg/target/release/dellimg            # add .exe on Windows
-$d pack target/x86_64-unknown-uefi/release/turboedge-dxe.efi dist/turboedge-dxe.ffs
-$d params dist/turboedge-dxe.ffs
+$d bake dist/turboedge-dxe.ffs                    # defaults = the validated R630 preset
+$d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33 beep low
 
 # official Dell package -> patched image -> verify (the firmware never leaves your machine)
 $d BIOS_KM6P8_WN64_2.19.0.EXE --ffs dist/turboedge-dxe.ffs --out r630.bin                   # R630 / R730 / R730xd
@@ -53,33 +50,43 @@ The other deliverables are the compiled PE images: `turboedge-dxe.efi` (the bare
 
 | file | sha256 |
 |---|---|
-| `turboedge-dxe.efi` | `65d6ad1f8966a9a0ad8a061dbdf04da2544855347546a9b2976aef1c666efbbf` |
-| `turboedge-dxe.ffs` | `6249a797b42364ef3a4b69e4dd01632a293ce0fcc0544e6bde38f1737e7e7752` |
+| `turboedge-dxe.efi` | `e24bed4446da55b1124de30768e442b09a676c2ef53e42a29e4d3a7e0959e0d8` |
+| `turboedge-dxe.ffs` | `3c3cf02e682903e91c28e3ecdf913861c77742a01f7b28e177ccf04454102407` |
 | `turboedge.efi` | `17878a3c59fcf078c5a96c7c87ccafdbb66c70b196e2b1fc4da62fa4192e1d22` |
 
-Identical sources give identical bytes (`/Brepro`: the PE time stamp is a content hash), so a rebuilt default driver must reproduce these hashes.
+Identical sources give identical bytes (`/Brepro`: the PE time stamp is a content hash), so a rebuilt default driver must reproduce these hashes. A driver built with other parameters differs in exactly its 48-byte parameter block and 8 bytes of that time stamp.
 
 ### Driver parameters
 
-The driver has no command line: its configuration is fixed at build time and travels inside the PE image as a 48-byte parameter block (`TECF`, in its own `.tepara` section, with a checksum). At boot the driver reads the block back and compares it with the one it was built with before touching anything, so a damaged or edited block turns the driver into a no-op instead of applying unknown values. `dellimg params` prints the block of any `.efi`, `.ffs`, package or image.
+The driver has no command line. Its configuration is a 48-byte parameter block (`TECF`, in its own `.tepara` section, with a checksum) that the driver reads back at boot: the block is the **only** place the values live — the code does not depend on them. A damaged block (failed checksum) makes the driver a no-op instead of applying unknown values.
 
-| `TURBOEDGE_*` build variable | default | meaning |
-|---|---|---|
-| `CORE_MV`, `CACHE_MV`, `SA_MV` | `-25`, `0`, `0` | FIVR voltage offsets in mV (−1000…1000) |
-| `VCCIN_MV` | `1800` | fixed VCCIN in mV (1000…2500), or `none` to leave it alone |
-| `SVID` | `on` | the SVID-telemetry "FIVR bug" bit that rides on the VCCIN command; forced off without a VCCIN |
-| `UNCORE_MIN`, `UNCORE_MAX` | `none` | uncore ratio window (10…33) written to MSR 0x620, or `none` to leave it alone |
-| `CPU2` | `same` | `same` applies the same values to the second socket, `off` leaves it alone |
-| `TURBO` | `on` | the all-core unlock (MSR 0x1AD/0x1AE/0x1AF) |
-| `OC_LOCK` | `on` | lock the overrides (MSR 0x194 bit 20) once programmed |
-| `BEEP` | `off` | one confirmation tone: `low`, `med`, `high`, `off` |
+There are two ways to get an FFS with the parameters you want, and they give the same driver:
 
-The Shell application needs no BIOS work at all beyond the one-time microcode removal: put `turboedge.efi` on a USB stick, boot the UEFI Shell:
+```bash
+# 1. bake: compile with the parameters on the command line
+$d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33
 
+# 2. tune: rewrite the parameter block of any built driver (default or baked) — no compiler needed
+$d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33
 ```
-Shell> turboedge.efi                       # diagnostics for both sockets
-Shell> turboedge.efi apply core -30 vccin 1800 svid on uncore 12 33 turbo on lock on
-```
+
+`tune` changes the 48 bytes of the block and its checksum, nothing else: the result differs from `bake` only in 8 bytes of content-keyed linker time stamp that firmware never reads. Start from the default build, or from a tuned one to move on from there (`dellimg params <file>` shows what a driver or image currently carries).
+
+| parameter | meaning |
+|---|---|
+| `core`, `cache`, `sa` `<mV>` | FIVR voltage offsets, −1000…1000 (0 = leave alone) |
+| `vccin` `<mV\|none>` | fixed VCCIN, 1000…2500 |
+| `svid` `on\|off` | the SVID-telemetry "FIVR bug" bit that rides on the VCCIN command (needs a VCCIN) |
+| `uncore` `<min> <max>\|none` | uncore ratio window, 10…33 (MSR 0x620) |
+| `cpu2` `same\|off\|custom` | second socket: same as the first / untouched / its own values |
+| `core2`, `cache2`, `sa2`, `vccin2`, `uncore2` | the second socket's own values (implies `cpu2 custom`) |
+| `turbo` `on\|off` | the all-core unlock (MSR 0x1AD/0x1AE/0x1AF) |
+| `lock` `on\|off` | lock the overrides (MSR 0x194 bit 20) once programmed |
+| `beep` `off\|low\|med\|high` | one confirmation tone |
+
+A knob without a `2` applies to both sockets while `cpu2` is `same`. Unlisted knobs keep the value they had (`bake` starts from the defaults, `tune` from the template); anything out of range is refused.
+
+The same parameters are environment variables for `cargo dxe` — `TURBOEDGE_CORE_MV`, `TURBOEDGE_CACHE_MV`, `TURBOEDGE_SA_MV`, `TURBOEDGE_VCCIN_MV`, `TURBOEDGE_SVID`, `TURBOEDGE_UNCORE_MIN`, `TURBOEDGE_UNCORE_MAX`, `TURBOEDGE_CPU2`, then for `TURBOEDGE_CPU2=custom` `TURBOEDGE_CPU2_CORE_MV`, `TURBOEDGE_CPU2_CACHE_MV`, `TURBOEDGE_CPU2_SA_MV`, `TURBOEDGE_CPU2_VCCIN_MV`, `TURBOEDGE_CPU2_UNCORE_MIN`, `TURBOEDGE_CPU2_UNCORE_MAX`, and `TURBOEDGE_TURBO`, `TURBOEDGE_OC_LOCK`, `TURBOEDGE_BEEP`; `dellimg params` prints the exact set a driver was built with. `bake` is that, in one command.
 
 ### `dellimg`
 
@@ -93,6 +100,8 @@ Shell> turboedge.efi apply core -30 vccin 1800 svid on uncore 12 33 turbo on loc
 | `--fit-patch` | erase the 306F2 microcode and repair the FIT; implied by `--ffs` |
 | `--yes` | answer the overwrite prompt with yes (for scripts); a declined or unanswered prompt writes nothing and exits with code 3 |
 | `--nvme-dir <dir>` | where the `NvmExpressDxe*.ffs` variants are (default: next to the tool) |
+| `bake <out.ffs> [-- <parameters...>]` | compile the TurboEdge DXE with these parameters and wrap it (needs the sources; `--repo <dir>` when not run inside them) |
+| `tune <template.ffs> <out.ffs> [-- <parameters...>]` | the same without a compiler: rewrite the parameter block of a built driver |
 | `pack <in.efi> <out.ffs>` | wrap a PE driver in the FFS container (MP-Services-only DEPEX) |
 | `params <file>...` | print the TurboEdge parameters inside a driver (`.efi`/`.ffs`), package or image |
 | `info [--tsv] <file>...` | what an image is made of: volumes and free space, microcodes, FIT, the modules that touch the MSRs the driver depends on, the TurboEdge / NvmExpressDxe files found. Changes nothing |
