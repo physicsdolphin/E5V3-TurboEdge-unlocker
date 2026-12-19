@@ -104,8 +104,12 @@ An image that already went through `dellimg` can be fed back in for the next ste
 
 ## Credits
 
-* **ser8989 (Sergey Bakaev)** — the original S3TurboHack/DXETurboHack/RAWTurboHack driver and S3TurboTool v1.53. This project would not exist without his work; the behavior of his closed binaries was reverse-engineered for interoperability and documented; no original code or binaries are distributed here.
+* **ser8989 (Sergey Bakaev)** — the original S3TurboHack/DXETurboHack/RAWTurboHack driver and S3TurboTool v1.53. This project would not exist without his work; the behavior of his closed binaries was reverse-engineered for interoperability and documented; no original code or binaries are distributed here. The tool circulates through community channels (Koshak1013's HuananzhiX99_BIOS_mods, miyconst's Turbo Boost Unlock packs, Telegram groups); the original release post is no longer directly linkable.
 * [`freecableguy/v3x4`](https://github.com/freecableguy/v3x4) (GPL-3.0) — independent open-source Haswell-EP implementation; its public documentation of the same OC mailbox commands was consulted (documentation only, no code).
+* **Community threads and guides** (typical X99-unlock discussions):
+  * WinRaid: [Haswell-E/EP Xeon CPUID:306F2 Turbo Unlock](https://winraid.level1techs.com/t/guide-haswell-e-ep-xeon-cpuid-306f2-turbo-unlock/32696) (the v3x4 companion guide) and [Overclock BIOS mods for Chinese X99 MBs](https://winraid.level1techs.com/t/guide-overclock-bios-mods-for-chinese-x99-mbs/104683) (an S3TurboTool step-by-step)
+  * [Koshak1013/HuananzhiX99_BIOS_mods](https://github.com/Koshak1013/HuananzhiX99_BIOS_mods) — the Chinese X99 modding aggregator (crediting ser8989) and [miyconst's Turbo Boost Unlock guide](https://miyconst.github.io/hardware/cpu/intel/2023/11/18/tbu-s3turbotool.html) (S3TurboTool steps and tool packs)
+  * AnandTech: [What controls Turbo Core in Xeons?](https://forums.anandtech.com/threads/what-controls-turbo-core-in-xeons.2496647/) — the long-running thread, many pages on 306F2 unlocks
 * The Win-Raid X99 community and the Huananzhi BIOS mod scene.
 
 ## License
