@@ -302,7 +302,7 @@ fn gather_gen13(img: &[u8], nvme: Option<&NvmeSet>) -> Result<Facts, String> {
     let image = Image::open(img.to_vec())?;
     let mut f = base_facts(img, "13g");
     f.outer_off = image.outer_off;
-    f.ap_startup = img[AP_STARTUP_OFF..AP_STARTUP_OFF + 16] == AP_STARTUP_DATA;
+    f.ap_startup = ap_startup_intact(img, image.outer_off);
     let outer = &img[image.outer_off..];
     f.outer_len = fv_length(outer);
     f.outer_header_ok = fv_header_ok(outer);
@@ -798,7 +798,7 @@ pub fn verify_one(path: &Path, nvme: Option<&NvmeSet>) -> bool {
     };
     let mut bad: Vec<String> = Vec::new();
     if !f.ap_startup {
-        bad.push("Startup-AP data at 0xFFC000 is not intact".into());
+        bad.push("Startup-AP data at 0xFFC000 matches no stock pattern (E5 vector / E7-erased)".into());
     }
     if !f.outer_header_ok {
         bad.push("outer FV header checksum".into());

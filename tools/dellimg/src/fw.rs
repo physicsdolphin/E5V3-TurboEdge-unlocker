@@ -16,6 +16,15 @@ pub const OUTER_FV_OFF: usize = 0x310_000;
 pub const AP_STARTUP_OFF: usize = 0xFFC_000;
 pub const AP_STARTUP_DATA: [u8; 16] =
     [0xEA, 0xD0, 0xFF, 0x00, 0xF0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x27, 0x2D];
+
+/// Whether the bytes at `AP_STARTUP_OFF` are the stock ones. The E5 family
+/// keeps an AP far-jump vector there; the E7 family (R930, outer FV at a
+/// different offset than `OUTER_FV_OFF`) ships that region erased. Anything
+/// else is data no transform ever writes.
+pub fn ap_startup_intact(img: &[u8], outer_off: usize) -> bool {
+    let v = &img[AP_STARTUP_OFF..AP_STARTUP_OFF + AP_STARTUP_DATA.len()];
+    *v == AP_STARTUP_DATA || (outer_off != OUTER_FV_OFF && v.iter().all(|&b| b == 0xFF))
+}
 /// How the 16 MB image is mapped in the FIT entry addresses (0xFFD78C60 = offset 0xD78C60).
 pub const FLASH_BASE: u32 = 0xFF00_0000;
 pub const MICROCODE_SCAN: Range<usize> = 0xC0_0000..0xF9_0000;
@@ -823,6 +832,18 @@ mod tests {
         let cfg = Config { cpu1: cpu, cpu2: cpu, turbo_unlock: true, oc_lock: true, turbo_unlock2: true, oc_lock2: true, beep: None };
         let b = ParamBlock::encode(&cfg);
         unsafe { core::ptr::read(&b as *const ParamBlock as *const [u8; turboedge_core::params::PARAM_SIZE]).to_vec() }
+    }
+
+    #[test]
+    fn ap_startup_intact_accepts_both_family_stock_patterns() {
+        let mut img = vec![0u8; IMAGE_SIZE];
+        img[AP_STARTUP_OFF..AP_STARTUP_OFF + AP_STARTUP_DATA.len()].copy_from_slice(&AP_STARTUP_DATA);
+        assert!(ap_startup_intact(&img, OUTER_FV_OFF)); // E5 stock: the far-jump vector
+        img[AP_STARTUP_OFF..AP_STARTUP_OFF + AP_STARTUP_DATA.len()].fill(0xFF);
+        assert!(ap_startup_intact(&img, 0x300_000)); // E7/R930 stock: region shipped erased
+        assert!(!ap_startup_intact(&img, OUTER_FV_OFF)); // E5 with an erased vector is corruption
+        img[AP_STARTUP_OFF] = 0xEA;
+        assert!(!ap_startup_intact(&img, 0x300_000)); // partial data on E7 is corruption
     }
 
     #[test]
