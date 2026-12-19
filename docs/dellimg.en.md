@@ -40,7 +40,7 @@ dellimg verify <image.bin>...
 | `--nvme-fv <N>` | Volume that receives `--nvme` (default 1). 13G image: 1, 2, ... are compressed DXE volumes, 0 is the outer FV; 12G/11G EFIL image: 1, ... are embedded DXE volumes (usually only volume 1) |
 | `--ffs <path>` | Inserts the driver FFS into `--ffs-fv` (into free space after existing files). If the image already contains a TurboEdge DXE: first lists its parameters, then replaces it after confirmation (`--yes` skips the prompt). On 13G this implies `--fit-patch`. **Passing a PEIM is rejected outright** — PEI modules belong in the board's PEI volume, injected with UEFITool; Dell images do not need it (Dell has no S3) |
 | `--ffs-fv <N>` | Volume that receives `--ffs` (default 2 for 13G, 1 for EFIL) |
-| `--fit-patch` | Erases Haswell-EP family microcode (306F2 production steppings + 306F3/F4 ES/QS steppings) + fixes the FIT table (13G only; implied by `--ffs`). This is the only permanent flash change; flashing the official image back reverts it. The 406F1 (Broadwell) patch is left untouched — that is the mechanism for v4 emergency boot |
+| `--fit-patch` | Erases Haswell-EP family microcode (306F2 production steppings + 306F3/F4 ES/QS steppings) + fixes the FIT table (13G only; implied by `--ffs`). This is the only permanent microcode-prerequisite modification required for Turbo Unlock; flashing the official image back reverts it. Driver injection, the parameter block, NVMe insertion and POST branding are also persistent image modifications and are reverted together by restoring the official image. The 406F1 (Broadwell) patch is left untouched — that is the mechanism for v4 emergency boot |
 | `--brand` / `--no-brand` | In the platform table (`DpiPlatformIdPei`, the source of the string for the POST banner line — displayed on the same line as the BIOS version and iDRAC IP), `PowerEdge` → `TurboEdge`: equal-length in-place overwrite, **enabled by default**; `--no-brand` leaves it as-is. Strings in any other module are never touched (the ASCII "Dell UEFI PK PowerEdge" in the PK certificate is not touched either) |
 | `--hdr-out <path>` | Additionally writes the modified `$RBU` `.hdr` wrapper (original header + modified image + original trailer). **The Dell signature becomes invalid** — flash the raw image, do not expect the vendor update process to accept the `.hdr`. Requires the input itself to have the `$RBU` wrapper |
 | `--nvme-dir <dir>` | `NvmExpressDxe` variant directory. Auto-discovered by default: `tools/nvmexpressdxe` in the current directory or searching upward from the executable (i.e., the repository layout) |
@@ -119,6 +119,8 @@ The build knobs printed by `dellimg params <file>` are the current values of thi
 
 ## Typical workflows
 
+The examples below assume `dist/` is a local working directory holding Release downloads or local build artifacts — the repository does not commit a `dist/` directory (`.gitignore` excludes `*.efi` / `*.ffs` / `*.bin`); prebuilt artifacts are in [Release v0.2.0](https://github.com/physicsdolphin/E5V3-TurboEdge-unlocker/releases/tag/v0.2.0) and [getting-started.en.md](getting-started.en.md) Section 7.1. `$d` points to the `dellimg` executable (the release binary is `dellimg.exe` / `dellimg`; a source build uses the path below).
+
 ```bash
 d=tools/dellimg/target/release/dellimg        # on Windows add .exe
 
@@ -154,4 +156,4 @@ $d tune dist/turboedge-pei.ffs pei.ffs -- core -50 uncore 12 33   # change param
 $d params dist/turboedge-pei.ffs
 ```
 
-For hardware-effect semantics (what is volatile, what is permanent, OC lock stickiness, the VCCIN 1800 special case) see [architecture.md](architecture.en.md) sections 8 and 14 and [faq.md](faq.en.md); for bricking and flash recovery (SOP-16 SPI programmer, Dell 13G iDRAC official BIOS recovery, E5 v4 emergency boot) see [getting-started.md](getting-started.en.md) chapters 5 and 12 and the important safety information in [README.md](../README.en.md#important-safety-information).
+For hardware-effect semantics (which changes are persistent image modifications, which are volatile runtime state, OC lock stickiness, the VCCIN 1800 special case) see [architecture.md](architecture.en.md) sections 8 and 14 and [faq.md](faq.en.md); for bricking and flash recovery (external SPI programmer, Dell 13G **iDRAC BIOS Recovery** official recovery path, E5 v4 emergency boot) see [getting-started.md](getting-started.en.md) chapters 5 and 12 and the important safety information in [README.md](../README.en.md#important-safety-information).

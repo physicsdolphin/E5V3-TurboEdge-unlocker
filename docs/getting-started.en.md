@@ -1,12 +1,23 @@
-# Getting Started: From Identifying Hardware to Flashing and Recovery
+# Usage and Recovery Guide: From Identifying Hardware to Flashing and Recovery
 
 [中文](getting-started.md) | [English](getting-started.en.md) | [README](../README.md) | [README (EN)](../README.en.md)
 
-This guide is for readers who want to actually use this project. In order, it covers: identifying your model / CPU / BIOS, understanding the modification and recovery paths, backing up the original firmware, building or obtaining the driver artifacts, modifying the BIOS image, running `dellimg verify`, flashing, first boot and OS-side verification, and troubleshooting and recovery.
+This guide is for readers who want to actually use this project. In order, it covers: identifying your model / CPU / BIOS, understanding the modification and recovery paths, backing up the original firmware, downloading prebuilt artifacts or building drivers from source, modifying the BIOS image, running `dellimg verify`, flashing, first boot and OS-side verification, and troubleshooting and recovery.
 
 **Read the safety information first:** Flashing a modified BIOS carries a brick risk. Before starting, read [README's Important safety information](../README.en.md#important-safety-information) as well as Chapter 5 (Modification and recovery paths) and Chapter 6 (Backing up the original firmware) of this document. All commands in this document are taken from the project's existing documentation; do not change parameter semantics on your own or perform destructive operations without understanding the consequences.
 
 > For an in-depth understanding of the mechanisms or terminology (UEFI, DXE, PEI, FIT, FIVR, SVID, OC mailbox, MSR, FFS, FV, DEPEX, etc.), see [architecture.en.md](architecture.en.md); for validation data and evidence levels, see [validation.en.md](validation.en.md); for the complete command-line reference, see [dellimg.en.md](dellimg.en.md).
+
+## Quick Workflow (Six Steps)
+
+These six steps are the shortest path; detailed instructions and all limitations are in the chapters below.
+
+1. **Confirm platform and CPU**: Dell PowerEdge 13G + Xeon E5 v3 with CPUID `306F2`, `306F3`, or `306F4` (Chapters 2 and 3).
+2. **Download the tools and default driver**: get `dellimg` (Windows or Linux zip) and the default `turboedge-dxe.ffs` from [Release v0.2.0](https://github.com/physicsdolphin/E5V3-TurboEdge-unlocker/releases/tag/v0.2.0) (Section 7.1).
+3. **Verify SHA-256 and back up the original BIOS**: check downloaded files against the release's `SHA256SUMS.txt` and back up the official package / chip readout image (Chapter 6).
+4. **Transform the BIOS image**: use `dellimg <official package> --ffs turboedge-dxe.ffs --out r730.bin` or equivalent (Section 8.2).
+5. **Verify the finished image**: run `dellimg verify <out.bin>`; it must output `PASS` (Chapter 9).
+6. **Flash and verify first boot**: flash the raw image offline with an external SPI programmer per Chapter 10, then confirm first boot and OS-side parameters per Chapter 11.
 
 ## 1. Before You Start
 
@@ -14,11 +25,11 @@ This guide is for readers who want to actually use this project. In order, it co
 
 | Your situation | Applicable features | Reading path |
 |---|---|---|
-| Dell PowerEdge 13G + Xeon E5 v3, want to use the default validated preset | Turbo Unlock, FIVR/SVID undervolt, uncore tuning | Follow Chapters 2–11 of this guide in order; uses `dist/turboedge-dxe.ffs` by default (R630 baseline preset) |
+| Dell PowerEdge 13G + Xeon E5 v3, want to use the default validated preset | Turbo Unlock, FIVR/SVID undervolt, uncore tuning | Follow Chapters 2–11 of this guide in order; download `dellimg` and the default `turboedge-dxe.ffs` from the Release (R630 baseline preset; see Section 7.1) |
 | Dell 13G + E5 v3, want custom parameters or to build from source | Same as above, with custom driver parameters | Chapter 7 for custom `bake`/`tune`, all other chapters the same; full parameter table in [dellimg.en.md](dellimg.en.md) |
 | Want 13G / 12G / 11G to support booting from NVMe (the stock BIOS does not support booting from arbitrary NVMe) | Insert `NvmExpressDxe`: on 13G this can be used together with the unlock/undervolt; on 12G/11G it is NVMe insertion only, **with no unlock/undervolt** | NVMe flow in Chapters 2–6 and 8–11; on 13G add `--ffs` as usual if you also want the unlock; on 12G/11G skip `--ffs`, `--fit-patch` and the unlock parameters |
-| Compatible non-Dell X99 boards (normal-boot unlock) | DXE driver `turboedge-dxe.ffs` (same driver and parameters as Dell 13G), manually injected into the DXE volume | Chapter 7 driver build, Section 8.3 non-Dell board flow, Chapter 12; not part of the Dell image pipeline |
-| Compatible non-Dell X99 boards (need parameters preserved after S3 wake) | Optional use of the PEI module `turboedge-pei.ffs` (IA32; you can also use DXE alone or install both) | Chapter 7 PEI build, Section 8.3 non-Dell board flow, Chapter 12; real-machine S3 resume validation of PEI awaits community reports |
+| Compatible non-Dell X99 boards (normal-boot unlock) | DXE driver `turboedge-dxe.ffs` (same driver and parameters as Dell 13G), manually injected into the DXE volume | Chapter 7 obtain/build driver artifacts, Section 8.3 non-Dell board flow, Chapter 12; not part of the Dell image pipeline |
+| Compatible non-Dell X99 boards (need parameters preserved after S3 wake) | Optional use of the PEI module `turboedge-pei.ffs` (IA32; you can also use DXE alone or install both) | Chapter 7 obtain/build driver artifacts, Section 8.3 non-Dell board flow, Chapter 12; real-machine S3 resume validation of PEI awaits community reports |
 
 **Unsupported scope:**
 
@@ -29,10 +40,10 @@ This guide is for readers who want to actually use this project. In order, it co
 ### 1.2 Required Tools and Materials
 
 * The **official** Dell BIOS update package downloaded from support.dell.com (`.exe` / `.BIN`) or a `.hdr` / chip readout image; firmware is always processed locally on your machine (`dellimg` is a local tool).
-* The `dellimg` executable (built locally, see Chapter 7) and the corresponding driver artifact `turboedge-dxe.ffs` (also usable on non-Dell X99; if you want PEI to cover S3 resume, you additionally need `turboedge-pei.ffs`).
-* An **SPI programmer** (such as CH341A + clip) and disassembly tools for flashing on 13G (the modified BIOS cannot be flashed through the normal firmware update process; see Chapters 5 and 10).
+* The `dellimg` executable and corresponding driver artifacts: download the prebuilt versions from the Release (Section 7.1) or build from source (Section 7.2). The default DXE driver is `turboedge-dxe.ffs` (also usable on non-Dell X99; if you want PEI to cover S3 resume, you additionally need `turboedge-pei.ffs`).
+* An **external SPI programmer** (such as CH341A + clip) and disassembly tools for flashing on 13G (modified images cannot be flashed through an iDRAC Normal Firmware Update or the vendor online update process; see Chapters 5 and 10).
 * Separate storage media to hold the original image backup.
-* If building from source: a Rust toolchain (`cargo` / `rustup`); building the PEI module additionally requires running `rustup target add i686-unknown-uefi`.
+* Only building from source or compiling custom drivers requires a Rust toolchain (`cargo` / `rustup`); building the PEI module additionally requires running `rustup target add i686-unknown-uefi`. Using the prebuilt Release assets does not require Rust.
 
 ### 1.3 Overall Workflow
 
@@ -91,43 +102,36 @@ Download the official BIOS update package for the corresponding model from suppo
 
 ### 4.2 Firmware Preconditions for 13G + E5 v3
 
-The static checks of `dellimg info` pass on all 167 BIOS versions of the 13G product line (**167 / 167**):
-
-| Precondition | 13G product line result |
-|---|---|
-| The outer firmware volume at 0x310000 carries two compressed DXE volumes | 167 / 167 |
-| `CpuMpDxe` is present and produces the MP Services protocol the driver waits for | 167 / 167 |
-| `CpuMpDxe` uses MSR 0x1AD/0x1AE/0x1AF/0x8B, and `PpmInitialize` uses MSR 0x194/0x1AD/0x1AE/0x1AF — the same register set as the validated image | 167 / 167 |
-| 306F2 patch microcode is present with FIT entries (15 revisions at 13 offsets) | 167 / 167 |
-| No second 306F2 copy exists inside the DXE volume that could evade the erase | 167 / 167 |
-| Enough room for the 4706-byte driver | 167 / 167 |
+Static checks on all 167 BIOS versions of the 13G product line (1.0.x–2.19.0) pass **167 / 167**: the image contains two compressed DXE volumes, `CpuMpDxe` provides the MP Services protocol the driver waits for, a Haswell-EP patch microcode with FIT entries is present, and there is enough room in the volumes for the driver. The full precondition table and per-version data are in Section 6 of [validation.en.md](validation.en.md).
 
 **Recommendation for the first flash:** use the version closest to the validated image — **2.19.0** for R630 / R730 / R730xd or R430 (corresponding official packages such as `BIOS_KM6P8_WN64_2.19.0.EXE`, `BIOS_PVDNH_WN64_2.19.0.EXE`).
 
 ### 4.3 Static Differences from the Validated Image
 
-Of the 167 13G versions, 105 reference the registers used by the driver through exactly the same modules as R630 2.19.0; the remaining 62 differ only in register references in some modules (for example, 35 1.x versions have `PerformanceControlDxe` also referencing 0x1AD/0x1AE/0x1AF, with run order and whether the unlock is reverted left unexamined; 9 versions 2.0.1–2.4.2 have `DellHiiSetup` referencing 0x620, etc.). These are static fingerprints (MSR immediates near `wrmsr`/`rdmsr` within the same module), **not runtime traces, and not hardware testing**. The full list and numbers are in Section 8 of [validation.en.md](validation.en.md). Prefer the 2.19.0 versions above for the first flash.
+Of the 167 13G versions, 105 have the same MSR register-reference fingerprint as R630 2.19.0; the remaining 62 differ in references in some modules. These are static fingerprints (MSR immediates near `wrmsr`/`rdmsr` within the same module), **not runtime traces, and not hardware testing**. The full difference list and per-item numbers are in Section 8 of [validation.en.md](validation.en.md). Prefer the 2.19.0 versions above for the first flash.
 
-### 4.4 BIOS for 12G/11G
+### 4.4 BIOS for 12G/11G and NVMe Boot
 
-The BIOSes of 12G (Rx20, 8 MiB images) and 11G (Rx10, 4 MiB images) are legacy firmware with a UEFI compatibility layer and do not natively recognize NVMe drives. The 14 12G products listed by Dell (151 versions, 1.0.4–2.9.0) and 8 11G products (49 versions, 1.0.5–6.6.0) total **200 packages and 123 unique images**; 200/200 contain an EFIL layer with one `DXEMain` DXE volume, and there is no pure legacy image without a UEFI layer in this set. After `NvmExpressDxe` is inserted, the system can natively boot an OS from any NVMe drive on a PCIe interface (PCIe adapter cards and U.2 backplanes both work), with no additional software in the boot chain. 12G/11G **are not involved in unlock/undervolt**.
+The BIOSes of 12G (Rx20) and 11G (Rx10) are legacy firmware with an EFIL UEFI compatibility layer and do not natively recognize NVMe drives; inserting `NvmExpressDxe` with `dellimg --nvme 4` lets them boot an OS natively from a PCIe NVMe drive (adapter cards and U.2 backplanes both work). 12G/11G **are not involved in unlock/undervolt**; across 200 packages / 123 unique images, NVMe insertion and structural validation pass **200/200**. Detailed coverage, EFIL layout and recompression/refill rules are in Sections 7 and 11 of [validation.en.md](validation.en.md).
 
 **13G + E5 v3 also supports NVMe insertion:** the stock 13G BIOS does not support booting from arbitrary NVMe drives; `dellimg --nvme 5` (or another `NvmExpressDxe` variant) can insert the NVMe driver into 13G images, either on its own or together with the `--ffs` unlock driver in the same transform (see Section 8.2). All 167 versions across the 13G line pass 167/167 under the full `--nvme 5 --ffs` pipeline; the real-machine NVMe flash validation record is R720 (12G), and the rest is firmware pipeline/structural validation.
 
 ## 5. Understanding the Modification and Recovery Paths
 
-Before modifying or flashing, understand which changes are permanent, which are volatile, and the three independent recovery paths.
+Before modifying or flashing, understand which changes are persistent image modifications, which are volatile runtime hardware state, and the three independent recovery paths.
 
-### 5.1 Permanent vs. Volatile Changes
+### 5.1 Persistent Image Modifications vs. Volatile Runtime State
 
-| Change | Nature | Notes |
+| Change | Persistence | Notes |
 |---|---|---|
-| Haswell-EP family microcode erase (306F2 production + 306F3/F4 ES/QS) + FIT repair | **Permanent** (the only permanent flash change) | Performed by `dellimg --fit-patch` (on 13G, `--ffs` implies this step). Flashing back the official image restores it. The 406F1 (Broadwell) patch is left untouched |
-| TurboEdge DXE/PEI driver and parameter block written into the image | **Permanent** (image content) | The driver programs the parameters again at boot; flashing back the official image restores it |
-| 13G / 12G / 11G: `NvmExpressDxe` insertion | **Permanent** (image content) | The stock BIOS does not support booting from arbitrary NVMe; on 13G it can be used together with the unlock/undervolt; on 12G/11G it is for NVMe boot only and unrelated to the unlock; flashing back the official image restores it |
-| FIVR voltage offsets, fixed VCCIN, SVID masking, uncore window, ratio settings | **Volatile** | Written to mailbox/MSR, cleared on reboot/reset; re-applied by the driver on every boot |
-| OC lock (MSR 0x194 bit 20) | Held until reset | Once set, a runtime tuner can no longer program ratios/voltage; reboot/reset to retry |
-| POST banner rename (`--brand`, on by default) | Image modification | Equal-length in-place change of `PowerEdge` to `TurboEdge` in the model line of the platform table `DpiPlatformIdPei`; `--no-brand` disables it |
+| Haswell-EP family microcode erase (306F2 production + 306F3/F4 ES/QS) + FIT repair | **Permanent microcode-prerequisite modification** (the only one) | Performed by `dellimg --fit-patch` (on 13G, `--ffs` implies this step). This is the only permanent microcode-prerequisite modification required for Turbo Unlock; the 406F1 (Broadwell) patch is left untouched |
+| TurboEdge DXE/PEI driver and `TECF` parameter block written into the image | **Persistent image modification** | The driver programs the parameters at every boot; flashing back the official image reverts it |
+| 13G / 12G / 11G: `NvmExpressDxe` insertion | **Persistent image modification** | The stock BIOS does not support booting from arbitrary NVMe; on 13G it can be used together with the unlock/undervolt; on 12G/11G it is for NVMe boot only and unrelated to the unlock; flashing back the official image reverts it |
+| POST banner rename (`--brand`, on by default) | **Persistent image modification** | Equal-length in-place change of `PowerEdge` to `TurboEdge` in the model line of the platform table `DpiPlatformIdPei`; `--no-brand` disables it; flashing back the official image reverts it |
+| FIVR voltage offsets, fixed VCCIN, SVID masking, uncore window, Turbo Ratio MSR settings | **Volatile runtime hardware state** | Written to mailbox/MSR, cleared on reboot/reset; re-applied from the parameter block by the driver/PEIM on every boot |
+| OC lock (MSR 0x194 bit 20) | **Held until reset** | Once set, blocks further multiplier/voltage programming in the current boot session; cleared on reset, reboot to retry |
+
+**Persistence summary:** the only permanent microcode-prerequisite modification required for Turbo Unlock is the removal of the Haswell-EP microcode family and the corresponding FIT repair. Driver injection, the parameter block, NVMe driver insertion and POST branding are also persistent contents of the modified BIOS image. All these image modifications are reverted by restoring the official BIOS image. FIVR, VCCIN, SVID, Uncore and Turbo Ratio settings are volatile runtime hardware state and are re-applied by the driver or PEIM on each boot; OC_LOCK remains set until reset.
 
 The FIVR "bug" (SVID telemetry masking) only takes effect at VCCIN **1800 mV**; other VCCIN values require a **full power-off** to take effect — a warm reboot does not work.
 
@@ -138,13 +142,20 @@ The FIVR "bug" (SVID telemetry masking) only takes effect at VCCIN **1800 mV**; 
                        │
         ┌──────────────┼────────────────────────┐
         ▼              ▼                        ▼
- E5 v4 emergency   iDRAC official BIOS       SPI programmer + original
- boot              recovery                  backup
- (Broadwell 406F1  (13G official recovery    (reflash the original
-  microcode kept    path; accepts only         image backup offline)
-  + driver skips    official images)
+ E5 v4 emergency   iDRAC BIOS Recovery      SPI programmer + original
+ boot              (13G official recovery   backup
+ (Broadwell 406F1  path; accepts only       (reflash the original
+  microcode kept    official images)         image backup offline)
+  + driver skips
   CPUID check)
 ```
+
+| Operation | Result |
+|---|---|
+| Modified image + **iDRAC Normal Firmware Update** | Normal Dell firmware validation rejects it |
+| Official image + **iDRAC BIOS Recovery** (Dell 13G) | Available; accepts only official images and can restore the official BIOS |
+| Modified image + external SPI programmer | Available; flash the raw image offline per Chapter 10 |
+| Original image backup + external SPI programmer | Available; restore the original backup offline |
 
 1. **E5 v4 emergency boot recovery (established mechanism)**
    1. The modified 13G BIOS removes the Haswell-EP microcode family: CPUID `306F2/F3/F4`.
@@ -156,21 +167,21 @@ The FIVR "bug" (SVID telemetry masking) only takes effect at VCCIN **1800 mV**; 
 
    This applies to scenarios such as an excessive undervolt causing a crash, and is limited to the 13G implementation described in this document; **it is not a generic recovery solution for arbitrary motherboard or firmware failures**.
 
-2. **Dell 13G iDRAC official BIOS recovery**
-   Dell PowerEdge 13G provides an **official BIOS recovery path** through iDRAC out-of-band management. The fact that a modified BIOS image cannot pass Dell's normal firmware signature validation **does not mean the iDRAC official recovery mechanism is unavailable** — iDRAC validation accepts only official images, so iDRAC can be used to reflash the latest official BIOS for recovery/brick rescue. Distinguish:
-   * Modified images cannot pass the normal Dell firmware update validation (so the vendor online update flow does not accept modified images);
-   * iDRAC's official firmware recovery path (available; accepts only official images);
-   * SPI programmer recovery (another independent route, see below).
+2. **Dell 13G iDRAC BIOS Recovery (official BIOS recovery)**
+   Dell PowerEdge 13G provides the **iDRAC BIOS Recovery** path through iDRAC out-of-band management; it accepts only official BIOS images and can be used to reflash the latest official BIOS for recovery/brick rescue. It is a different operation from **iDRAC Normal Firmware Update** (normal update rejects modified images): the fact that a modified image cannot pass the normal firmware update validation **does not mean iDRAC BIOS Recovery is unavailable**, nor does it mean a modified image can be uploaded through normal update. Distinguish:
+   * **iDRAC Normal Firmware Update**: rejects modified images (normal Dell firmware validation fails);
+   * **iDRAC BIOS Recovery**: available, accepts only official images, restores the official BIOS;
+   * **External SPI programmer**: an independent route that can install the modified raw image or restore the original backup (see below).
 
-3. **SPI programmer recovery**
-   Reflash the original image backup offline with an SPI programmer: remove the motherboard, locate the BIOS chip on the back (SOP-16 package), and flash the original backup offline with CH341A + clip. This is the third route, mutually independent of iDRAC recovery and E5 v4 emergency boot.
+3. **SPI programmer (independent route)**
+   Flash offline with an external SPI programmer: remove the motherboard, locate the BIOS chip on the back (SOP-16 package), and flash with CH341A + clip. It can install the modified **raw image** or restore the original firmware from the original image backup. This is the third route, mutually independent of iDRAC BIOS Recovery and E5 v4 emergency boot.
 
 ## 6. Back Up the Original Firmware
 
 Before any modification or flashing:
 
 1. **Keep the original official package and the extracted original image**: do not overwrite the original files; place the backup on separate storage media.
-2. **Preferably keep a full original image read from the chip**: the R730 image in the hardware validation was built from that machine's own chip readout and preserves NVRAM settings. A chip readout file can be fed directly to `dellimg` as input for incremental modification (`dellimg` identifies it by content):
+2. **Preferably keep a full original image read from the chip**: the R730 image in the hardware validation was built from that machine's own chip readout and preserves NVRAM settings. A chip readout file can be fed directly to `dellimg` as input for incremental modification (`dellimg` identifies it by content). The example below is for Bash (Linux / Git Bash):
    ```bash
    d=tools/dellimg/target/release/dellimg        # add .exe on Windows
    $d R730_CHIP_READOUT.BIN --ffs my.ffs --no-brand --out modded.bin && $d verify modded.bin
@@ -180,27 +191,84 @@ Before any modification or flashing:
 
 > The SPI programmer recovery route relies on this original backup; do not continue modifying without a backup.
 
-## 7. Build or Obtain the Driver Artifacts
+## 7. Obtain or Build the Driver Artifacts
 
 The driver itself has no command line: the configuration is a 336-byte parameter block (`TECF` v7, with checksum, 8 socket slots) read back at boot; a corrupted block turns the driver into a no-op. The old v6 dual-socket driver (96-byte block) is still supported and displayed by `tune`/`params`.
 
-### 7.1 Use the Default Build Directly (`dist/`)
+Prebuilt Release artifacts can be used directly; only custom compilation or reproducing builds from source requires a Rust toolchain. Distinguish three cases:
 
-The repository's default build corresponds to the **hardware-validated R630 baseline preset**. Identical source always yields identical bytes; a driver with other parameters differs by exactly the parameter block + an 8-byte timestamp. SHA-256 of the default artifacts:
+* **Prebuilt `dellimg` executable**: download the zip for your platform from the GitHub Release and extract it;
+* **Prebuilt default FFS driver**: download the ready-made `turboedge-dxe.ffs` (and optional `turboedge-pei.ffs`) from the GitHub Release;
+* **Custom driver / parameterized FFS**: use `tune` to rewrite the `TECF` parameter block on the downloaded FFS template (no compiler needed), or `bake` to compile a new driver from source (requires a Rust toolchain).
+
+### 7.1 Download Prebuilt Release Assets
+
+The current Release is [v0.2.0](https://github.com/physicsdolphin/E5V3-TurboEdge-unlocker/releases/tag/v0.2.0). Published assets include:
+
+| Asset | Purpose |
+|---|---|
+| `dellimg-x86_64-pc-windows-msvc.zip` | Windows `dellimg.exe` |
+| `dellimg-x86_64-unknown-linux-musl.zip` | Linux `dellimg` |
+| `turboedge-dxe.efi`, `turboedge-dxe.ffs` | Default DXE driver (**hardware-validated R630 baseline preset**) |
+| `turboedge-pei.efi`, `turboedge-pei.ffs` | Optional IA32 PEI module (non-Dell boards / S3-resume coverage) |
+| `turboedge.efi` | UEFI Shell runtime tool |
+| `SHA256SUMS.txt` | SHA-256 of all release assets |
+
+The v0.2.0 assets were rebuilt and re-uploaded in place to include the 18-channel `bins` fix; use the currently published assets, not obsolete v0.1.0 checksums or artifacts. **SHA-256 verification is required:** check downloaded files against `SHA256SUMS.txt` in the release before use; do not use artifacts whose hash does not match.
+
+**Note on the `dist/` directory:** the repository does not commit a `dist/` directory (`.gitignore` excludes `*.efi`, `*.ffs`, `*.bin`). `dist/` is only a local working/build directory; you can create it to hold downloaded or built artifacts, or replace `dist/` in the examples below with your actual path.
+
+**Windows PowerShell (download, extract and verify):**
+
+```powershell
+New-Item -ItemType Directory -Force .\dist | Out-Null
+
+Invoke-WebRequest -Uri "https://github.com/physicsdolphin/E5V3-TurboEdge-unlocker/releases/download/v0.2.0/SHA256SUMS.txt" -OutFile .\dist\SHA256SUMS.txt
+Invoke-WebRequest -Uri "https://github.com/physicsdolphin/E5V3-TurboEdge-unlocker/releases/download/v0.2.0/dellimg-x86_64-pc-windows-msvc.zip" -OutFile .\dist\dellimg-x86_64-pc-windows-msvc.zip
+Invoke-WebRequest -Uri "https://github.com/physicsdolphin/E5V3-TurboEdge-unlocker/releases/download/v0.2.0/turboedge-dxe.ffs" -OutFile .\dist\turboedge-dxe.ffs
+
+Expand-Archive .\dist\dellimg-x86_64-pc-windows-msvc.zip -DestinationPath .\dist -Force
+# yields .\dist\dellimg.exe
+
+# Verify SHA-256 against SHA256SUMS.txt
+$sums = Get-Content .\dist\SHA256SUMS.txt
+foreach ($f in @("dellimg-x86_64-pc-windows-msvc.zip", "turboedge-dxe.ffs")) {
+    $expected = ($sums | Where-Object { $_ -match " $([regex]::Escape($f))$" }).Split()[0]
+    $actual = (Get-FileHash ".\dist\$f" -Algorithm SHA256).Hash.ToLower()
+    if ($actual -ne $expected) { throw "SHA-256 mismatch: $f" }
+}
+```
+
+**Linux (Bash, download, extract and verify):**
+
+```bash
+mkdir -p dist && cd dist
+base=https://github.com/physicsdolphin/E5V3-TurboEdge-unlocker/releases/download/v0.2.0
+curl -LO "$base/SHA256SUMS.txt"
+curl -LO "$base/dellimg-x86_64-unknown-linux-musl.zip"
+curl -LO "$base/turboedge-dxe.ffs"
+unzip dellimg-x86_64-unknown-linux-musl.zip
+chmod +x dellimg
+grep -E ' (dellimg-x86_64-unknown-linux-musl\.zip|turboedge-dxe\.ffs)$' SHA256SUMS.txt | sha256sum -c -
+```
+
+**Release asset SHA-256 (matches `SHA256SUMS.txt` in the Release):**
 
 | File | sha256 |
 |---|---|
+| `dellimg-x86_64-pc-windows-msvc.zip` | `94d4d4ed2c6f5e31fbd5961aa8965079bc2e94cf4bb5bc9d4d9a25adec9c675b` |
+| `dellimg-x86_64-unknown-linux-musl.zip` | `ae3ea57d7f9e417ce93111a42dcb5a0b3703f222eb29ec61a457e984ba411e0d` |
 | `turboedge-dxe.efi` | `610cb25324696e99b7ee646fc5c18072c7587eb5d30abd298ba98b35b553d5be` |
 | `turboedge-dxe.ffs` | `28dc05a1bd7069d029e167fbbab3f4480c1ca4c1f26534436c13186f52e12b74` |
 | `turboedge.efi` | `0d3bb9ee83bec080e9d22de38a1615114941763800c80661d607cf7b3a71c3b8` |
 | `turboedge-pei.efi` | `75ea708521fb7f845133b3a26dc22d4686391088d758b2be053914e5003f7dd1` |
 | `turboedge-pei.ffs` | `457ab9eee1edcf6c776e9d70f88a5674fd8dc7056556c62ef20f41c5e1d138fd` |
 
-Once you have the artifacts, you can verify their SHA-256 against the default build.
+Identical source always yields identical bytes; a driver with other parameters differs by exactly the parameter block + an 8-byte timestamp. The prebuilt `turboedge-dxe.ffs` carries only the default R630 parameters; for custom parameters use `tune` (no compiler) or `bake` in Section 7.3.
 
-### 7.2 Build from Source
+### 7.2 Build from Source (Optional)
 
-Requires a Rust toolchain (`cargo` / `rustup`). Run from the repository root:
+Requires a Rust toolchain (`cargo` / `rustup`). Run the following Bash commands (Linux / Git Bash; on Windows use Git Bash or the corresponding PowerShell commands) from the repository root:
 
 ```bash
 # Host unit tests: 27 in turboedge-core, 30 in dellimg
@@ -221,7 +289,7 @@ When building the driver, `bake` uses an isolated `target/bake` directory, so th
 
 ### 7.3 Build with Parameters or Rewrite the Parameter Block
 
-The driver (DXE and PEI) uses the same parameter syntax and defaults; there are two equivalent ways to produce a parameterized FFS:
+The driver (DXE and PEI) uses the same parameter syntax and defaults; there are two equivalent ways to produce a parameterized FFS (`dist/` in the examples below means the local working directory created in Section 7.1):
 
 ```bash
 $d bake dist/turboedge-dxe.ffs                    # default = hardware-validated R630 preset
@@ -269,7 +337,7 @@ Parameter semantics rules (see [dellimg.en.md](dellimg.en.md) for details):
 * Chapter 5 recovery paths read;
 * Chapter 6 original firmware backup completed;
 * Driver artifacts obtained or built and parameters confirmed (default preset or custom `tune` result);
-* Understood that the modified image cannot pass the normal Dell firmware update process, so flashing is done via an SPI programmer (Chapter 10).
+* Understood that the modified image cannot pass an **iDRAC Normal Firmware Update** / the normal Dell firmware update process, so installing the modified image is done via an external SPI programmer (Chapter 10).
 
 ### 8.2 13G + E5 v3 Modification Flow
 
@@ -289,6 +357,8 @@ Official Dell package / .hdr / chip readout image
 ```
 
 The stock 13G BIOS does not support booting from arbitrary NVMe drives; the `--nvme` option below can be used alone (adds only the NVMe driver, no unlock involved) or together with the `--ffs` unlock driver. `--nvme` uses variant `5` by default (`4` for 12G/11G).
+
+The Bash examples below apply to Linux / Git Bash and assume `$d` points to `dellimg` (`tools/dellimg/target/release/dellimg` for a source build; the extracted `dellimg` when using the Release binary). A Windows PowerShell example is at the end of this section.
 
 **R630 / R730 / R730xd (shares KM6P8 firmware with the validated image):**
 
@@ -342,7 +412,7 @@ $d BIOS_XXX_WN64_2.9.0.EXE --nvme 4 --out r720.bin && $d verify r720.bin
 * `--nvme 5|4|small|min`: inserts the specified `NvmExpressDxe` variant; any existing `NvmExpressDxe` in the image is **removed first** and then inserted. See [tools/nvmexpressdxe/README.md](../tools/nvmexpressdxe/README.md) for variant differences.
 * `--nvme-fv <N>` / `--ffs-fv <N>`: the volume that receives `--nvme` / `--ffs`. On 13G the defaults are `--nvme-fv 1` and `--ffs-fv 2`; on 13G, 1, 2, … are compressed DXE volumes and 0 is the outer FV; in 12G/11G EFIL images, 1, … are embedded DXE volumes (usually only volume 1 exists; `--ffs-fv` defaults to 1).
 * `--ffs <path>`: inserts a driver FFS. When the image already contains a TurboEdge DXE, its parameters are listed first and it is replaced after confirmation (`--yes` skips the prompt; exit code `3` means an existing TurboEdge DXE was not replaced). On 13G this implies `--fit-patch`. `--ffs` explicitly rejects a PEIM (Dell images do not need a PEI module).
-* `--fit-patch`: 13G: erases Haswell-EP family microcode (306F2 production + 306F3/F4 ES/QS) and repairs the FIT table (13G only; implied by `--ffs`). This is the only permanent flash modification; flashing back the official image restores it; the 406F1 patch is left untouched.
+* `--fit-patch`: 13G: erases Haswell-EP family microcode (306F2 production + 306F3/F4 ES/QS) and repairs the FIT table (13G only; implied by `--ffs`). This is the only permanent microcode-prerequisite modification required for Turbo Unlock; driver injection, parameter block, NVMe insertion and POST branding are also persistent image modifications, all reverted by restoring the official image; the 406F1 patch is left untouched.
 * `--brand` / `--no-brand`: in the platform table (`DpiPlatformIdPei`, the source of the POST banner model line string), `PowerEdge` → `TurboEdge`, equal-length in-place overwrite, **on by default**; `--no-brand` keeps it unchanged. Strings in any other module are never touched (including the ASCII "Dell UEFI PK PowerEdge" in the PK certificate).
 * `--hdr-out <path>`: additionally writes a modified `$RBU` `.hdr` wrapper (original header + modified image + original tail); requires the input itself to have `$RBU` wrapping. **The Dell signature is invalidated — flash the raw image, do not expect the vendor update flow to accept the `.hdr`**.
 * `--nvme-dir <dir>`: `NvmExpressDxe` variant directory (defaults to auto-discovery of `tools/nvmexpressdxe` in the current directory or on the path upward from the executable).
@@ -365,6 +435,22 @@ $d params r730.bin        # Parameters currently carried by the TurboEdge driver
 $d params my.ffs          # Parameters of a single driver FFS
 ```
 
+**Windows PowerShell example (using the prebuilt `dellimg.exe` extracted in Section 7.1):**
+
+```powershell
+$d = ".\dist\dellimg.exe"
+
+& $d BIOS_KM6P8_WN64_2.19.0.EXE `
+    --ffs .\dist\turboedge-dxe.ffs `
+    --out .\r730.bin
+
+& $d verify .\r730.bin
+& $d info .\r730.bin
+& $d params .\r730.bin
+```
+
+In PowerShell, invoke the executable with `& $d`; the line-continuation character is a backtick (`` ` ``), not Bash's backslash. Do not copy Bash variable assignments or `\` continuations directly into PowerShell. Other transform options (`--nvme 5`, `--brand` / `--no-brand`, etc.) are the same as in the Bash examples.
+
 ### 8.3 Non-Dell X99 Boards (DXE and PEI Module Paths)
 
 `turboedge-dxe.ffs` and `turboedge-pei.ffs` are both outside the Dell `dellimg` image pipeline and are aimed at **manually modified non-Dell boards** (X99 workstations, etc.). **The DXE driver approach also applies to non-Dell X99**: after `turboedge-dxe.ffs` is injected into the DXE volume, the DXE driver programs the parameters at normal boot (the same driver / parameter block / defaults as Dell 13G). `turboedge-pei.ffs` (IA32 PEIM) is an optional supplemental or alternative path: the DXE driver is dispatched only on normal boot, and after S3 wake the whole machine returns to the locked state; the PEIM runs in the PEI phase and re-applies the parameters on every boot (including S3 resume) — this is the approach discussed and verified in [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) (upstream uses S3TurboTool's PEI module + UEFITool injection), and it is also the single-socket user's "inject just one PEI module" usage in miyconst's guide.
@@ -379,7 +465,7 @@ $d params my.ffs          # Parameters of a single driver FFS
 
 ## 9. Run `dellimg verify`
 
-**Always run `dellimg verify` on the image you are about to flash before every flash:**
+**Always run `dellimg verify` on the image you are about to flash before every flash** (Bash example, Linux / Git Bash):
 
 ```bash
 $d verify r630.bin r430.bin
@@ -398,8 +484,8 @@ $d params r630.bin
 
 > **Before starting to flash, confirm once more that you have read the three recovery paths in Chapter 5, completed the original backup in Chapter 6, and obtained `verify` PASS in Chapter 9.** The recovery steps below are not merged into a generic procedure; choose the recovery path that matches the failure type.
 
-* **13G**: the modified BIOS cannot pass iDRAC firmware validation, and the vendor online update flow will not accept it. You must remove the motherboard, locate the BIOS chip on the back (SOP-16 package), and flash the **raw image** (the `.bin` output of `--out`) offline with an SPI programmer (CH341A + clip). Do not use the `.hdr` generated by `--hdr-out` to flash through the vendor update flow (its Dell signature has been invalidated).
-* **12G/11G**: likewise flash the modified **raw image** (programmer/SPI); a `.hdr` written by `--hdr-out` no longer has a valid signature, so do not expect the vendor update flow to accept the `.hdr`.
+* **13G (installing the modified BIOS image)**: you must remove the motherboard, locate the BIOS chip on the back (SOP-16 package), and flash the **raw image** (the `.bin` output of `--out`) offline with an external SPI programmer (CH341A + clip). The modified image cannot pass an **iDRAC Normal Firmware Update**'s Dell firmware validation, and the vendor online update flow will not accept it; installing the modified image does not use iDRAC update/recovery flows. **iDRAC BIOS Recovery** is an independent official recovery path that accepts only official BIOS images and restores the official BIOS (see Section 5.2); it cannot be used to flash a modified image. Do not use the `.hdr` generated by `--hdr-out` to flash through the vendor update flow (its Dell signature has been invalidated).
+* **12G/11G**: likewise flash the modified **raw image** offline with an external SPI programmer; a `.hdr` written by `--hdr-out` no longer has a valid signature, so do not expect the vendor update flow to accept the `.hdr`.
 * **Non-Dell X99 (DXE / PEI paths)**: follow Section 8.3 to inject `turboedge-dxe.ffs` into the DXE volume with UEFITool (normal-boot unlock) and/or inject `turboedge-pei.ffs` into the PEI volume (covers S3 resume), remove 306F2 with a microcode tool, and treat the resulting modified BIOS according to the normal BIOS flashing method for that board/community (this guide does not invent platform-specific flash commands).
 
 ## 11. First Boot and OS-Side Verification
@@ -413,19 +499,19 @@ $d params r630.bin
    * If an uncore window is set, confirm the uncore/ring frequency stays within the window (it may downclock at idle);
    * Use monitoring tools to confirm Core/Cache/SA voltage offsets, VCCIN, and SVID behavior;
    * Example on the hardware validation machine: R730 dual E5-2643 v3 (BIOS 2.19.0), per-core-count turbo bins CPU1 37/37/36/36/35/35, CPU2 34/34/33/33/32/32, per-socket SVID masking + per-socket fixed VCCIN, independent per-socket uncore windows (one pinned at 30, the other 10..35 and still downclocking at idle), and a core voltage offset — all confirmed in the OS.
-4. **UEFI Shell runtime tool**: `turboedge.efi` (`dist/turboedge.efi`) can be run from a USB stick in the UEFI Shell for runtime tuning and per-socket diagnostics; the command set and parameter syntax are the same as the `turboedge` Shell application (`turboedge` / `turboedge info` / `turboedge apply <params...>` / `turboedge help`); see [dellimg.en.md](dellimg.en.md) for the parameter table.
+4. **UEFI Shell runtime tool**: `turboedge.efi` (download from the Release, or use the local build output) can be run from a USB stick in the UEFI Shell for runtime tuning and per-socket diagnostics; the command set and parameter syntax are the same as the `turboedge` Shell application (`turboedge` / `turboedge info` / `turboedge apply <params...>` / `turboedge help`); see [dellimg.en.md](dellimg.en.md) for the parameter table.
 5. **Runtime limitations**:
    * FIVR offsets are volatile (cleared on reboot); OC lock persists until reset; once the lock is set, a runtime tuner can no longer program ratios/voltage — reboot to retry.
    * The FIVR "bug" (SVID telemetry masking) only takes effect at VCCIN 1800 mV; other VCCIN values require a **full power-off** to take effect — a warm reboot does not work.
-   * Restoring the official image reverts the permanent firmware modifications.
+   * Restoring the official image reverts all persistent image modifications (microcode erase, driver/parameter block, NVMe driver, POST branding); volatile runtime state is re-applied by the driver/PEIM at boot.
 
 ## 12. Troubleshooting and Recovery
 
 | Symptom / issue | Cause and action |
 |---|---|
-| Modified BIOS rejected by iDRAC / the vendor online update flow | Expected behavior: a modified image cannot pass Dell's normal firmware signature validation. On 13G you must disassemble the machine and flash the raw image offline with an SPI programmer; do not flash the `.hdr` (signature invalid). See Chapter 5 |
-| iDRAC validation of the modified image fails; want to restore the official BIOS | Dell 13G's iDRAC **official BIOS recovery** path is available; iDRAC validation accepts only official images, so it can be used to reflash the latest official BIOS. This is a different matter from "a modified image cannot pass the normal firmware update validation". See Section 5.2 |
-| Interrupted/failed flash or flashing the wrong image leaves the system unable to boot | Two independent routes: (1) reflash offline with the original image backup via an SPI programmer; (2) on 13G, reflash the official BIOS via iDRAC official BIOS recovery. Neither is E5 v4 emergency boot; do not mix them up. See Section 5.2 |
+| Modified BIOS rejected by **iDRAC Normal Firmware Update** / the vendor online update flow | Expected behavior: a modified image cannot pass Dell's normal firmware signature validation. Installing a modified image requires disassembling the machine and flashing the raw image offline with an external SPI programmer; do not flash the `.hdr` (signature invalid). See Chapters 5 and 10 |
+| Modified image cannot pass **iDRAC Normal Firmware Update**; want to restore the official BIOS | Dell 13G's **iDRAC BIOS Recovery** path is available and accepts only official BIOS images, so it can be used to reflash the latest official BIOS. This is a different matter from "a modified image cannot pass the normal firmware update validation". See Section 5.2 |
+| Interrupted/failed flash or flashing the wrong image leaves the system unable to boot | Two independent routes: (1) reflash offline with the original image backup via an external SPI programmer; (2) on 13G, reflash the official BIOS via **iDRAC BIOS Recovery**. Neither is E5 v4 emergency boot; do not mix them up. See Section 5.2 |
 | Excessive undervolt causes crashes or instability | Emergency plan: install an E5 **v4** CPU and the system boots normally — only the Haswell-EP family (306F2/F3/F4) microcode was erased, the v4 406F1 microcode is preserved as-is, and the injected driver checks CPUID and becomes a no-op on v4. Once booted, flash back the official image, or lower the undervolt parameters and reflash. See Section 5.2 and [faq.en.md](faq.en.md) |
 | No unlock / ratios unchanged after flashing | Check: (1) whether the CPU is E5 v3 with CPUID 306F2/F3/F4 (v4 is refused); (2) whether `--ffs` was used to inject the driver (on 13G this implies `--fit-patch` erasing the Haswell-EP microcode); (3) whether the precondition check failed (`IA32_BIOS_SIGN_ID` microcode revision is not 0, or MSR 0x194 bit 20 is already set — OC lock persists until reset, so a reboot is required); (4) whether the parameter block is corrupted (a corrupted block turns the driver into a no-op; check with `$d params <file>`); (5) whether the parameters apply to the intended socket (a knob without a socket number applies to socket 1, and other sockets default to mirroring socket 1); (6) whether the image is `verify` PASS and the correct driver was injected. |
 | Runtime tuner has no effect on ratios | OC lock (MSR 0x194 bit 20) is already set — it persists until reset; retry after a reboot. FIVR offsets are also cleared on reboot. |

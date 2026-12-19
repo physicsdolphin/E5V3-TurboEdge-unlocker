@@ -10,10 +10,10 @@
 
 **一句话：** 它在修改过的 Dell PowerEdge 13G BIOS 中擦除 Haswell-EP 微码补丁、注入一个在启动时编程 OC mailbox/MSR 的驱动，使 E5 v3 可以全核解锁、FIVR/SVID 降压与 uncore 调节；另外为 13G/12G/11G 提供 NVMe 驱动插入（13G 原厂 BIOS 不支持从任意 NVMe 启动，可与解锁同时使用）、可在非 Dell X99 上使用的 DXE 驱动，以及面向非 Dell 主板的可选 PEI 模块（覆盖 S3 resume）。
 
-具体改动分两层：
+具体改动分两类：
 
-* **镜像层（持久）**：13G 上 `dellimg --ffs` 注入 `turboedge-dxe.ffs` 并隐含 `--fit-patch`（擦除 Haswell-EP 家族微码 306F2/F3/F4 并修复 FIT，406F1 保留）；可选 `--nvme` 插入 NVMe 驱动（原厂 BIOS 不支持从任意 NVMe 启动，可与解锁同时执行）；`--brand`（默认开）把 POST 横幅型号行的 `PowerEdge` 改成 `TurboEdge`。刷回官方镜像即还原。
-* **运行时层（易失）**：驱动每次启动从 `TECF` 参数块读取配置，通过 OC mailbox（MSR 0x150）与 MSR 设置 Core/Cache/SA 电压偏移、固定 VCCIN、SVID 遥测屏蔽、uncore 窗口、Turbo 倍频 MSR，并可选置 OC_LOCK。FIVR 偏移等在复位时清零；详见 [architecture.md](architecture.md) 第 3–8、14 节。
+* **修改后 BIOS 镜像中的持久内容**：13G 上 `dellimg --ffs` 注入 `turboedge-dxe.ffs` 并隐含 `--fit-patch`——擦除 Haswell-EP 家族微码（306F2/F3/F4）并修复 FIT，这是 Turbo Unlock 所需的唯一永久微码前置改动（406F1 保留）。驱动注入、`TECF` 参数块、可选 `--nvme` 插入 NVMe 驱动（原厂 BIOS 不支持从任意 NVMe 启动，可与解锁同时执行）以及 `--brand`（默认开）把 POST 横幅型号行的 `PowerEdge` 改成 `TurboEdge`，同样是镜像中的持久改动；刷回官方镜像即可全部还原。
+* **易失的运行时硬件状态**：驱动每次启动从 `TECF` 参数块读取配置，通过 OC mailbox（MSR 0x150）与 MSR 设置 Core/Cache/SA 电压偏移、固定 VCCIN、SVID 遥测屏蔽、uncore 窗口、Turbo 倍频 MSR，并可选置 OC_LOCK。FIVR 偏移、VCCIN、SVID、uncore 与倍频设置在复位时清零，由驱动/PEIM 在启动时重新应用；OC_LOCK 在复位前保持。详见 [architecture.md](architecture.md) 第 3–8、14 节。
 
 ### 为什么 Xeon E5 v3 默认 Turbo 倍频受限？
 
@@ -25,14 +25,15 @@ Haswell-EP 在熔丝里定义单核最大倍频与多核较低档位。没有解
 
 **一句话：** 因为 306F2（以及 ES/QS 的 306F3/F4）微码补丁会堵住超频 mailbox；不移除它，驱动的前条件检查会让它安全空操作，不会进行解锁编程。
 
-Haswell-EP 内置基础微码 ROM；BIOS 还会从 flash 加载补丁微码。若 Haswell-EP 家族补丁仍在 flash/FIT 中，OC mailbox 不接受电压/倍频命令。`dellimg --fit-patch` 擦除整个 Haswell-EP 家族（306F2 量产 + 306F3/F4 ES/QS），删除其 FIT 表项并修复 FIT 表——只擦 306F2 不够，否则 ES/QS 芯片还会加载 306F3/F4 补丁。这是唯一的永久 flash 改动，刷回官方镜像即可还原；406F1（Broadwell）补丁保留不动。驱动在编程前会检查 CPUID ∈ {306F2, 306F3, 306F4}、`IA32_BIOS_SIGN_ID`（MSR 0x8B）高 32 位为 0、MSR 0x194 bit20 为 0。详见 [architecture.md](architecture.md) 第 2 节与 [ser8989-re.md](ser8989-re.md) §5、§7。
+Haswell-EP 内置基础微码 ROM；BIOS 还会从 flash 加载补丁微码。若 Haswell-EP 家族补丁仍在 flash/FIT 中，OC mailbox 不接受电压/倍频命令。`dellimg --fit-patch` 擦除整个 Haswell-EP 家族（306F2 量产 + 306F3/F4 ES/QS），删除其 FIT 表项并修复 FIT 表——只擦 306F2 不够，否则 ES/QS 芯片还会加载 306F3/F4 补丁。这是 Turbo Unlock 所需的唯一永久微码前置改动；刷回官方镜像即可还原，406F1（Broadwell）补丁保留不动。驱动注入、参数块、NVMe 驱动插入与 POST 品牌改名同样是镜像中的持久改动，也都随刷回官方镜像还原。驱动在编程前会检查 CPUID ∈ {306F2, 306F3, 306F4}、`IA32_BIOS_SIGN_ID`（MSR 0x8B）高 32 位为 0、MSR 0x194 bit20 为 0。详见 [architecture.md](architecture.md) 第 2 节与 [ser8989-re.md](ser8989-re.md) §5、§7。
 
 ### 修改在重启后仍然生效吗？
 
-**一句话：** 分两部分：微码擦除是永久的；FIVR 电压偏移等运行时设置是易失的，重启清零后由驱动/PEIM 重新应用。
+**一句话：** 分三类：微码前置改动和其他镜像改动持久保存在 BIOS 镜像中；FIVR 电压偏移等运行时硬件状态是易失的，重启清零后由驱动/PEIM 重新应用；OC_LOCK 在复位前保持。
 
-* **永久**：Haswell-EP 家族微码擦除 + FIT 修复（唯一永久 flash 改动），以及镜像里的驱动/NVMe 驱动/参数块/品牌名；刷回官方镜像即还原。
-* **易失**：FIVR 偏移（重启即清零）、固定 VCCIN、SVID 屏蔽、uncore 窗口、Turbo 倍频设置；每次启动由 `turboedge-dxe`（正常启动）或 `turboedge-pei`（每次启动，含 S3 resume）按参数块重新应用。
+* **永久微码前置改动**：Haswell-EP 家族微码擦除 + FIT 修复——Turbo Unlock 所需的唯一永久微码前置改动；406F1（Broadwell）补丁保留。
+* **其他持久镜像改动**：驱动注入、`TECF` 参数块、NVMe 驱动插入、POST 品牌改名；它们同样保存在修改后的 BIOS 镜像中，刷回官方镜像即可全部还原。
+* **易失运行时硬件状态**：FIVR 偏移（重启即清零）、固定 VCCIN、SVID 屏蔽、uncore 窗口、Turbo 倍频设置；每次启动由 `turboedge-dxe`（正常启动）或 `turboedge-pei`（每次启动，含 S3 resume）按参数块重新应用。
 * **复位前保持**：OC lock（MSR 0x194 bit 20）在同一 boot 会话内保持置位，直到复位；置位后运行时调参器无法再编程倍频/电压，重启重试。
 * FIVR "bug"（SVID 遥测屏蔽）只在 VCCIN 1800 mV 时生效；其他 VCCIN 值需要完全断电后生效，热重启不行。
 
@@ -82,23 +83,30 @@ FIVR 偏移写入 FIVR 状态，重启/复位即清零；OC_LOCK 是 `MSR 0x194`
 
 适用范围限于本文档描述的 13G 实现，不是任意主板/固件故障的通用恢复方案。常见场景是降压过多导致死机：换 E5 v4 亮机后刷回官方镜像或降低降压参数重刷。详见 [getting-started.md](getting-started.md) 第 5.2 节。
 
-### iDRAC 能恢复官方 BIOS 吗？
+### iDRAC BIOS Recovery 能恢复官方 BIOS 吗？
 
-**一句话：** 能。Dell PowerEdge 13G 的官方 BIOS 恢复路径（iDRAC 带外管理）可用；iDRAC 校验只认官方镜像，可用于重新刷新最新版官方 BIOS。
+**一句话：** 能。Dell PowerEdge 13G 的 **iDRAC BIOS Recovery**（iDRAC 带外管理的官方 BIOS 恢复路径）可用，它只接受官方 BIOS 镜像，可用于重新刷新最新版官方 BIOS；这与 **iDRAC Normal Firmware Update**（正常固件更新，会拒绝修改过的镜像）是不同操作。
 
-务必区分三件事：
+| 操作 | 结果 |
+|---|---|
+| 修改镜像 + **iDRAC Normal Firmware Update** | 正常 Dell 固件校验拒绝 |
+| 官方镜像 + **iDRAC BIOS Recovery**（Dell 13G） | 可用；只接受官方镜像，可恢复官方 BIOS |
+| 修改镜像 + 外部 SPI 编程器 | 可用（安装修改镜像的方式） |
+| 原始镜像备份 + 外部 SPI 编程器 | 可用（恢复原始备份） |
 
-* **修改过的 BIOS 镜像无法通过 Dell 正常固件签名校验**——所以厂商在线升级流程不接受它；
-* **iDRAC 官方 BIOS 恢复（13G）**——这是独立可用的官方恢复路径，只接受官方镜像，可用于救砖；
-* **SPI 编程器恢复**——用原始镜像备份离线重刷，是第三条独立路线。
+务必区分：
 
-修改镜像不能通过正常校验，并不意味着 iDRAC 官方恢复机制不可用。详见 [getting-started.md](getting-started.md) 第 5.2 节与 [README.md](../README.md) 的重要安全信息。
+* **修改过的 BIOS 镜像无法通过 iDRAC Normal Firmware Update / Dell 正常固件签名校验**——所以厂商在线升级流程不接受它，也不能通过正常更新上传；
+* **iDRAC BIOS Recovery（13G）**——这是独立可用的官方恢复路径，只接受官方镜像，可用于恢复官方 BIOS / 救砖；
+* **外部 SPI 编程器**——可离线安装修改后的裸镜像，也可用原始备份恢复；与上述两条独立。
+
+修改镜像不能通过正常校验，并不意味着 iDRAC BIOS Recovery 不可用。详见 [getting-started.md](getting-started.md) 第 5.2 节与 [README.md](../README.md) 的重要安全信息。
 
 ### 修改过的 BIOS 能通过常规 Dell 更新流程升级吗？
 
-**一句话：** 不能。修改过的镜像无法通过 Dell 的固件校验，厂商在线升级流程/常规更新不接受它。
+**一句话：** 不能。修改过的镜像无法通过 **iDRAC Normal Firmware Update**（以及常规 Dell 固件校验），厂商在线升级流程不接受它。
 
-13G 上必须拆下主板，在背面找到 BIOS 芯片（SOP-16 封装），用 SPI 编程器（CH341A + 夹具）离线刷写**裸镜像**（`--out` 的 `.bin`）。`--hdr-out` 写出的 `$RBU` `.hdr` 包装其 Dell 签名已经失效，不要指望厂商升级流程接受 `.hdr`，也别去刷它。刷写前务必 `dellimg verify` 并保留原始镜像备份。详见 [getting-started.md](getting-started.md) 第 5、6、9、10 章。
+13G 上安装修改后的 BIOS 镜像必须拆下主板，在背面找到 BIOS 芯片（SOP-16 封装），用外部 SPI 编程器（CH341A + 夹具）离线刷写**裸镜像**（`--out` 的 `.bin`）；**iDRAC BIOS Recovery** 只接受官方镜像，只能用于恢复官方 BIOS，不能用于刷入修改镜像。`--hdr-out` 写出的 `$RBU` `.hdr` 包装其 Dell 签名已经失效，不要指望厂商升级流程接受 `.hdr`，也别去刷它。刷写前务必 `dellimg verify` 并保留原始镜像备份。详见 [getting-started.md](getting-started.md) 第 5、6、9、10 章。
 
 ### DXE 和 PEI 有什么区别？
 
@@ -134,11 +142,11 @@ FIVR 偏移写入 FIVR 状态，重启/复位即清零；OC_LOCK 是 `MSR 0x194`
 
 ### 如果刷写失败或系统无法启动，有哪些恢复路径？
 
-**一句话：** 三条相互独立、机理不同的路径：E5 v4 应急启动、13G iDRAC 官方 BIOS 恢复、SPI 编程器 + 原始备份；按故障类型选择，不要合并成一个通用流程。
+**一句话：** 三条相互独立、机理不同的路径：E5 v4 应急启动、13G **iDRAC BIOS Recovery**、外部 SPI 编程器（原始备份）；按故障类型选择，不要合并成一个通用流程。
 
 1. **E5 v4 应急启动**：适用于设置/降压导致的不稳定或死机；换 E5 v4 亮机（Broadwell 406F1 微码保留，驱动 CPUID 检查跳过 Haswell-EP 路径），随后刷回官方 BIOS 或降低参数重刷。范围限于本文档描述的 13G 实现。
-2. **iDRAC 官方 BIOS 恢复（Dell 13G）**：使用 iDRAC 带外管理重新刷新最新版官方 BIOS；iDRAC 只接受官方镜像。修改镜像无法通过正常 Dell 签名校验不等于 iDRAC 恢复不可用。这是独立的官方恢复路径。
-3. **SPI 编程器恢复**：拆机、背面 SOP-16 BIOS 芯片、CH341A + 夹具，用原始镜像备份离线重刷。与上述两条独立。
+2. **iDRAC BIOS Recovery（Dell 13G）**：使用 iDRAC 带外管理重新刷新最新版官方 BIOS；**iDRAC BIOS Recovery** 只接受官方镜像，不能用于上传修改过的镜像（那是 **iDRAC Normal Firmware Update** 会拒绝的）。修改镜像无法通过正常 Dell 签名校验不等于 iDRAC BIOS Recovery 不可用。这是独立的官方恢复路径。
+3. **SPI 编程器恢复**：拆机、背面 SOP-16 BIOS 芯片、CH341A + 夹具，用原始镜像备份离线重刷；外部 SPI 编程器也用于安装修改后的裸镜像。与上述两条独立。
 
 详见 [getting-started.md](getting-started.md) 第 5.2、12 章。
 
@@ -157,7 +165,7 @@ ser8989 驱动的 DEPEX 依赖 5 个协议（含 S3 Save State 等）；Dell 13G
 * **真机硬件验证**：Dell R730（双 E5-2643 v3，BIOS 2.19.0）——ser8989 血统驱动与 `turboedge-dxe` 先后验证；逐核心数档位 CPU1 `37/37/36/36/35/35`、CPU2 `34/34/33/33/32/32`，单路 SVID 屏蔽 + 固定 VCCIN，双路独立 uncore 窗口（一路钉死 30，另一路 10..35 可闲时降频），核心电压偏置全部在 OS 内确认。R720（12G）NVMe 插入镜像已实机刷写运行。
 * **13G 固件管线验证**：167 个 BIOS 版本（1.0.x–2.19.0）通过静态分析/变换/完整性/金标准核对（167/167，含 `--nvme 5 --ffs` 完整管线）——**不代表 167 台物理机测试**。
 * **11G/12G 固件管线验证**：200 个包、123 个唯一镜像，NVMe 插入结构验证（200/200）——**不代表 Turbo Unlock 在这些机器上可用**。
-* **未验证**：其他硬件/BIOS 版本；4 路/8 路机多路枚举（v7 参数块仅结构测试，2 路行为与旧版一致）；`bins` 9C–18C 通道写入（已按 architecture.md §6.3 布局实现；真机验证样本 ≤6C，平坦倍频不受影响）；`turboedge-pei` 真机 S3 resume（构建/FFS/参数管线已验证）。
+* **未验证**：其他硬件/BIOS 版本；4 路/8 路机多路枚举（v7 参数块仅结构测试，2 路行为与旧版一致）；非 Dell X99 真机验证；`bins` 9C–18C 通道写入（已按 architecture.md §6.3 布局实现并有单元测试覆盖；真机验证样本 ≤6C，平坦倍频不受影响）；`turboedge-pei` 真机 S3 resume（构建/FFS/参数管线已验证）。
 * 首次刷写建议用 R630/R730/R730xd 或 R430 的 2.19.0（与验证镜像最接近）；静态差异见 [validation.md](validation.md) 第 8 节。
 
 详见 [validation.md](validation.md)。
@@ -194,9 +202,11 @@ ser8989 驱动的 DEPEX 依赖 5 个协议（含 S3 Save State 等）；Dell 13G
 
 ```bash
 $d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33 beep low
-$d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...
-$d params dist/turboedge-dxe.ffs
+$d tune turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...
+$d params turboedge-dxe.ffs
 ```
+
+（`turboedge-dxe.ffs` 从 Release 下载或由本地构建得到；`dist/` 只是本地工作/构建目录，仓库不提交它——见 [getting-started.md](getting-started.md) 第 7.1 节。）
 
 * 驱动没有命令行；开机读回参数块，块损坏（校验和不对）则驱动变为空操作；块是唯一真相来源（不比较编译期常量），所以 `tune` 改块有效。
 * 旧 v6 双路驱动（96 字节块）仍被 `tune`/`params` 识别显示；`tune` 对 v6 模板写回 v6 并拒绝 `cpu3`..`cpu8`（节区只有 96 字节），8 路参数用 `bake` 新建 v7 驱动。
@@ -245,4 +255,4 @@ $d params r730.bin
 
 **一句话：** 换上 E5 v4 CPU 应急亮机（所有鸡血补丁不影响 v4：只擦除了 Haswell-EP 家族 306F2/F3/F4 微码，v4 的 406F1 保留，驱动 CPUID 检查后直接空操作），亮机后刷回官方镜像或降低降压参数重刷。
 
-该机制适用范围限于本文档描述的 13G 实现，不是任意固件/主板故障的通用恢复方案。其它恢复路径（iDRAC 官方 BIOS 恢复、SPI 编程器恢复）相互独立，见 [getting-started.md](getting-started.md) 第 5.2、12 章。
+该机制适用范围限于本文档描述的 13G 实现，不是任意固件/主板故障的通用恢复方案。其它恢复路径（**iDRAC BIOS Recovery**、SPI 编程器恢复）相互独立，见 [getting-started.md](getting-started.md) 第 5.2、12 章。

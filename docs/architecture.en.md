@@ -53,7 +53,7 @@ The project's Layer 1 behavior is: on a compatible Dell PowerEdge 13G, erase the
 * **uncore adjustment**: set the ratio window of the ring/cache domain;
 * optional OC lock and confirmation beep.
 
-These runtime settings are volatile and cleared on reboot; the only permanent flash change is erasing the Haswell-EP family microcode (Section 2).
+These runtime settings are volatile and cleared on reboot. The only permanent microcode-prerequisite modification is erasing the Haswell-EP family microcode and repairing the FIT (Section 2); driver injection, the `TECF` parameter block, NVMe driver insertion and POST branding are also persistent contents of the modified BIOS image (Section 14.2).
 
 ### 1.2 Why Is It Called Turbo Unlock
 
@@ -93,14 +93,14 @@ If the 306F2 patch is not in flash/FIT, the CPU runs the base ROM microcode (`IA
 * MSR 0x194 bit 20 (OC lock) is not set by firmware;
 * The driver can execute the programming sequences of Sections 3–8.
 
-**Why microcode must be removed:** With the patch microcode retained, the OC mailbox rejects writes/is not open, and firmware may set the OC lock itself. Removing the Haswell-EP family microcode and repairing the FIT is a precondition for unlocking; it is also the only permanent change to the BIOS image.
+**Why microcode must be removed:** With the patch microcode retained, the OC mailbox rejects writes/is not open, and firmware may set the OC lock itself. Removing the Haswell-EP family microcode and repairing the FIT is a precondition for unlocking; this is the only permanent microcode-prerequisite modification required for Turbo Unlock (other persistent image modifications are listed in Section 14.2).
 
 ### 2.2 Implementation: `dellimg --fit-patch` and FIT Repair
 
 * For 13G images, `--fit-patch` erases the microcode patches of the Haswell-EP **entire family**: CPUID 306F2 (production stepping) as well as 306F3/306F4 (ES/QS steppings), deletes their corresponding FIT table entries, and repairs the FIT table (`--ffs` implies this step on 13G).
 * Erasing only 306F2 is not enough: if the 306F3/F4 patches remain in flash, ES/QS chips will load them and close the OC mailbox again, so 306F3/F4 must be erased as well (consistent with the CPUID set accepted by freecableguy/v3x4).
 * **The 406F1 (Broadwell-EP, E5 v4) patch is left untouched**—this is the mechanism that lets an E5 v4 boot normally on modified 13G firmware and serve as an emergency recovery CPU (Section 14).
-* This is the **only permanent flash change**; flashing back the official BIOS image restores it.
+* This is the **only permanent microcode-prerequisite modification** required for Turbo Unlock; flashing back the official BIOS image restores it (driver, parameter block, NVMe driver insertion and POST branding are other persistent image modifications and are reverted as well).
 
 ### 2.3 Precondition Checks (Driver Side)
 
@@ -393,7 +393,7 @@ Standard EDK2 vtable layout of MP Services (DXE EFI_MP_SERVICES_PROTOCOL): +0x00
 ### 10.3 Shared Core Library and UEFI Shell Application
 
 * `src/turboedge-core`: a `no_std` pure-logic protocol library containing OC mailbox command encoding, voltage/SVID quantization, MSR step planning, precondition checks, and the `TECF` parameter block format and validation; front ends translate them into actual `rdmsr`/`wrmsr` only inside `run_steps`, so the hardware sequence can be unit-tested on the host (27 tests, aligned with hardware-verified payloads).
-* `src/turboedge-efi`: UEFI Shell application `turboedge.efi` (`dist/turboedge.efi`), running in a Shell environment where the console is already initialized, safely printing diagnostics and performing runtime tuning:
+* `src/turboedge-efi`: UEFI Shell application `turboedge.efi` (downloaded from the Release or built locally; `dist/` is only a local working/build directory and is not committed to the repository), running in a Shell environment where the console is already initialized, safely printing diagnostics and performing runtime tuning:
   * `turboedge` / `turboedge info`: per-socket diagnostic dump;
   * `turboedge apply <params...>`: program the socket (the parameter-word vocabulary is the same as `bake/tune`, e.g. `turboedge apply core -30 vccin 1800 svid on uncore 12 33 turbo on lock on`);
   * `turboedge help`: help.
@@ -588,31 +588,33 @@ beep (if configured) → return EFI_SUCCESS
 
 In multi-socket configurations, repeat the above flow for each enumerated package (each checking OC_LOCK separately); each step does only one status check by design; errors do not block boot.
 
-### 14.2 Permanent vs Volatile vs Sticky Until Reset
+### 14.2 Persistent Image Modifications vs. Volatile Runtime State vs. Sticky Until Reset
 
 | State | Persistence | Description |
 |---|---|---|
-| Haswell-EP family microcode erasure + FIT repair | **Permanent (flash image)** | The only permanent flash change; flashing back the official image restores it. 406F1 (Broadwell) is retained |
-| TurboEdge driver / parameter block / NVMe insertion / branding change | **Permanent (image content)** | Part of the modified BIOS image; flashing back the official image restores it |
-| FIVR offsets (Core/Cache/SA), VCCIN, SVID mask, uncore window, Turbo ratio MSRs | **Volatile** | Written to mailbox/MSR, cleared on reset; re-applied by the driver/PEIM from the parameter block on each boot |
+| Haswell-EP family microcode erasure + FIT repair | **Permanent microcode-prerequisite modification (the only one)** | The only permanent microcode-prerequisite modification required for Turbo Unlock; flashing back the official image restores it. 406F1 (Broadwell) is retained |
+| TurboEdge driver / `TECF` parameter block / NVMe insertion / POST branding | **Persistent image modification** | Also part of the modified BIOS image; flashing back the official image reverts it |
+| FIVR offsets (Core/Cache/SA), VCCIN, SVID mask, uncore window, Turbo ratio MSRs | **Volatile runtime hardware state** | Written to mailbox/MSR, cleared on reset; re-applied by the driver/PEIM from the parameter block on each boot |
 | OC_LOCK (MSR 0x194 bit 20) | **Sticky until reset** | Blocks subsequent ratio/voltage reprogramming within the same boot session; cleared on reset, re-applied per parameters on next boot |
 | FIVR "bug" activation condition | Takes effect immediately at VCCIN = 1800 mV; other VCCIN values require a **full power cycle**, not a warm reset | Hardware limitation |
 | Confirmation beep | One beep after each successful driver/module execution (if configured) | PIT ch2; low/med/high correspond to the S3TurboTool pitch table |
+
+**Persistence summary:** the only permanent microcode-prerequisite modification is erasing the Haswell-EP microcode family and repairing the FIT; driver injection, the parameter block, NVMe driver insertion and POST branding are also persistent image contents, all reverted by restoring the official BIOS. FIVR, VCCIN, SVID, Uncore and Turbo Ratio settings are volatile runtime hardware state re-applied by the driver/PEIM on each boot; OC_LOCK remains set until reset.
 
 ### 14.3 Reset Semantics and Runtime Tuning
 
 * Reboot/reset clears FIVR offsets, uncore/ratio MSRs, and OC_LOCK; the driver/PEIM re-applies according to the `TECF` block on the next boot. To temporarily lower offsets/ratios, change the parameter block and reflash (`tune` + `dellimg` + verify + SPI), or use the UEFI Shell `turboedge.efi apply` to adjust before reset.
 * If OC_LOCK is already set (default `lock on`), the runtime tuner cannot reprogram ratios/voltage in the same session; reboot and retry (both the lock and volatile offsets are cleared, and the driver re-applies).
 * FIVR offsets are volatile; OC lock is sticky until reset. This explains "why offsets clear on reboot while OC_LOCK waits until reset": both clear on reset, but OC_LOCK keeps blocking rewrites until then.
-* Flashing back the official image reverts permanent modifications. A modified image fails Dell's normal firmware validation and is not accepted by the vendor's online update process; offline flashing of the raw image with an SPI programmer is required (the `.hdr` signature is invalidated—do not flash `.hdr`).
+* Flashing back the official image reverts all persistent image modifications (microcode erasure, driver/parameter block, NVMe driver, POST branding). A modified image fails Dell's normal firmware validation in an **iDRAC Normal Firmware Update** and is not accepted by the vendor's online update process; offline flashing of the raw image with an external SPI programmer is required to install it (the `.hdr` signature is invalidated—do not flash `.hdr`).
 
 ### 14.4 Recovery Paths and E5 v4 Emergency Boot
 
 Three mutually independent recovery paths (details in Chapter 5 of [getting-started.md](getting-started.en.md) and [faq.md](faq.en.md)):
 
 1. **E5 v4 emergency boot recovery**: the modified 13G BIOS removes the Haswell-EP microcode family (306F2/F3/F4) and retains the Broadwell microcode family (including 406F1); the TurboEdge driver checks CPUID before the unlock sequence, so an E5 v4 does not execute the Haswell-EP unlock path; installing a supported E5 v4 boots normally, after which you can flash back the official BIOS or adjust parameters and reflash. This mechanism applies to the 13G implementation described in this document, not as a general solution for arbitrary motherboard/firmware failures.
-2. **Dell 13G iDRAC official BIOS recovery**: iDRAC's official BIOS recovery path works and accepts only official images; the fact that a modified image fails normal Dell firmware signature validation does not mean iDRAC official recovery is unavailable.
-3. **SPI programmer recovery**: reflash offline from an original image backup (disassembly, SOP-16 chip, CH341A + clip), independent of the two above.
+2. **Dell 13G iDRAC BIOS Recovery**: iDRAC's **iDRAC BIOS Recovery** official recovery path works and accepts only official BIOS images; **iDRAC Normal Firmware Update** rejects modified images, but that does not mean iDRAC BIOS Recovery is unavailable. Modified images are installed via an external SPI programmer, and the official BIOS can be restored via iDRAC BIOS Recovery.
+3. **External SPI programmer (independent route)**: used both to install the modified raw image and to restore the original image backup offline (disassembly, SOP-16 chip, CH341A + clip), independent of the two above.
 
 ### 14.5 Validation Boundary
 

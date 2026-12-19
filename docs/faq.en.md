@@ -10,10 +10,10 @@ This page answers the most common questions about using and understanding this p
 
 **In one sentence:** In a modified Dell PowerEdge 13G BIOS, it erases the Haswell-EP microcode patch and injects a driver that programs the OC mailbox/MSRs at boot, enabling all-core unlocking, FIVR/SVID undervolting, and uncore tuning on E5 v3; it also provides NVMe driver insertion for 13G/12G/11G (stock 13G BIOS does not support booting from arbitrary NVMe, and this can be used together with unlocking), a DXE driver usable on non-Dell X99, and an optional PEI module for non-Dell motherboards (covering S3 resume).
 
-The changes fall into two layers:
+The changes fall into two categories:
 
-* **Image layer (persistent)**: On 13G, `dellimg --ffs` injects `turboedge-dxe.ffs` and implicitly applies `--fit-patch` (erases Haswell-EP family microcode 306F2/F3/F4 and repairs the FIT; 406F1 is kept); the optional `--nvme` inserts the NVMe driver (stock BIOS does not support booting from arbitrary NVMe; can be performed together with unlocking); `--brand` (on by default) changes `PowerEdge` to `TurboEdge` in the model line of the POST banner. Flashing back the official image restores the original state.
-* **Runtime layer (volatile)**: On each boot the driver reads its configuration from the `TECF` parameter block and, via the OC mailbox (MSR 0x150) and MSRs, sets Core/Cache/SA voltage offsets, fixed VCCIN, SVID telemetry masking, uncore windows, and Turbo multiplier MSRs, and optionally sets OC_LOCK. FIVR offsets and similar settings are cleared on reset; see Sections 3–8 and 14 of [architecture.en.md](architecture.en.md).
+* **Persistent contents of the modified BIOS image**: on 13G, `dellimg --ffs` injects `turboedge-dxe.ffs` and implicitly applies `--fit-patch` — erasing the Haswell-EP family microcode (306F2/F3/F4) and repairing the FIT, the only permanent microcode-prerequisite modification required for Turbo Unlock (406F1 is kept). Driver injection, the `TECF` parameter block, optional `--nvme` NVMe driver insertion (stock BIOS does not support booting from arbitrary NVMe; can be performed together with unlocking) and `--brand` (on by default), which changes `PowerEdge` to `TurboEdge` in the model line of the POST banner, are also persistent image modifications; all are reverted by flashing back the official image.
+* **Volatile runtime hardware state**: on each boot the driver reads its configuration from the `TECF` parameter block and, via the OC mailbox (MSR 0x150) and MSRs, sets Core/Cache/SA voltage offsets, fixed VCCIN, SVID telemetry masking, uncore windows, and Turbo multiplier MSRs, and optionally sets OC_LOCK. FIVR offsets, VCCIN, SVID, uncore and multiplier settings are cleared on reset and re-applied by the driver/PEIM at boot; OC_LOCK remains set until reset. See Sections 3–8 and 14 of [architecture.en.md](architecture.en.md).
 
 ### Why is the Xeon E5 v3 Turbo multiplier limited by default?
 
@@ -25,14 +25,15 @@ Haswell-EP defines a maximum single-core multiplier and lower bin steps for mult
 
 **In one sentence:** Because the 306F2 (and ES/QS 306F3/F4) microcode patch blocks the overclocking mailbox; if it is not removed, the driver's precondition check makes it safely no-op and it will not perform any unlock programming.
 
-Haswell-EP contains a built-in base microcode ROM; the BIOS also loads a patch microcode from flash. If a Haswell-EP family patch is still present in flash/FIT, the OC mailbox rejects voltage/multiplier commands. `dellimg --fit-patch` erases the entire Haswell-EP family (306F2 production + 306F3/F4 ES/QS), removes its FIT entries, and repairs the FIT table—erasing only 306F2 is not enough, otherwise ES/QS chips would still load the 306F3/F4 patch. This is the only permanent flash change, and flashing back the official image restores it; the 406F1 (Broadwell) patch is left untouched. Before programming, the driver checks CPUID ∈ {306F2, 306F3, 306F4}, that the upper 32 bits of `IA32_BIOS_SIGN_ID` (MSR 0x8B) are 0, and that MSR 0x194 bit20 is 0. See Section 2 of [architecture.en.md](architecture.en.md) and §5, §7 of [ser8989-re.md](ser8989-re.md).
+Haswell-EP contains a built-in base microcode ROM; the BIOS also loads a patch microcode from flash. If a Haswell-EP family patch is still present in flash/FIT, the OC mailbox rejects voltage/multiplier commands. `dellimg --fit-patch` erases the entire Haswell-EP family (306F2 production + 306F3/F4 ES/QS), removes its FIT entries, and repairs the FIT table—erasing only 306F2 is not enough, otherwise ES/QS chips would still load the 306F3/F4 patch. This is the only permanent microcode-prerequisite modification required for Turbo Unlock; flashing back the official image restores it, and the 406F1 (Broadwell) patch is left untouched. Driver injection, the parameter block, NVMe driver insertion and POST branding are also persistent image modifications, and are likewise reverted by restoring the official image. Before programming, the driver checks CPUID ∈ {306F2, 306F3, 306F4}, that the upper 32 bits of `IA32_BIOS_SIGN_ID` (MSR 0x8B) are 0, and that MSR 0x194 bit20 is 0. See Section 2 of [architecture.en.md](architecture.en.md) and §5, §7 of [ser8989-re.md](ser8989-re.md).
 
 ### Do the modifications persist after a reboot?
 
-**In one sentence:** There are two parts: the microcode erasure is permanent; runtime settings such as FIVR voltage offsets are volatile and are cleared on reboot, then re-applied by the driver/PEIM.
+**In one sentence:** There are three categories: the microcode-prerequisite modification and other image modifications persist in the BIOS image; runtime hardware state such as FIVR voltage offsets is volatile and is cleared on reboot, then re-applied by the driver/PEIM; OC_LOCK remains set until reset.
 
-* **Permanent**: Haswell-EP family microcode erasure + FIT repair (the only permanent flash change), along with the driver/NVMe driver/parameter block/brand name in the image; flashing back the official image restores the original state.
-* **Volatile**: FIVR offsets (cleared on reboot), fixed VCCIN, SVID masking, uncore windows, and Turbo multiplier settings; re-applied from the parameter block on every boot by `turboedge-dxe` (normal boot) or `turboedge-pei` (every boot, including S3 resume).
+* **Permanent microcode-prerequisite modification**: Haswell-EP family microcode erasure + FIT repair — the only permanent microcode-prerequisite modification required for Turbo Unlock; the 406F1 (Broadwell) patch is kept.
+* **Other persistent image modifications**: driver injection, the `TECF` parameter block, NVMe driver insertion and POST branding; these are also stored in the modified BIOS image and are all reverted by flashing back the official image.
+* **Volatile runtime hardware state**: FIVR offsets (cleared on reboot), fixed VCCIN, SVID masking, uncore windows, and Turbo multiplier settings; re-applied from the parameter block on every boot by `turboedge-dxe` (normal boot) or `turboedge-pei` (every boot, including S3 resume).
 * **Held until reset**: OC lock (MSR 0x194 bit 20) remains set within the same boot session until reset; once set, the runtime tuner can no longer program multipliers/voltages; reboot to retry.
 * The FIVR "bug" (SVID telemetry masking) only takes effect at VCCIN 1800 mV; other VCCIN values require a full power-off to take effect; a warm reboot is not enough.
 
@@ -82,23 +83,30 @@ How the mechanism works:
 
 The scope is limited to the 13G implementation described in this documentation; it is not a general recovery solution for arbitrary motherboard/firmware failures. A common scenario is a crash caused by excessive undervolting: swap in an E5 v4 to get the system to POST, then flash back the official image or reduce the undervolt parameters and reflash. See Section 5.2 of [getting-started.en.md](getting-started.en.md).
 
-### Can iDRAC restore the official BIOS?
+### Can iDRAC BIOS Recovery restore the official BIOS?
 
-**In one sentence:** Yes. The official BIOS recovery path for Dell PowerEdge 13G (iDRAC out-of-band management) is available; iDRAC verification accepts only official images, and it can be used to reflash the latest official BIOS.
+**In one sentence:** Yes. **iDRAC BIOS Recovery** on Dell PowerEdge 13G (the official BIOS recovery path through iDRAC out-of-band management) is available; it accepts only official BIOS images and can reflash the latest official BIOS. It is a different operation from **iDRAC Normal Firmware Update** (normal firmware update, which rejects modified images).
 
-Be sure to distinguish three things:
+| Operation | Result |
+|---|---|
+| Modified image + **iDRAC Normal Firmware Update** | Normal Dell firmware validation rejects it |
+| Official image + **iDRAC BIOS Recovery** (Dell 13G) | Available; accepts only official images and restores the official BIOS |
+| Modified image + external SPI programmer | Available (the way to install a modified image) |
+| Original image backup + external SPI programmer | Available (restore the original backup) |
 
-* **A modified BIOS image cannot pass Dell's normal firmware signature verification**—so the vendor's online update process does not accept it;
-* **iDRAC official BIOS recovery (13G)**—this is an independent, available official recovery path that accepts only official images and can be used to recover a bricked system;
-* **SPI programmer recovery**—offline reflash using the original image backup; this is a third independent route.
+Be sure to distinguish:
 
-The fact that a modified image cannot pass normal verification does not mean the iDRAC official recovery mechanism is unavailable. See Section 5.2 of [getting-started.en.md](getting-started.en.md) and the important safety information in [README.md](../README.en.md#important-safety-information).
+* **A modified BIOS image cannot pass iDRAC Normal Firmware Update / Dell's normal firmware signature validation** — so the vendor online update process does not accept it, and it cannot be uploaded through normal update;
+* **iDRAC BIOS Recovery (13G)** — an independent, available official recovery path that accepts only official images and can be used to restore the official BIOS / recover a bricked system;
+* **External SPI programmer** — can install the modified raw image offline or restore the original backup; independent of both paths above.
+
+The fact that a modified image cannot pass normal validation does not mean iDRAC BIOS Recovery is unavailable. See Section 5.2 of [getting-started.en.md](getting-started.en.md) and the important safety information in [README.en.md](../README.en.md#important-safety-information).
 
 ### Can a modified BIOS be upgraded through the regular Dell update process?
 
-**In one sentence:** No. A modified image cannot pass Dell's firmware verification, and the vendor's online update process/regular updates do not accept it.
+**In one sentence:** No. A modified image cannot pass **iDRAC Normal Firmware Update** (or regular Dell firmware validation), and the vendor online update process does not accept it.
 
-On 13G you must remove the motherboard, locate the BIOS chip on the back (SOP-16 package), and use an SPI programmer (CH341A + clip) to flash the **raw image** (`.bin` from `--out`) offline. The `$RBU` `.hdr` wrapper written by `--hdr-out` has an invalidated Dell signature, so do not expect the vendor update process to accept `.hdr`, and do not flash it. Before flashing, always run `dellimg verify` and keep a backup of the original image. See Chapters 5, 6, 9, and 10 of [getting-started.en.md](getting-started.en.md).
+On 13G, installing a modified BIOS image requires removing the motherboard, locating the BIOS chip on the back (SOP-16 package), and using an external SPI programmer (CH341A + clip) to flash the **raw image** (`.bin` from `--out`) offline; **iDRAC BIOS Recovery** accepts only official images and can restore the official BIOS, but cannot be used to flash a modified image. The `$RBU` `.hdr` wrapper written by `--hdr-out` has an invalidated Dell signature, so do not expect the vendor update process to accept `.hdr`, and do not flash it. Before flashing, always run `dellimg verify` and keep a backup of the original image. See Chapters 5, 6, 9, and 10 of [getting-started.en.md](getting-started.en.md).
 
 ### What is the difference between DXE and PEI?
 
@@ -134,11 +142,11 @@ This is the pain point and solution discussed and validated in [v3x4 #9](https:/
 
 ### What recovery paths are available if flashing fails or the system does not boot?
 
-**In one sentence:** Three mutually independent paths with different mechanisms: E5 v4 emergency boot, 13G iDRAC official BIOS recovery, and SPI programmer + original backup; choose based on the failure type rather than merging them into one general procedure.
+**In one sentence:** Three mutually independent paths with different mechanisms: E5 v4 emergency boot, 13G **iDRAC BIOS Recovery**, and external SPI programmer (original backup); choose based on the failure type rather than merging them into one general procedure.
 
 1. **E5 v4 emergency boot**: For instability or crashes caused by settings/undervolting; swap in an E5 v4 to get the system to POST (Broadwell 406F1 microcode is preserved and the driver's CPUID check skips the Haswell-EP path), then flash back the official BIOS or reduce the parameters and reflash. The scope is limited to the 13G implementation described in this documentation.
-2. **iDRAC official BIOS recovery (Dell 13G)**: Use iDRAC out-of-band management to reflash the latest official BIOS; iDRAC accepts only official images. A modified image failing normal Dell signature verification does not mean iDRAC recovery is unavailable. This is an independent official recovery path.
-3. **SPI programmer recovery**: Disassemble the machine, access the SOP-16 BIOS chip on the back, and use a CH341A + clip to reflash offline from the original image backup. Independent of the two above.
+2. **iDRAC BIOS Recovery (Dell 13G)**: Use iDRAC out-of-band management to reflash the latest official BIOS; **iDRAC BIOS Recovery** accepts only official images and cannot be used to upload a modified image (that is what **iDRAC Normal Firmware Update** rejects). A modified image failing normal Dell signature validation does not mean iDRAC BIOS Recovery is unavailable. This is an independent official recovery path.
+3. **SPI programmer recovery**: Disassemble the machine, access the SOP-16 BIOS chip on the back, and use a CH341A + clip to reflash offline from the original image backup; an external SPI programmer is also used to install the modified raw image. Independent of the two above.
 
 See Chapters 5.2 and 12 of [getting-started.en.md](getting-started.en.md).
 
@@ -157,7 +165,7 @@ The DEPEX of ser8989's driver depends on 5 protocols (including S3 Save State); 
 * **On-hardware validation**: Dell R730 (dual E5-2643 v3, BIOS 2.19.0)—both the ser8989-lineage driver and `turboedge-dxe` were validated in turn; per-core-count bins CPU1 `37/37/36/36/35/35`, CPU2 `34/34/33/33/32/32`, single-socket SVID masking + fixed VCCIN, independent uncore windows for the two sockets (one pinned at 30, the other 10..35 allowing idle downclocking), and core voltage offsets were all confirmed within the OS. The R720 (12G) NVMe-inserted image has been flashed and run on real hardware.
 * **13G firmware pipeline validation**: 167 BIOS versions (1.0.x–2.19.0) passed static analysis/transformation/integrity/golden-reference checks (167/167, including the full `--nvme 5 --ffs` pipeline)—**this does not mean 167 physical machines were tested**.
 * **11G/12G firmware pipeline validation**: 200 packages and 123 unique images passed NVMe insertion structural validation (200/200)—**this does not mean Turbo Unlock works on these machines**.
-* **Not validated**: other hardware/BIOS versions; multi-socket enumeration on 4-/8-socket machines (the v7 parameter block is structurally tested only; 2-socket behavior matches the previous version); `bins` 9C–18C bin writes (implemented according to the architecture.md §6.3 layout; on-hardware validation samples are ≤6C, and flat multipliers are unaffected); `turboedge-pei` on-hardware S3 resume (build/FFS/parameter pipeline validated).
+* **Not validated**: other hardware/BIOS versions; multi-socket enumeration on 4-/8-socket machines (the v7 parameter block is structurally tested only; 2-socket behavior matches the previous version); non-Dell X99 real-hardware validation; `bins` 9C–18C bin writes (implemented according to the architecture.md §6.3 layout with unit-test coverage; on-hardware validation samples are ≤6C, and flat multipliers are unaffected); `turboedge-pei` on-hardware S3 resume (build/FFS/parameter pipeline validated).
 * For the first flash, use 2.19.0 for R630/R730/R730xd or R430 (closest to the validated image); for static differences see Section 8 of [validation.en.md](validation.en.md).
 
 See [validation.en.md](validation.en.md).
@@ -194,9 +202,11 @@ The 13G + E5 v3 BIOS image also supports `--nvme 5` (or other `NvmExpressDxe` va
 
 ```bash
 $d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33 beep low
-$d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...
-$d params dist/turboedge-dxe.ffs
+$d tune turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...
+$d params turboedge-dxe.ffs
 ```
+
+(`turboedge-dxe.ffs` comes from the Release download or a local build; `dist/` is only a local working/build directory and is not committed to the repository — see Section 7.1 of [getting-started.en.md](getting-started.en.md).)
 
 * The driver has no command line; at boot it reads back the parameter block, and if the block is corrupted (bad checksum) the driver becomes a no-op; the block is the single source of truth (compile-time constants are not compared), so `tune` modifying the block works.
 * Older v6 dual-socket drivers (96-byte block) are still recognized and displayed by `tune`/`params`; `tune` writes v6 back for v6 templates and rejects `cpu3`..`cpu8` (the section is only 96 bytes); for 8-socket parameters, use `bake` to create a new v7 driver.
@@ -245,4 +255,4 @@ $d params r730.bin
 
 **In one sentence:** Swap in an E5 v4 CPU for emergency boot (none of the performance modifications affect v4: only the Haswell-EP family 306F2/F3/F4 microcode was erased, v4's 406F1 is preserved, and the driver no-ops after the CPUID check); once it boots, flash back the official image or reduce the undervolt parameters and reflash.
 
-The scope of this mechanism is limited to the 13G implementation described in this documentation; it is not a general recovery solution for arbitrary firmware/motherboard failures. The other recovery paths (iDRAC official BIOS recovery, SPI programmer recovery) are independent of it; see Chapters 5.2 and 12 of [getting-started.en.md](getting-started.en.md).
+The scope of this mechanism is limited to the 13G implementation described in this documentation; it is not a general recovery solution for arbitrary firmware/motherboard failures. The other recovery paths (**iDRAC BIOS Recovery**, SPI programmer recovery) are independent of it; see Chapters 5.2 and 12 of [getting-started.en.md](getting-started.en.md).

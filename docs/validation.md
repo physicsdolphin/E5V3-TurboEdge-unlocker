@@ -338,7 +338,7 @@ Dell 12G（Rx20，8 MiB 镜像）和 11G（Rx10，4 MiB 镜像）PowerEdge 的 B
 * **Xeon E5 v4（Broadwell-EP，406F1）** 不支持 Turbo Unlock/降压；驱动 CPUID 检查会拒绝执行。它可作为 13G 应急启动恢复 CPU：修改过的 13G BIOS 只擦 Haswell-EP 家族微码（306F2/F3/F4），保留 Broadwell 406F1，驱动检查 CPUID 后跳过 Haswell-EP 解锁路径；这不是任意主板/固件故障的通用恢复方案。
 * **12G/11G** 仅 NVMe 启动支持（EFIL 插入），不支持解锁/降压；该集合中不存在无 UEFI 层的纯 legacy 镜像（200/200 含 EFIL + DXEMain）。13G + E5 v3 也支持 `--nvme` 插入（原厂 BIOS 不支持从任意 NVMe 启动），可与解锁/降压同时使用。
 * **Dell PowerEdge 不支持 S3**（R730 实测 `powercfg /a` 所有睡眠状态固件不支持），因此 Dell 镜像管线不含 S3-resume DEPEX 路径，也不注入 PEI 模块；`dellimg --ffs` 拒绝 PEIM。
-* **修改过的 BIOS 无法通过 Dell 正常固件校验**，厂商在线升级流程不接受；必须 SPI 编程器离线刷裸镜像；`.hdr` 签名失效，不要刷 `.hdr`。Dell 13G 的 iDRAC 官方 BIOS 恢复路径独立可用（只接受官方镜像）；SPI 原始备份恢复是第三条独立路径。
+* **修改过的 BIOS 无法通过 Dell 正常固件校验**（**iDRAC Normal Firmware Update** 拒绝修改镜像，厂商在线升级流程不接受）；安装修改镜像必须用外部 SPI 编程器离线刷裸镜像；`.hdr` 签名失效，不要刷 `.hdr`。Dell 13G 的 **iDRAC BIOS Recovery** 独立可用，只接受官方 BIOS 镜像并可恢复官方 BIOS；SPI 原始备份恢复是第三条独立路径。
 * **FIVR "bug"（SVID 遥测屏蔽）** 只在 VCCIN 1800 mV 时生效；其他 VCCIN 值需要完全断电后生效，热重启不行。`svid on` 未显式给 `vccin` 时自动配 1800 mV（除非点名 `vccin`）。
 * **易失/粘性限制**：FIVR 偏移重启清零；OC lock 复位前保持，置位后运行时调参器无法再编程倍频/电压，重启重试。
 * **参数块限制**：旧 v6 双路驱动（96 字节）由 `params`/`info` 识别显示，`tune` 写回 v6 并拒绝 `cpu3`..`cpu8`；8 路参数需 `bake` 新 v7 驱动。

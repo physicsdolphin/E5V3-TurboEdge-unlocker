@@ -53,7 +53,7 @@ Intel Xeon E5 v3（Haswell-EP，量产 CPUID 306F2，ES/QS 步进 306F3/F4）在
 * **uncore 调节**：设置 ring/cache 域的倍频窗口；
 * 可选 OC lock 与确认音。
 
-这些运行时设置是易失的，重启清零；唯一的永久 flash 改动是 Haswell-EP 家族微码擦除（第 2 节）。
+这些运行时设置是易失的，重启清零。唯一的永久微码前置改动是 Haswell-EP 家族微码擦除与 FIT 修复（第 2 节）；驱动注入、`TECF` 参数块、NVMe 驱动插入与 POST 品牌改名同样是修改后 BIOS 镜像中的持久内容（第 14.2 节）。
 
 ### 1.2 为什么称为 turbo unlock
 
@@ -93,14 +93,14 @@ Haswell-EP 处理器内置一份基础微码 ROM；BIOS 还会在启动时从 fl
 * MSR 0x194 bit 20（OC lock）未被固件置位；
 * 驱动可以执行第 3–8 节的编程序列。
 
-**为什么必须移除微码：** 保留补丁微码时，OC mailbox 会拒绝写入/不开放，而且固件可能自行置位 OC lock。移除 Haswell-EP 家族微码并修复 FIT 是解锁的前置条件；这也是唯一对 BIOS 镜像的永久改动。
+**为什么必须移除微码：** 保留补丁微码时，OC mailbox 会拒绝写入/不开放，而且固件可能自行置位 OC lock。移除 Haswell-EP 家族微码并修复 FIT 是解锁的前置条件；这是 Turbo Unlock 所需的唯一永久微码前置改动（其他持久镜像改动见第 14.2 节）。
 
 ### 2.2 实现：`dellimg --fit-patch` 与 FIT 修复
 
 * 对 13G 镜像，`--fit-patch` 擦除 Haswell-EP **整个家族**的微码补丁：CPUID 306F2（量产步进）以及 306F3/306F4（ES/QS 步进），并删除它们对应的 FIT 表项、修复 FIT 表（`--ffs` 在 13G 上隐含此步）。
 * 只擦 306F2 是不够的：若 306F3/F4 补丁仍留在 flash 中，ES/QS 芯片会加载它并再次堵住 OC mailbox，因此 306F3/F4 也必须一并擦除（与 freecableguy/v3x4 接受的 CPUID 集合一致）。
 * **406F1（Broadwell-EP，E5 v4）补丁保持不动**——这是 E5 v4 能在修改过的 13G 固件上正常启动、作为应急恢复 CPU 的机制（第 14 节）。
-* 这是**唯一的永久 flash 改动**；刷回官方 BIOS 镜像即可还原。
+* 这是 Turbo Unlock 所需的**唯一永久微码前置改动**；刷回官方 BIOS 镜像即可还原（驱动、参数块、NVMe 驱动插入与品牌改名等其他持久镜像改动也一并还原）。
 
 ### 2.3 前条件检查（驱动侧）
 
@@ -393,7 +393,7 @@ MP Services 标准 EDK2 vtable 布局（DXE EFI_MP_SERVICES_PROTOCOL）：+0x00 
 ### 10.3 共享核心库与 UEFI Shell 应用
 
 * `src/turboedge-core`：`no_std` 纯逻辑协议库，包含 OC mailbox 命令编码、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验；前端只在 `run_steps` 中把它们翻译成真实 `rdmsr`/`wrmsr`，因此硬件序列可在宿主机单元测试（27 个测试，对齐真机验证过的载荷）。
-* `src/turboedge-efi`：UEFI Shell 应用 `turboedge.efi`（`dist/turboedge.efi`），在控制台已初始化的 Shell 环境运行，安全地打印诊断并做运行时调参：
+* `src/turboedge-efi`：UEFI Shell 应用 `turboedge.efi`（从 Release 下载或本地构建；`dist/` 只是本地工作/构建目录，仓库不提交），在控制台已初始化的 Shell 环境运行，安全地打印诊断并做运行时调参：
   * `turboedge` / `turboedge info`：逐路诊断转储；
   * `turboedge apply <params...>`：对 socket 编程（参数词表与 `bake/tune` 相同，例如 `turboedge apply core -30 vccin 1800 svid on uncore 12 33 turbo on lock on`）；
   * `turboedge help`：帮助。
@@ -588,31 +588,33 @@ beep（若配置）→ 返回 EFI_SUCCESS
 
 多路时对每个枚举到的 package 重复上述流程（各自检查 OC_LOCK）；每步仅按设计做一次状态检查；错误不阻断启动。
 
-### 14.2 永久 vs 易失 vs 复位前保持
+### 14.2 持久镜像改动 vs 易失运行时状态 vs 复位前保持
 
 | 状态 | 持久性 | 说明 |
 |---|---|---|
-| Haswell-EP 家族微码擦除 + FIT 修复 | **永久（flash 镜像）** | 唯一的永久 flash 改动；刷回官方镜像即还原。406F1（Broadwell）保持 |
-| TurboEdge 驱动 / 参数块 / NVMe 插入 / 品牌改名 | **永久（镜像内容）** | 属于修改后的 BIOS 镜像；刷回官方镜像即还原 |
-| FIVR 偏移（Core/Cache/SA）、VCCIN、SVID 屏蔽、uncore 窗口、Turbo 倍频 MSR | **易失** | 写入 mailbox/MSR，复位即清零；每次启动由驱动/PEIM 按参数块重新应用 |
+| Haswell-EP 家族微码擦除 + FIT 修复 | **永久微码前置改动（唯一）** | Turbo Unlock 所需的唯一永久微码前置改动；刷回官方镜像即还原。406F1（Broadwell）保持 |
+| TurboEdge 驱动 / `TECF` 参数块 / NVMe 插入 / POST 品牌改名 | **持久镜像改动** | 同样属于修改后的 BIOS 镜像内容；刷回官方镜像即还原 |
+| FIVR 偏移（Core/Cache/SA）、VCCIN、SVID 屏蔽、uncore 窗口、Turbo 倍频 MSR | **易失运行时硬件状态** | 写入 mailbox/MSR，复位即清零；每次启动由驱动/PEIM 按参数块重新应用 |
 | OC_LOCK（MSR 0x194 bit 20） | **复位前保持** | 同一 boot 会话内阻断后续倍频/电压重编程；复位时清除，下次启动重新按参数应用 |
 | FIVR "bug" 生效条件 | VCCIN = 1800 mV 时立即生效；其他 VCCIN 值需**完全断电**，热重启不行 | 硬件限制 |
 | 确认音 beep | 每次驱动/模块成功执行后一声（若配置） | PIT ch2；low/med/high 对应 S3TurboTool 音高表 |
+
+**持久性说明：** 唯一的永久微码前置改动是擦除 Haswell-EP 微码家族并修复 FIT；驱动注入、参数块、NVMe 驱动插入与 POST 品牌改名同样是持久镜像内容，全部通过刷回官方 BIOS 还原。FIVR、VCCIN、SVID、Uncore 与 Turbo Ratio 设置是易失运行时硬件状态，由驱动/PEIM 在每次启动时重新应用；OC_LOCK 在复位前保持。
 
 ### 14.3 重置语义与运行时调参
 
 * 重启/复位清除 FIVR 偏移、uncore/倍频 MSR 与 OC_LOCK；驱动/PEIM 在下次启动重新按 `TECF` 块应用。若要临时降低偏移/倍频，改参数块后重刷（`tune` + `dellimg` + verify + SPI），或用 UEFI Shell `turboedge.efi apply` 在复位前调整。
 * 若 OC_LOCK 已置位（默认 `lock on`），同一会话内运行时调参器无法再编程倍频/电压；重启重试（锁与易失偏移都清零，驱动重新应用）。
 * FIVR 偏移是易失的；OC lock 在复位前保持。这解释了"为什么偏移重启就清零，而 OC_LOCK 要等到复位"：二者都在复位清零，但 OC_LOCK 在复位前持续阻断重写。
-* 刷回官方镜像撤销永久修改。修改过的镜像无法通过 Dell 正常固件校验，厂商在线升级流程不接受；需 SPI 编程器离线刷写裸镜像（`.hdr` 签名失效，不要刷 `.hdr`）。
+* 刷回官方镜像还原全部持久镜像改动（微码擦除、驱动/参数块、NVMe 驱动、品牌改名）。修改过的镜像无法通过 **iDRAC Normal Firmware Update** 的 Dell 固件校验，厂商在线升级流程不接受；安装修改镜像需外部 SPI 编程器离线刷写裸镜像（`.hdr` 签名失效，不要刷 `.hdr`）。
 
 ### 14.4 恢复路径与 E5 v4 应急启动
 
 恢复路径三条相互独立（详述见 [getting-started.md](getting-started.md) 第 5 章与 [faq.md](faq.md)）：
 
 1. **E5 v4 应急启动恢复**：修改过的 13G BIOS 移除 Haswell-EP 微码家族（306F2/F3/F4），保留 Broadwell 微码家族（含 406F1）；TurboEdge 驱动在解锁序列前检查 CPUID，因此 E5 v4 不会执行 Haswell-EP 解锁路径；换装受支持的 E5 v4 可正常启动，随后刷回官方 BIOS 或调整参数重刷。此机制适用于本文档描述的 13G 实现，不是任意主板/固件故障的通用方案。
-2. **Dell 13G iDRAC 官方 BIOS 恢复**：iDRAC 的官方 BIOS 恢复路径可用，且只接受官方镜像；修改镜像无法通过正常 Dell 固件签名校验不等于 iDRAC 官方恢复不可用。
-3. **SPI 编程器恢复**：用原始镜像备份离线重刷（拆机、SOP-16 芯片、CH341A + 夹具），与上述两条独立。
+2. **Dell 13G iDRAC BIOS Recovery**：iDRAC 的 **iDRAC BIOS Recovery** 官方恢复路径可用，且只接受官方 BIOS 镜像；**iDRAC Normal Firmware Update** 会拒绝修改过的镜像，但这不等于 iDRAC BIOS Recovery 不可用。修改镜像通过外部 SPI 编程器安装，官方 BIOS 可通过 iDRAC BIOS Recovery 恢复。
+3. **外部 SPI 编程器（独立路线）**：既用于安装修改后的裸镜像，也可用原始镜像备份离线恢复（拆机、SOP-16 芯片、CH341A + 夹具），与上述两条独立。
 
 ### 14.5 验证边界
 

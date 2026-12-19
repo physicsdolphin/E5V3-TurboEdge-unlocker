@@ -40,7 +40,7 @@ dellimg verify <image.bin>...
 | `--nvme-fv <N>` | 接收 `--nvme` 的卷（默认 1）。13G 镜像：1、2、… 是压缩 DXE 卷，0 是外层 FV；12G/11G EFIL 镜像：1、… 是内嵌 DXE 卷（通常只有卷 1） |
 | `--ffs <path>` | 把驱动 FFS 插入 `--ffs-fv`（放在已有文件之后的自由空间）。镜像里已有 TurboEdge DXE 时：先列出其参数，确认后替换（`--yes` 跳过询问）。13G 上隐含 `--fit-patch`。**给 PEIM 会直接拒绝**——PEI 模块属于主板 PEI 卷，用 UEFITool 注入，Dell 镜像不需要它（Dell 无 S3） |
 | `--ffs-fv <N>` | 接收 `--ffs` 的卷（13G 默认 2，EFIL 默认 1） |
-| `--fit-patch` | 擦除 Haswell-EP 家族微码（306F2 量产步进 + 306F3/F4 ES/QS 步进）+ 修复 FIT 表（仅 13G；`--ffs` 隐含此步）。这是唯一的永久 flash 改动，刷回官方镜像即还原。406F1（Broadwell）补丁不动——那是 v4 应急亮机的机制 |
+| `--fit-patch` | 擦除 Haswell-EP 家族微码（306F2 量产步进 + 306F3/F4 ES/QS 步进）+ 修复 FIT 表（仅 13G；`--ffs` 隐含此步）。这是 Turbo Unlock 所需的唯一永久微码前置改动，刷回官方镜像即还原。驱动/参数块/NVMe 插入/品牌改名同样是镜像中的持久改动，也随刷回官方镜像还原。406F1（Broadwell）补丁不动——那是 v4 应急亮机的机制 |
 | `--brand` / `--no-brand` | 平台表（`DpiPlatformIdPei`，POST 横幅行——与 BIOS 版本、iDRAC IP 同行显示——的字符串来源）里 `PowerEdge` → `TurboEdge`：等长原位覆写，**默认开启**；`--no-brand` 保持原样。其余任何模块的字符串一律不动（PK 证书里的 ASCII "Dell UEFI PK PowerEdge" 也不碰） |
 | `--hdr-out <path>` | 额外写出改后的 `$RBU` `.hdr` 包装（原始头 + 改后镜像 + 原始尾）。**Dell 签名失效**——请刷裸镜像，别指望厂商升级流程接受 `.hdr`。需要输入本身带 `$RBU` 包装 |
 | `--nvme-dir <dir>` | `NvmExpressDxe` 变体目录。默认自动发现：当前目录或可执行文件上溯路径里的 `tools/nvmexpressdxe`（即仓库布局） |
@@ -119,6 +119,8 @@ dellimg verify <image.bin>...
 
 ## 典型工作流
 
+以下示例假设 `dist/` 是存放 Release 下载或本地构建产物的本地工作目录——仓库不提交 `dist/` 目录（`.gitignore` 排除 `*.efi` / `*.ffs` / `*.bin`）；预编译产物见 [Release v0.2.0](https://github.com/physicsdolphin/E5V3-TurboEdge-unlocker/releases/tag/v0.2.0) 与 [getting-started.md](getting-started.md) 第 7.1 节。`$d` 指向 `dellimg` 可执行文件（发布版为 `dellimg.exe` / `dellimg`，源码构建为下方路径）。
+
 ```bash
 d=tools/dellimg/target/release/dellimg        # Windows 加 .exe
 
@@ -154,4 +156,4 @@ $d tune dist/turboedge-pei.ffs pei.ffs -- core -50 uncore 12 33   # 无编译器
 $d params dist/turboedge-pei.ffs
 ```
 
-硬件生效语义（哪些易失、哪些永久、OC lock 的粘性、VCCIN 1800 的特殊性）见 [architecture.md](architecture.md) 第 8、14 节与 [faq.md](faq.md)；变砖与刷写恢复（SOP-16 SPI 编程器、Dell 13G iDRAC 官方 BIOS 恢复、E5 v4 应急启动）见 [getting-started.md](getting-started.md) 第 5、12 章与 [README.md](../README.md) 的重要安全信息。
+硬件生效语义（哪些是持久镜像改动、哪些是易失运行时状态、OC lock 的粘性、VCCIN 1800 的特殊性）见 [architecture.md](architecture.md) 第 8、14 节与 [faq.md](faq.md)；变砖与刷写恢复（外部 SPI 编程器、Dell 13G 的 **iDRAC BIOS Recovery** 官方恢复路径、E5 v4 应急启动）见 [getting-started.md](getting-started.md) 第 5、12 章与 [README.md](../README.md) 的重要安全信息。
