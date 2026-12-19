@@ -1,0 +1,9 @@
+[package]
+name = "turboedge-pei"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TurboEdge UEFI PEI module (FFS payload): FIVR/turbo unlock that survives S3 resume; IA32, targets 32-bit PEI cores"
+
+[dependencies]
+turboedge-core = { path = "../turboedge-core", default-features = false }

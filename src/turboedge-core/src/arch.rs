@@ -1,4 +1,5 @@
-//! Raw x86 primitives shared by the DXE driver and the Shell application.
+//! Raw x86 primitives shared by the DXE driver, the PEI module and the Shell
+//! application.
 //!
 //! `unsafe` by design: these map 1:1 to instructions. The pure-logic layer of
 //! this crate never calls them; front-ends do, which keeps the wrmsr sequence
@@ -40,18 +41,33 @@ pub unsafe fn wrmsr64(msr: u32, value: u64) {
 }
 
 /// `cpuid` leaf → EAX (all we need: CPUID(1).EAX stepping check).
-/// EBX/ECX/EDX are clobbered (EBX is LLVM-reserved on this target and needs
-/// no declaration).
+/// EBX/ECX/EDX are clobbered (EBX is LLVM-reserved on the x86_64 target and
+/// needs no declaration; the IA32 build — `turboedge-pei` — declares it,
+/// because there `ebx` is an allocatable register that `cpuid` trashes).
 ///
 /// # Safety
 /// `cpuid` never faults; the caller decides whether the leaf is meaningful.
 #[inline]
 pub unsafe fn cpuid_eax(leaf: u32) -> u32 {
-    let a: u32;
+    #[cfg(target_arch = "x86_64")]
     unsafe {
+        let a: u32;
         asm!("cpuid", inout("eax") leaf => a, out("ecx") _, out("edx") _, options(nostack));
+        a
     }
-    a
+    #[cfg(target_arch = "x86")]
+    unsafe {
+        let a: u32;
+        asm!(
+            "cpuid",
+            inout("eax") leaf => a,
+            out("ecx") _,
+            out("edx") _,
+            lateout("ebx") _,
+            options(nostack),
+        );
+        a
+    }
 }
 
 /// Byte out to an I/O port.
@@ -77,6 +93,9 @@ pub unsafe fn inb(port: u16) -> u8 {
 /// ~3000×3000 `loop` iterations — the ser8989 beep duration.
 #[inline]
 unsafe fn beep_delay() {
+    // The saved loop counter rides the pointer-width stack slot; x86_64 and
+    // IA32 only differ in the `push`/`pop` register spelling.
+    #[cfg(target_pointer_width = "64")]
     unsafe {
         asm!(
             "mov ecx, 3000",
@@ -86,6 +105,20 @@ unsafe fn beep_delay() {
             "3:",
             "loop 3b",
             "pop rcx",
+            "loop 2b",
+            out("ecx") _,
+        );
+    }
+    #[cfg(target_pointer_width = "32")]
+    unsafe {
+        asm!(
+            "mov ecx, 3000",
+            "2:",
+            "push ecx",
+            "mov ecx, 3000",
+            "3:",
+            "loop 3b",
+            "pop ecx",
             "loop 2b",
             out("ecx") _,
         );

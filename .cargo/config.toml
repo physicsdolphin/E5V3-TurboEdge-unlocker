@@ -3,5 +3,8 @@
 efi = "build --release -p turboedge-efi --target x86_64-unknown-uefi"
 dxe = "build --release -p turboedge-dxe --target x86_64-unknown-uefi"
 uefi = "build --release -p turboedge-dxe -p turboedge-efi --target x86_64-unknown-uefi"
+# PEI module: IA32 on purpose — 32-bit PEI cores skip 64-bit PEIMs (see
+# docs/ser8989-re.md §10.2); needs `rustup target add i686-unknown-uefi`
+pei = "build --release -p turboedge-pei --target i686-unknown-uefi"
 # host-side tests
 xt = "test -p turboedge-core"

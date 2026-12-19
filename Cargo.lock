@@ -19,3 +19,10 @@ version = "0.1.0"
 dependencies = [
  "turboedge-core",
 ]
+
+[[package]]
+name = "turboedge-pei"
+version = "0.1.0"
+dependencies = [
+ "turboedge-core",
+]

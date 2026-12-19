@@ -4,10 +4,12 @@ members = [
     "src/turboedge-core",
     "src/turboedge-dxe",
     "src/turboedge-efi",
+    "src/turboedge-pei",
 ]
-# turboedge-dxe / turboedge-efi are x86_64-unknown-uefi binaries and cannot
+# turboedge-dxe / turboedge-efi (x86_64-unknown-uefi) and turboedge-pei
+# (i686-unknown-uefi, for 32-bit PEI cores) are UEFI binaries and cannot
 # build for the host triple; plain `cargo build` / `cargo test` therefore only
-# covers the host library. Build the UEFI images with `cargo uefi`
+# covers the host library. Build the UEFI images with `cargo uefi` / `cargo pei`
 # (see .cargo/config.toml aliases).
 default-members = ["src/turboedge-core"]
 
