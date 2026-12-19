@@ -7,21 +7,38 @@ use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
+use crate::efildr::{scan_layout, EfiLdrImage};
 use crate::fw::*;
+
+pub struct HdrWrap {
+    pub header: Vec<u8>,
+    pub trailer: Vec<u8>,
+}
 
 pub struct Loaded {
     pub img: Vec<u8>,
     pub source: String,
+    pub wrap: Option<HdrWrap>,
 }
 
 /// Read the BIOS image out of a Dell Update Package for Windows (`.exe`) or
-/// Linux (`.BIN`), a payload `.hdr`, or a raw 16 MB `.bin` — detected by
+/// Linux (`.BIN`), a payload `.hdr`, or a raw 4/8/16 MB `.bin` — detected by
 /// content, never by file name.
 pub fn load_input(path: &Path) -> Loaded {
-    let data = read(path);
+    try_load_input(path).unwrap_or_else(|e| die(e))
+}
+
+pub fn try_load_input(path: &Path) -> Result<Loaded, String> {
+    let data = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let shown = path.display().to_string();
     if data.len() == IMAGE_SIZE {
-        return Loaded { img: data, source: "raw 16 MB image".into() };
+        return Ok(Loaded { img: data, source: "raw 16 MB image".into(), wrap: None });
+    }
+    if data.len() == 0x80_0000 {
+        return Ok(Loaded { img: data, source: "raw 8 MB image".into(), wrap: None });
+    }
+    if data.len() == 0x40_0000 {
+        return Ok(Loaded { img: data, source: "raw 4 MB image".into(), wrap: None });
     }
     // A Dell Update Package for Windows is a PE carrying a zip overlay; the
     // zip reader locates the archive wherever it sits in the file.
@@ -31,17 +48,19 @@ pub fn load_input(path: &Path) -> Loaded {
     // The Linux variant is a shell script with a tar.gz appended.
     if data.starts_with(b"#!") {
         if let Some(loaded) = from_linux_dup(&data, &shown) {
-            return loaded;
+            return Ok(loaded);
         }
     }
-    let (img, off) = image_in(&data, &shown);
-    Loaded { img, source: format!("{shown} ({} bytes), image at {off:#x}", data.len()) }
+    let (img, off, wrap) = parse_image_bytes(&data, &shown)?;
+    Ok(Loaded { img, source: format!("{shown} ({} bytes), image at {off:#x}", data.len()), wrap })
 }
 
 /// Does `data` carry a BIOS image (raw image, package or `.hdr`) rather than
 /// being a single driver file?
 pub fn is_image_container(data: &[u8]) -> bool {
     data.len() == IMAGE_SIZE
+        || data.len() == 0x80_0000
+        || data.len() == 0x40_0000
         || data.starts_with(&HDR_MAGIC)
         || data.starts_with(b"#!")
         || zip::ZipArchive::new(Cursor::new(data)).is_ok()
@@ -99,14 +118,15 @@ fn from_linux_dup(data: &[u8], shown: &str) -> Option<Loaded> {
         off = body + size.div_ceil(512) * 512;
     }
     let (_, name, hdr) = best?;
-    let (img, off) = image_in(&hdr, &format!("{shown}!{name}"));
+    let (img, off, wrap) = parse_image_bytes(&hdr, &format!("{shown}!{name}")).ok()?;
     Some(Loaded {
         img,
         source: format!("Dell Update Package for Linux -> {name} ({} bytes), image at {off:#x}", hdr.len()),
+        wrap,
     })
 }
 
-fn from_package(mut archive: zip::ZipArchive<Cursor<&Vec<u8>>>, shown: &str) -> Loaded {
+fn from_package(mut archive: zip::ZipArchive<Cursor<&Vec<u8>>>, shown: &str) -> Result<Loaded, String> {
     // payload/*.hdr preferred, then the largest .hdr
     let mut cands: Vec<(bool, u64, String)> = Vec::new();
     for i in 0..archive.len() {
@@ -119,38 +139,86 @@ fn from_package(mut archive: zip::ZipArchive<Cursor<&Vec<u8>>>, shown: &str) -> 
     }
     cands.sort_by_key(|x| std::cmp::Reverse((x.0, x.1)));
     let Some((_, _, name)) = cands.into_iter().next() else {
-        die(format!("{shown}: a zip archive without any payload .hdr - not a Dell BIOS package"))
+        return Err(format!("{shown}: a zip archive without any payload .hdr - not a Dell BIOS package"));
     };
     let mut hdr = Vec::new();
     archive.by_name(&name).unwrap().read_to_end(&mut hdr).unwrap();
-    let (img, off) = image_in(&hdr, &format!("{shown}!{name}"));
-    Loaded {
+    let (img, off, wrap) = parse_image_bytes(&hdr, &format!("{shown}!{name}"))?;
+    Ok(Loaded {
         img,
         source: format!("Dell Update Package -> {name} ({} bytes), image at {off:#x}", hdr.len()),
-    }
+        wrap,
+    })
 }
 
-/// Locate the 16 MB image inside a buffer that carries it with a header: the
-/// canonical Dell `.hdr` keeps it at 0x54, but anything whose
-/// `base + 0x310000` is a checksummed firmware volume is accepted.
-fn image_in(buf: &[u8], what: &str) -> (Vec<u8>, usize) {
-    let base = buf.len().checked_sub(IMAGE_SIZE).unwrap_or_else(|| {
-        die(format!("{what}: {} bytes cannot hold a 16 MB BIOS image (want a Dell package, .hdr or .bin)", buf.len()))
+/// Split a `$RBU` `.hdr` into its 0x54-byte header, the 4/8/16 MB image and the
+/// trailer (0x108 bytes on 13G/12G, 8 bytes on 11G).
+fn parse_hdr(buf: &[u8], what: &str) -> Result<(Vec<u8>, usize, Option<HdrWrap>), String> {
+    if buf.len() < HDR_IMAGE_OFF {
+        return Err(format!("{what}: truncated $RBU header"));
+    }
+    let mut chosen: Option<usize> = None; // end offset of the image
+    for (size, trailer) in [(IMAGE_SIZE, 0x108usize), (0x80_0000, 0x108), (0x40_0000, 8)] {
+        if buf.len() == HDR_IMAGE_OFF + size + trailer {
+            chosen = Some(HDR_IMAGE_OFF + size);
+            break;
+        }
+    }
+    if chosen.is_none() {
+        for size in [IMAGE_SIZE, 0x80_0000, 0x40_0000] {
+            if buf.len() < HDR_IMAGE_OFF + size {
+                continue;
+            }
+            let trailer = buf.len() - (HDR_IMAGE_OFF + size);
+            if trailer > 0x1000 {
+                continue;
+            }
+            let img = &buf[HDR_IMAGE_OFF..HDR_IMAGE_OFF + size];
+            let plausible = scan_layout(img).is_some()
+                || (size == IMAGE_SIZE && Image::open(img.to_vec()).is_ok())
+                || (size == 0x40_0000 && trailer == 8);
+            if plausible {
+                chosen = Some(HDR_IMAGE_OFF + size);
+                break;
+            }
+        }
+    }
+    let end = chosen.ok_or_else(|| {
+        format!("{what}: unrecognized $RBU .hdr ({} bytes) - expected a 4, 8 or 16 MB BIOS image plus trailer", buf.len())
+    })?;
+    let img = buf[HDR_IMAGE_OFF..end].to_vec();
+    let wrap = Some(HdrWrap {
+        header: buf[..HDR_IMAGE_OFF].to_vec(),
+        trailer: buf[end..].to_vec(),
     });
+    Ok((img, HDR_IMAGE_OFF, wrap))
+}
+
+/// Locate a BIOS image inside a buffer: raw 4/8/16 MB, a `$RBU` `.hdr`, or a
+/// header-less carrier whose `base + 0x310000` is a checksummed 13G FV.
+fn parse_image_bytes(buf: &[u8], what: &str) -> Result<(Vec<u8>, usize, Option<HdrWrap>), String> {
+    if buf.starts_with(&HDR_MAGIC) {
+        return parse_hdr(buf, what);
+    }
+    if buf.len() == IMAGE_SIZE || buf.len() == 0x80_0000 || buf.len() == 0x40_0000 {
+        return Ok((buf.to_vec(), 0, None));
+    }
+    let base = buf.len().checked_sub(IMAGE_SIZE).ok_or_else(|| {
+        format!("{what}: {} bytes cannot hold a 4, 8 or 16 MB BIOS image (want a Dell package, .hdr or .bin)", buf.len())
+    })?;
     let base = base.min(0x1_0000);
     let fv_ok = |b: usize| {
         let fv = &buf[b + OUTER_FV_OFF..];
         is_fv(fv) && fv_header_ok(fv)
     };
-    // the canonical Dell .hdr on every 13G package: "$RBU" header, image at 0x54
     if buf.starts_with(&HDR_MAGIC) && buf.len() >= HDR_IMAGE_OFF + IMAGE_SIZE && fv_ok(HDR_IMAGE_OFF) {
-        return (buf[HDR_IMAGE_OFF..HDR_IMAGE_OFF + IMAGE_SIZE].to_vec(), HDR_IMAGE_OFF);
+        return Ok((buf[HDR_IMAGE_OFF..HDR_IMAGE_OFF + IMAGE_SIZE].to_vec(), HDR_IMAGE_OFF, None));
     }
     let cands: Vec<usize> = (0..=base).filter(|&b| fv_ok(b)).collect();
     match cands.as_slice() {
-        [] => die(format!("{what}: no BIOS image found (no firmware volume at image offset 0x310000)")),
-        [b] => (buf[*b..*b + IMAGE_SIZE].to_vec(), *b),
-        many => die(format!("{what}: ambiguous image start, candidates {many:?}")),
+        [] => Err(format!("{what}: no BIOS image found (no $RBU .hdr and no firmware volume at image offset 0x310000)")),
+        [b] => Ok((buf[*b..*b + IMAGE_SIZE].to_vec(), *b, None)),
+        many => Err(format!("{what}: ambiguous image start, candidates {many:?}")),
     }
 }
 
@@ -388,6 +456,16 @@ impl Image {
         }
     }
 
+    /// `--brand`: same-length replacement inside the named display-string
+    /// modules of every compressed volume; returns (file label, count).
+    pub fn brand(&mut self, from: &str, to: &str, names: &[&str]) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        for c in self.containers.iter_mut() {
+            out.extend(c.replace_in_modules(from, to, names));
+        }
+        out
+    }
+
     /// Insert `ffs` into volume `n` — a compressed DXE volume (1-based) or 0
     /// for the outer FV itself. When that one has no room for the file, use
     /// the next one that has and say so: some BIOS versions ship a second
@@ -439,6 +517,82 @@ impl Image {
         self.img[self.outer_off..self.outer_off + len].copy_from_slice(&self.outer);
         self.outer_dirty = false;
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layout selection: 13G outer-FV images vs 12G/11G EFIL compatibility images
+// ---------------------------------------------------------------------------
+
+pub enum AnyImage {
+    Gen13(Image),
+    EfiLdr(EfiLdrImage),
+}
+
+impl AnyImage {
+    pub fn open(img: Vec<u8>) -> Result<AnyImage, String> {
+        if scan_layout(&img).is_some() {
+            return EfiLdrImage::open(img).map(AnyImage::EfiLdr);
+        }
+        if img.len() == IMAGE_SIZE {
+            return Image::open(img).map(AnyImage::Gen13);
+        }
+        if img.len() == 0x80_0000 || img.len() == 0x40_0000 {
+            return Err(format!(
+                "{} bytes: no EFIL/UEFI compatibility layer found (legacy BIOS image, no DXE volume to modify)",
+                img.len()
+            ));
+        }
+        Err(format!(
+            "{} bytes: not a 13G 16 MB image and no EFIL compatibility layer found",
+            img.len()
+        ))
+    }
+
+    pub fn is_efildr(&self) -> bool {
+        matches!(self, AnyImage::EfiLdr(_))
+    }
+
+    pub fn img(&self) -> &Vec<u8> {
+        match self {
+            AnyImage::Gen13(im) => &im.img,
+            AnyImage::EfiLdr(im) => &im.img,
+        }
+    }
+
+    pub fn find_all(&self, pred: impl Fn(&[u8]) -> bool) -> Vec<Found> {
+        match self {
+            AnyImage::Gen13(im) => im.find_all(pred),
+            AnyImage::EfiLdr(im) => im.find_all(pred),
+        }
+    }
+
+    pub fn remove_all(&mut self, pred: impl Fn(&[u8]) -> bool + Copy) -> usize {
+        match self {
+            AnyImage::Gen13(im) => im.remove_all(pred),
+            AnyImage::EfiLdr(im) => im.remove_all(pred),
+        }
+    }
+
+    pub fn insert_where_it_fits(&mut self, n: usize, ffs: &[u8]) -> Result<Placed, String> {
+        match self {
+            AnyImage::Gen13(im) => im.insert_where_it_fits(n, ffs),
+            AnyImage::EfiLdr(im) => im.insert_where_it_fits(n, ffs),
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        match self {
+            AnyImage::Gen13(im) => im.is_dirty(),
+            AnyImage::EfiLdr(im) => im.is_dirty(),
+        }
+    }
+
+    pub fn flush(&mut self) -> Result<(), String> {
+        match self {
+            AnyImage::Gen13(im) => im.flush(),
+            AnyImage::EfiLdr(im) => im.flush(),
+        }
     }
 }
 
@@ -581,6 +735,28 @@ mod tests {
         }
         out.extend([0u8; 1024]);
         out
+    }
+
+    #[test]
+    fn brand_touches_only_the_whitelisted_modules_across_volumes() {
+        let title = ffs_file(hex16("45024B26CB90B14A9A80C23328617A37"), FFS_TYPE_DRIVER, "", b"PowerEdge");
+        let hii = ffs_file(guid(7), FFS_TYPE_DRIVER, "DellHiiSetup", b"PowerEdge");
+        let other = ffs_file(guid(8), FFS_TYPE_DRIVER, "DellSmbiosTableBuildDxe", b"PowerEdge");
+        let vol1 = fv(0x48 + align(title.len(), 8) + 0x40, &[&title]);
+        let vol2 = fv(0x48 + align(hii.len(), 8) + align(other.len(), 8) + 0x40, &[&hii, &other]);
+        let (c1, c2) = (container(&vol1), container(&vol2));
+        let mut img = fv(0x2000, &[&c1, &c2]);
+        img.resize(img.len() + 0x100, 0xFF);
+        let mut im = Image::open(img.clone()).unwrap();
+        let hits = im.brand("PowerEdge", "TurboEdge", &["45024B26CB90B14A9A80C23328617A37", "DellHiiSetup"]);
+        assert_eq!(hits.len(), 2);
+        im.flush().unwrap();
+        // the branded image differs from its input, and the untouched module
+        // still carries the stock word
+        assert_ne!(im.img, img);
+        let reopened = Image::open(im.img.clone()).unwrap();
+        let smb = reopened.find_all(|f| f.windows(9).any(|w| w == b"PowerEdge"));
+        assert_eq!(smb.len(), 1);
     }
 
     #[test]

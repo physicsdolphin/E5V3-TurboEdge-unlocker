@@ -175,6 +175,52 @@ pub fn walk_fv(fv: &[u8]) -> Vec<(usize, usize)> {
     try_walk_fv(fv).map(|(f, _)| f).unwrap_or_default()
 }
 
+/// `(start of free space, bytes free)` at the end of an FV.
+pub fn fv_free_space(fv: &[u8]) -> Result<(usize, usize), String> {
+    let (_, end) = try_walk_fv(fv)?;
+    if end > fv.len() {
+        return Err(format!("FV end {end:#x} exceeds volume size {:#x}", fv.len()));
+    }
+    Ok((end, fv.len() - end))
+}
+
+/// Append a complete FFS file at the free-space start of a raw FV. This is the
+/// placement the validated R720/R420 golden images use (all existing files
+/// stay where they are).
+pub fn fv_append_ffs(fv: &[u8], ffs: &[u8]) -> Result<(Vec<u8>, usize), String> {
+    if !ffs_looks_complete(ffs) {
+        return Err("not a complete FFS file (header/data checksum or size)".into());
+    }
+    let (files, at) = try_walk_fv(fv)?;
+    let need = at + align(ffs.len(), 8);
+    if need > fv.len() {
+        return Err(format!("FV overflow: {need:#x} > {:#x} bytes", fv.len()));
+    }
+    let mut parts: Vec<&[u8]> = files.iter().map(|(off, sz)| &fv[*off..*off + *sz]).collect();
+    parts.push(ffs);
+    Ok((rebuild_vol(fv, &parts), at))
+}
+
+/// Remove every FFS file matching `pred`, compacting the remaining files and
+/// filling the tail with 0xFF. Returns the rebuilt volume and removal count.
+pub fn fv_remove_where(fv: &[u8], pred: impl Fn(&[u8]) -> bool) -> (Vec<u8>, usize) {
+    let before = match try_walk_fv(fv) {
+        Ok((f, _)) => f,
+        Err(_) => return (fv.to_vec(), 0),
+    };
+    let keep: Vec<&[u8]> = before
+        .iter()
+        .filter(|(off, sz)| !pred(&fv[*off..*off + *sz]))
+        .map(|(off, sz)| &fv[*off..*off + *sz])
+        .collect();
+    let removed = before.len() - keep.len();
+    if removed == 0 {
+        (fv.to_vec(), 0)
+    } else {
+        (rebuild_vol(fv, &keep), removed)
+    }
+}
+
 /// EDK2 header checksum: the header minus the Checksum.File and State bytes sums to 0.
 pub fn ffs_header_ok(h: &[u8]) -> bool {
     let sum: u64 = h.iter().enumerate().filter(|(i, _)| *i != 17 && *i != 23).map(|(_, b)| *b as u64).sum();
@@ -346,8 +392,15 @@ pub fn lzma_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
 /// 13-byte ALONE header (props, dictionary size, real unpacked size) + a raw
 /// LZMA stream without end marker: the same shape as the stock Dell volumes.
 pub fn lzma_compress(data: &[u8]) -> Vec<u8> {
-    // Exact equivalents of the validated `lzma.exe e -d24 -fb64 -lc3 -lp0 -pb2 -a1`
-    let props = lzma_sdk_rs::LzmaProps { lc: 3, lp: 0, pb: 2, dict_size: 1 << 24, fb: 64, mc: 48 };
+    lzma_compress_with(data, 64, 48)
+}
+
+/// Same as [`lzma_compress`] but with an explicit fast-byte/match-cycle
+/// setting. 13G keeps the validated 64/48 preset; the 12G EfiLdr streams use
+/// 273/152, matching 7-Zip `-mx=9` with `fb=273` (mc = 16 + fb/2) and the
+/// validated R720/R420 golden builds byte-for-byte.
+pub fn lzma_compress_with(data: &[u8], fb: u32, mc: u32) -> Vec<u8> {
+    let props = lzma_sdk_rs::LzmaProps { lc: 3, lp: 0, pb: 2, dict_size: 1 << 24, fb, mc };
     let mut out = Vec::with_capacity(13 + data.len() / 4);
     out.extend_from_slice(&lzma_sdk_rs::decoder_props(&props));
     out.extend_from_slice(&(data.len() as u64).to_le_bytes());
@@ -373,6 +426,33 @@ fn lzma_stream_of(file: &[u8]) -> Result<Vec<u8>, String> {
         return Err(format!("GUIDed section overruns its file ({sec_size:#x})"));
     }
     Ok(file[0x18 + dataoff..0x18 + sec_size].to_vec())
+}
+
+/// In-place same-length replacement: overwrite every occurrence of `from`
+/// with `to`, return how many.
+fn replace_all(buf: &mut [u8], from: &[u8], to: &[u8]) -> usize {
+    assert_eq!(from.len(), to.len(), "in-place replacement must keep the length");
+    let mut n = 0;
+    let mut i = 0;
+    while i + from.len() <= buf.len() {
+        if &buf[i..i + from.len()] == from {
+            buf[i..i + to.len()].copy_from_slice(to);
+            i += to.len();
+            n += 1;
+        } else {
+            i += 1;
+        }
+    }
+    n
+}
+
+/// Refresh the FFS data-checksum byte after the body changed (only
+/// meaningful with FFS_ATTRIB_CHECKSUM set; the 0xAA marker stays otherwise).
+fn fix_ffs_data_checksum(ffs: &mut [u8]) {
+    if ffs.len() >= 24 && ffs[19] & 0x40 != 0 {
+        let sum: u64 = ffs[24..].iter().map(|&b| b as u64).sum();
+        ffs[17] = (0u64.wrapping_sub(sum) & 0xFF) as u8;
+    }
 }
 
 /// A compressed DXE volume as it sits in the outer FV: one FFS file whose
@@ -425,19 +505,42 @@ impl Container {
 
     /// Delete every file matching `pred`; returns how many.
     pub fn remove_where(&mut self, pred: impl Fn(&[u8]) -> bool) -> usize {
-        let before = self.files();
-        let keep: Vec<Vec<u8>> = before
-            .iter()
-            .filter(|(off, sz)| !pred(&self.vol[*off..*off + *sz]))
-            .map(|(off, sz)| self.vol[*off..*off + *sz].to_vec())
-            .collect();
-        let removed = before.len() - keep.len();
+        let (vol, removed) = fv_remove_where(&self.vol, pred);
         if removed > 0 {
-            let refs: Vec<&[u8]> = keep.iter().map(Vec::as_slice).collect();
-            self.vol = rebuild_vol(&self.vol, &refs);
+            self.vol = vol;
             self.dirty = true;
         }
         removed
+    }
+
+    /// In-place same-length replacement of `from` with `to` — in both the
+    /// ASCII and the UTF-16LE encodings — inside the top-level files whose UI
+    /// name or GUID hex matches one of `names`. Returns (file name, count)
+    /// for the files that changed and keeps FFS data checksums valid.
+    pub fn replace_in_modules(&mut self, from: &str, to: &str, names: &[&str]) -> Vec<(String, usize)> {
+        assert_eq!(from.len(), to.len());
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let (fa, ta, fu, tu) = (from.as_bytes(), to.as_bytes(), utf16(from), utf16(to));
+        let hit = |m: &Module| names.iter().any(|n| m.name.eq_ignore_ascii_case(n) || guid_hex(&m.guid).eq_ignore_ascii_case(n));
+        // top-level files only: a nested FV's offsets are relative to itself
+        let targets: Vec<Module> = walk_fv(&self.vol)
+            .into_iter()
+            .filter(|(off, _sz)| ffs_type(&self.vol[*off..]) != FFS_TYPE_FFS_PAD)
+            .map(|(off, sz)| module_of_ffs(off, self.vol[off..off + sz].to_vec()))
+            .filter(&hit)
+            .collect();
+        let mut out = Vec::new();
+        for m in targets {
+            let end = m.off + m.ffs.len();
+            let n = replace_all(&mut self.vol[m.off..end], fa, ta) + replace_all(&mut self.vol[m.off..end], &fu, &tu);
+            if n > 0 {
+                fix_ffs_data_checksum(&mut self.vol[m.off..end]);
+                self.dirty = true;
+                let label = if m.name.is_empty() { guid_hex(&m.guid) } else { m.name.clone() };
+                out.push((label, n));
+            }
+        }
+        out
     }
 
     /// Insert `ffs` right after the last DXE-driver (type 0x07) file — or, in
@@ -833,6 +936,57 @@ mod tests {
     }
 
     const WATCHED: [u32; 2] = [0x1AD, 0x8B];
+
+    #[test]
+    fn brand_replaces_only_whitelisted_modules_in_both_encodings() {
+        let mut body = Vec::new();
+        body.extend("PowerEdge R730".encode_utf16().flat_map(u16::to_le_bytes));
+        body.extend_from_slice(b"MDL_PowerEdge");
+        let hii = ffs_file(guid(1), FFS_TYPE_DRIVER, "DellHiiSetup", &body);
+        let smb = ffs_file(guid(2), FFS_TYPE_DRIVER, "DellSmbiosTableBuildDxe", &body);
+        let vol = fv(0x400 + align(hii.len(), 8) + align(smb.len(), 8), &[&hii, &smb]);
+        let mut c = container_open(&test_data::container(&vol), 0).unwrap();
+        let hits = c.replace_in_modules("PowerEdge", "TurboEdge", &["DellHiiSetup"]);
+        assert_eq!(hits, vec![("DellHiiSetup".to_string(), 2)]);
+        let count = |vol: &[u8], word: &str| {
+            (0..vol.len())
+                .filter(|&i| vol[i..].starts_with(word.as_bytes()))
+                .count()
+                + (0..vol.len())
+                    .filter(|&i| vol[i..].starts_with(&word.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>()))
+                    .count()
+        };
+        assert_eq!(count(&c.vol, "TurboEdge"), 2); // UTF-16 + ASCII in the HII module
+        assert_eq!(count(&c.vol, "PowerEdge"), 2); // both still in the SMBIOS module
+        // a second run has nothing left to do
+        assert!(c.replace_in_modules("PowerEdge", "TurboEdge", &["DellHiiSetup"]).is_empty());
+    }
+
+    #[test]
+    fn brand_fixes_the_ffs_data_checksum() {
+        let mut f = ffs_file(guid(3), FFS_TYPE_DRIVER, "DellHiiSetup", b"PowerEdge");
+        f[19] |= 0x40; // FFS_ATTRIB_CHECKSUM: the body is covered from now on
+        f[17] = 0x00; // and stale
+        let vol = fv(0x400 + align(f.len(), 8), &[&f]);
+        let mut c = container_open(&test_data::container(&vol), 0).unwrap();
+        c.replace_in_modules("PowerEdge", "TurboEdge", &["DellHiiSetup"]);
+        let (off, sz) = c.files()[0];
+        let file = &c.vol[off..off + sz];
+        let sum: u64 = file[24..].iter().map(|&b| b as u64).sum();
+        assert_eq!(file[17], (0u64.wrapping_sub(sum) & 0xFF) as u8);
+        assert!(file[24..].windows(9).any(|w| w == b"TurboEdge"));
+    }
+
+    #[test]
+    fn brand_matches_a_module_by_its_guid_hex_when_it_has_no_ui_name() {
+        // the boot title module carries its GUID as its name in flash
+        let g = hex16("45024B26CB90B14A9A80C23328617A37");
+        let f = ffs_file(g, FFS_TYPE_DRIVER, "", b"PowerEdge");
+        let vol = fv(0x400 + align(f.len(), 8), &[&f]);
+        let mut c = container_open(&test_data::container(&vol), 0).unwrap();
+        let hits = c.replace_in_modules("PowerEdge", "TurboEdge", &[&guid_hex(&g)]);
+        assert_eq!(hits, vec![(guid_hex(&g), 1)]);
+    }
 
     #[test]
     fn container_round_trips_and_inserts_after_the_last_driver() {

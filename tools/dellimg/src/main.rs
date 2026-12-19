@@ -1,4 +1,4 @@
-//! dellimg — Dell PowerEdge 13G BIOS image pipeline in one cross-platform binary.
+//! dellimg — Dell PowerEdge 13G/12G/11G BIOS image pipeline in one cross-platform binary.
 //!
 //!   dellimg <package.exe|payload.hdr|image.bin> --out <out.bin> [transforms...]
 //!   dellimg pack <in.efi> <out.ffs>
@@ -9,22 +9,31 @@
 //! Inputs are recognised by content, not by name: the official Dell Update
 //! Package for Windows (`.exe`, PE with a zip overlay) or Linux (`.BIN`, shell
 //! script with a tar.gz appended), the `payload/*.hdr` it contains ("$RBU"
-//! header + 16 MB image + trailer), or the raw 16 MB image. An image that
+//! header + 4/8/16 MB image + trailer), or a raw 4/8/16 MB image. An image that
 //! already went through dellimg can be fed back in for further transforms;
 //! a transform that is already in effect is reported and leaves the image
 //! alone, and an image never ends up with two TurboEdge DXE drivers.
 //!
-//! Compression is pure Rust (lzma-sdk-rs, a bit-exact port of the 7-Zip LZMA
-//! SDK encoder) with the settings of the hardware-validated pipeline (16 MiB
-//! dictionary, lc3/lp0/pb2, 64 fast bytes, BT4). The emitted stream has the
-//! stock EDK2 shape: 13-byte header carrying the real unpacked size and no
-//! end-of-stream marker. Decompression uses lzma-rs, an independent
-//! implementation, which doubles as the round-trip check for everything this
-//! tool writes.
+//! Dell 13G images (16 MB) carry a GUIDed-LZMA DXE volume inside an outer FV;
+//! 12G/Rx20 images (8 MB, LZMA) and 11G/Rx10 images (4 MB, Tiano/EFI 5-bit
+//! Huffman) carry an `EFIL` compatibility-layer descriptor table pointing at
+//! DxeIpl/DxeCore and one embedded DXE volume (`DXEMain`). Both layouts support
+//! the same `--nvme 5|4|small|min` insertion; EFI-layer images recompress the
+//! modified DXE volume into its existing descriptor slot, requiring the new
+//! stream to fit in the old one.
+//!
+//! Compression is pure Rust: 13G uses lzma-sdk-rs with the hardware-validated
+//! 16 MiB dictionary/lc3-lp0-pb2/64-fast-byte settings; 12G uses LZMA-alone
+//! with the 7-Zip `-mx=9` normalized settings (273 fast bytes, 152 match
+//! cycles) that reproduce the R720/R420 golden images byte for byte; 11G uses
+//! the built-in Tiano/EFI compressor. Every recompressed volume is decoded and
+//! compared before it is written.
 
+mod efildr;
 mod fw;
 mod image;
 mod report;
+mod tiano;
 mod tune;
 
 use std::env;
@@ -33,15 +42,15 @@ use std::path::{Path, PathBuf};
 
 use fw::*;
 use turboedge_core::params::PARAM_SIZE;
-use image::{fit_patch, is_image_container, load_input, FitOutcome, Found, Image, NvmeSet, Placed};
+use image::{fit_patch, is_image_container, load_input, AnyImage, FitOutcome, Found, NvmeSet, Placed};
 use report::{gather, info_human, info_tsv, verify_one, INFO_TSV_HEADER};
 use tune::{cmd_bake, cmd_tune, PARAMS_HELP};
 
-const USAGE: &str = "dellimg - Dell PowerEdge 13G BIOS image pipeline
+const USAGE: &str = "dellimg - Dell PowerEdge 13G/12G/11G BIOS image pipeline
 
 usage:
   dellimg <package.exe|package.BIN|payload.hdr|image.bin> --out <out.bin> [transforms...]
-        extract the 16 MB BIOS image and apply transforms; an image that
+        extract the 4/8/16 MB BIOS image and apply transforms; an image that
         already went through dellimg may be fed back in for further transforms
   dellimg bake <out.ffs> [--repo <dir>] [--] <parameters...>
                                      compile the TurboEdge DXE with these
@@ -58,24 +67,38 @@ usage:
 transforms:
   --nvme 5|4|small|min   put that NvmExpressDxe variant into --nvme-fv; any
                          NvmExpressDxe already in the image is removed first
-  --nvme-fv <N>          volume receiving --nvme (default 1): 1, 2, ... are the
-                         compressed DXE volumes, 0 the outer FV itself
-  --ffs <path>           insert a driver FFS after the last DXE driver of
-                         --ffs-fv; a TurboEdge DXE already in the image is
-                         reported with its parameters and replaced
-  --ffs-fv <N>           volume receiving --ffs (default 2)
+  --nvme-fv <N>          volume receiving --nvme (default 1): on 13G images 1,
+                         2, ... are the compressed DXE volumes and 0 the outer
+                         FV; on 12G/11G EFIL images 1.. are the embedded DXE
+                         volumes (normally just volume 1)
+  --ffs <path>           insert a driver FFS into --ffs-fv (in the free space
+                         after existing files); a TurboEdge DXE already in the
+                         image is reported with its parameters and replaced
+  --ffs-fv <N>           volume receiving --ffs (default 2 on 13G, 1 on EFI)
   --fit-patch            erase the 306F2 microcode + repair the FIT (implied
-                         by --ffs)
+                         by --ffs; 13G images only)
+  --brand / --no-brand   the boot/setup display strings \"PowerEdge\" become
+                         \"TurboEdge\" (same length, rewritten in place) — on
+                         by default; only the boot title and setup text
+                         modules are touched, the SMBIOS data, the product
+                         family table and the ME/ASF blob stay stock either way
+  --hdr-out <path>       also write the modified $RBU .hdr wrapper (original
+                         header + image + original trailer; Dell signature
+                         becomes invalid). Needs an input package/.hdr with a
+                         $RBU wrapper
   --nvme-dir <dir>       NvmExpressDxe variant directory
   --yes                  replace an existing TurboEdge DXE without asking
   --extract              no-op: extraction is the default when no transform is given
 
-A file goes into the volume asked for; when that one has no room it goes into
-the next one that has (other compressed volume, then the outer FV) and a note
-says so. Repeated transforms are reported, not redone: an identical
-NvmExpressDxe, an already-erased 306F2 microcode or a byte-identical TurboEdge
-DXE leave the image unchanged. The image never ends up with more than one
-TurboEdge DXE.
+A file goes into the volume asked for; on 13G, when that one has no room it
+goes into the next one that has (other compressed volume, then the outer FV)
+and a note says so. On 12G/11G EFIL images the modified DXE volume must
+recompress into the existing descriptor slot; the new stream must be no larger
+than the original and the remainder of the slot is filled with 0xFF (same
+layout, total EFIL/module sizes and boot block preserved). Repeated transforms
+are reported, not redone: an identical NvmExpressDxe, an already-erased 306F2
+microcode or a byte-identical TurboEdge DXE leave the image unchanged. The
+image never ends up with more than one TurboEdge DXE.
 Exit codes: 0 ok, 1 error, 2 usage, 3 an existing TurboEdge DXE was not
 overwritten.
 
@@ -94,6 +117,7 @@ fn usage() -> ! {
 struct Args {
     input: PathBuf,
     out: PathBuf,
+    hdr_out: Option<PathBuf>,
     nvme: Option<String>,
     nvme_fv: usize,
     nvme_fv_given: bool,
@@ -103,7 +127,19 @@ struct Args {
     ffs_fv_given: bool,
     fit_patch: bool,
     yes: bool,
+    /// `--brand` is on by default; `--no-brand` turns it off. `brand_given`
+    /// distinguishes an explicit `--brand` (hard error on unsupported images)
+    /// from the default (silently skipped there).
+    brand: bool,
+    brand_given: bool,
 }
+
+/// `--brand` touches only pure display strings: the boot/setup title module
+/// (identified by its GUID; it has no UI name in flash) and the setup HII
+/// text. Deliberately untouched: the product-family table, the SMBIOS
+/// builder (Dell's own update packages match "PowerEdge" in the SMBIOS data)
+/// and the ME/ASF blob with its fixed-length OEM slots.
+const BRAND_MODULES: &[&str] = &["45024B26CB90B14A9A80C23328617A37", "DellHiiSetup"];
 
 fn val<'a>(av: &'a [String], i: &mut usize, flag: &str) -> &'a str {
     *i += 1;
@@ -129,6 +165,7 @@ fn parse_image_args(av: &[String]) -> Args {
     let mut a = Args {
         input: PathBuf::new(),
         out: PathBuf::new(),
+        hdr_out: None,
         nvme: None,
         nvme_fv: 1,
         nvme_fv_given: false,
@@ -138,6 +175,8 @@ fn parse_image_args(av: &[String]) -> Args {
         ffs_fv_given: false,
         fit_patch: false,
         yes: false,
+        brand: true,
+        brand_given: false,
     };
     let (mut have_input, mut have_out) = (false, false);
     let mut i = 0;
@@ -147,6 +186,7 @@ fn parse_image_args(av: &[String]) -> Args {
                 a.out = PathBuf::from(val(av, &mut i, "--out"));
                 have_out = true;
             }
+            "--hdr-out" => a.hdr_out = Some(PathBuf::from(val(av, &mut i, "--hdr-out"))),
             "--nvme" => a.nvme = Some(val(av, &mut i, "--nvme").to_owned()),
             "--nvme-fv" => {
                 a.nvme_fv = parse_fv(av, &mut i, "--nvme-fv");
@@ -158,6 +198,14 @@ fn parse_image_args(av: &[String]) -> Args {
                 a.ffs_fv_given = true;
             }
             "--fit-patch" | "--fit_patch" => a.fit_patch = true,
+            "--brand" => {
+                a.brand = true;
+                a.brand_given = true;
+            }
+            "--no-brand" => {
+                a.brand = false;
+                a.brand_given = true;
+            }
             "--nvme-dir" => a.nvme_dir = Some(PathBuf::from(val(av, &mut i, "--nvme-dir"))),
             "--yes" | "-y" => a.yes = true,
             "--extract" => {}
@@ -262,20 +310,69 @@ fn print_found(e: &Found) {
 fn cmd_image(a: &Args) -> i32 {
     let loaded = load_input(&a.input);
     println!("source: {}", loaded.source);
-    let mut image = match Image::open(loaded.img) {
+    if a.hdr_out.is_some() && loaded.wrap.is_none() {
+        die("--hdr-out requires a $RBU .hdr input (or a package containing one)");
+    }
+    let wrap = loaded.wrap;
+    let mut image = match AnyImage::open(loaded.img) {
         Ok(im) => im,
         Err(e) => die(format!("{}: {e}", a.input.display())),
     };
-    println!(
-        "outer FV @{:#x}: {} files, {} compressed DXE volume(s)",
-        image.outer_off,
-        image.file_count(),
-        image.fv_count()
-    );
-    if image.outer_off != OUTER_FV_OFF {
-        println!("note: the DXE volumes sit at {:#x}, not at the usual {OUTER_FV_OFF:#x}", image.outer_off);
+    let is_efi = image.is_efildr();
+    if let AnyImage::EfiLdr(efi) = &image {
+        println!(
+            "EFIL @{:#x} ({:#x} bytes): {} entries, {} embedded DXE volume(s), boot block @{:#x}",
+            efi.base(),
+            efi.total(),
+            efi.entries.len(),
+            efi.fv_count(),
+            efi.boot_off()
+        );
+        if let Some(m) = &efi.layout.module {
+            println!(
+                "Efildr64 module @{:#x}: file {:#x}, mem {:#x}, codec hint {}",
+                m.off, m.file_size, m.mem_size, m.codec_hint
+            );
+        }
+        if a.fit_patch {
+            die("--fit-patch: only supported for 13G outer-FV images; this is an EFI compatibility-layer image");
+        }
+    } else if let AnyImage::Gen13(im) = &image {
+        println!(
+            "outer FV @{:#x}: {} files, {} compressed DXE volume(s)",
+            im.outer_off,
+            im.file_count(),
+            im.fv_count()
+        );
+        if im.outer_off != OUTER_FV_OFF {
+            println!("note: the DXE volumes sit at {:#x}, not at the usual {OUTER_FV_OFF:#x}", im.outer_off);
+        }
     }
+    let vol = |fv: usize| if is_efi { format!("EFI volume {fv}") } else { vol_name(fv) };
+    // 13G defaults --ffs-fv to 2; EFI images usually have a single embedded
+    // DXE volume, so an unspecified --ffs-fv maps to volume 1.
+    let ffs_fv = if is_efi && !a.ffs_fv_given { 1 } else { a.ffs_fv };
     let mut changed = false;
+
+    // ---- --brand (13G only; on by default, --no-brand opts out) ---------
+    if a.brand {
+        match &mut image {
+            AnyImage::Gen13(im) => {
+                let hits = im.brand("PowerEdge", "TurboEdge", BRAND_MODULES);
+                if hits.is_empty() {
+                    println!("--brand: ALREADY DONE - no \"PowerEdge\" left in the display modules; nothing changed");
+                } else {
+                    for (name, n) in &hits {
+                        println!("--brand: {n} × \"PowerEdge\" → \"TurboEdge\" in {name}");
+                    }
+                    changed = true;
+                }
+            }
+            _ if a.brand_given => die("--brand: only supported for 13G outer-FV images"),
+            // the default silently skips image shapes without Dell boot strings
+            _ => {}
+        }
+    }
 
     // ---- --nvme ---------------------------------------------------------
     if let Some(variant) = &a.nvme {
@@ -308,7 +405,7 @@ fn cmd_image(a: &Args) -> i32 {
             let p = image.insert_where_it_fits(a.nvme_fv, want).unwrap_or_else(|e| die(format!("--nvme: {e}")));
             println!(
                 "--nvme {variant}: {fname} inserted into {} at offset {:#x}{}",
-                vol_name(p.fv),
+                vol(p.fv),
                 p.at,
                 if had == 0 { " (the image had no NvmExpressDxe)" } else { "" }
             );
@@ -328,10 +425,10 @@ fn cmd_image(a: &Args) -> i32 {
         let is_te = is_turboedge(&new);
         let same_driver = |f: &[u8]| (f.len() >= 16 && f[..16] == new[..16]) || (is_te && is_turboedge(f));
         let existing = image.find_all(same_driver);
-        let same = carried(&existing, &new, a.ffs_fv, a.ffs_fv_given);
+        let same = carried(&existing, &new, ffs_fv, a.ffs_fv_given);
         if existing.is_empty() {
-            let p = image.insert_where_it_fits(a.ffs_fv, &new).unwrap_or_else(|e| die(format!("--ffs: {e}")));
-            println!("--ffs: {} inserted into {} at offset {:#x}", ffs_path.display(), vol_name(p.fv), p.at);
+            let p = image.insert_where_it_fits(ffs_fv, &new).unwrap_or_else(|e| die(format!("--ffs: {e}")));
+            println!("--ffs: {} inserted into {} at offset {:#x}", ffs_path.display(), vol(p.fv), p.at);
             print_note("--ffs", "--ffs-fv", &p);
             changed = true;
         } else {
@@ -352,7 +449,7 @@ fn cmd_image(a: &Args) -> i32 {
                 if let Some((e, true)) = &same {
                     println!(
                         "--ffs: --ffs-fv {} was asked for, but the identical driver sits in {}: moving it",
-                        a.ffs_fv,
+                        ffs_fv,
                         e.where_()
                     );
                 } else if a.yes {
@@ -362,11 +459,11 @@ fn cmd_image(a: &Args) -> i32 {
                     return 3;
                 }
                 let n = image.remove_all(same_driver);
-                let p = image.insert_where_it_fits(a.ffs_fv, &new).unwrap_or_else(|e| die(format!("--ffs: {e}")));
+                let p = image.insert_where_it_fits(ffs_fv, &new).unwrap_or_else(|e| die(format!("--ffs: {e}")));
                 println!(
                     "--ffs: removed {n} existing driver(s) and inserted {} into {} at offset {:#x}",
                     ffs_path.display(),
-                    vol_name(p.fv),
+                    vol(p.fv),
                     p.at
                 );
                 print_note("--ffs", "--ffs-fv", &p);
@@ -398,9 +495,10 @@ fn cmd_image(a: &Args) -> i32 {
         die(format!("refusing to write: the image would hold {} TurboEdge DXE drivers", left.len()));
     }
 
-    // ---- --fit-patch ----------------------------------------------------
-    if a.ffs.is_some() || a.fit_patch {
-        match fit_patch(&mut image.img) {
+    // ---- --fit-patch (13G only; --ffs implies it there) ------------------
+    if !is_efi && (a.ffs.is_some() || a.fit_patch) {
+        let AnyImage::Gen13(im) = &mut image else { unreachable!() };
+        match fit_patch(&mut im.img) {
             Ok(FitOutcome::Erased { rev, off, size, fit_off, entry }) => {
                 println!("--fit-patch: erased the 306F2 microcode (rev {rev:#x}) at {off:#x} ({size:#x} bytes), removed FIT entry {entry} in the FIT at {fit_off:#x}");
                 changed = true;
@@ -420,8 +518,28 @@ fn cmd_image(a: &Args) -> i32 {
             std::fs::create_dir_all(p).ok();
         }
     }
-    std::fs::write(&a.out, &image.img).unwrap_or_else(|e| die(format!("cannot write {}: {e}", a.out.display())));
-    println!("wrote {} ({} bytes)\nsha256 {}", a.out.display(), image.img.len(), sha256_hex(&image.img));
+    let out_img = image.img();
+    std::fs::write(&a.out, out_img).unwrap_or_else(|e| die(format!("cannot write {}: {e}", a.out.display())));
+    println!("wrote {} ({} bytes)\nsha256 {}", a.out.display(), out_img.len(), sha256_hex(out_img));
+    if let Some(hout) = &a.hdr_out {
+        let wrap = wrap.as_ref().expect("checked above");
+        let mut full = Vec::with_capacity(wrap.header.len() + out_img.len() + wrap.trailer.len());
+        full.extend_from_slice(&wrap.header);
+        full.extend_from_slice(out_img);
+        full.extend_from_slice(&wrap.trailer);
+        if let Some(p) = hout.parent() {
+            if !p.as_os_str().is_empty() {
+                std::fs::create_dir_all(p).ok();
+            }
+        }
+        std::fs::write(hout, &full).unwrap_or_else(|e| die(format!("cannot write {}: {e}", hout.display())));
+        println!(
+            "wrote {} ({} bytes; $RBU header + modified image + original trailer; Dell's .hdr signature is no longer valid)\nsha256 {}",
+            hout.display(),
+            full.len(),
+            sha256_hex(&full)
+        );
+    }
     0
 }
 
@@ -438,7 +556,7 @@ fn cmd_params(paths: &[String]) {
         if is_image_container(&d) {
             let loaded = load_input(path);
             let img = &loaded.img;
-            match Image::open(img.clone()) {
+            match AnyImage::open(img.clone()) {
                 Ok(image) => {
                     let found = image.find_all(is_turboedge);
                     if found.is_empty() {

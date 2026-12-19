@@ -10,6 +10,7 @@ A clean-room, fully source-owned Rust successor to the closed-source `ser8989` D
   * Dell R630 (dual E5-2678 v3, BIOS 2.19.0) with the patched ser8989 driver this project was derived from — the original unlock sequence and the Dell-specific findings (early dispatch, ConOut hang, DEPEX) in [docs/ser8989-re.md](docs/ser8989-re.md).
   * Dell R730 (dual E5-2643 v3, BIOS 2.19.0, image built from the machine's own flash readout so its NVRAM settings survived) with the Rust `turboedge-dxe` driver: per-core-count turbo bins (37/37/36/36/35/35 on CPU1, 34/34/33/33/32/32 on CPU2), per-socket SVID disable + fixed VCCIN on one socket only, per-socket uncore windows (a pinned 30 and a 10..35 window that still throttles down at idle), and a core offset — all confirmed from the OS.
 * **Structurally verified**: the complete pipeline was run over **every BIOS version Dell lists for the generation — 167 versions across the 7 product lines** ([below](#validation-across-the-13g-line-up)). The driver fits in every one of them and each one carries the firmware structures it depends on. Encodings are unit-tested against the hardware-validated payloads.
+* **12G/11G EFI compatibility layer**: `dellimg` also supports the 12G (Rx20, 8 MiB LZMA) and 11G (Rx10, 4 MiB Tiano) legacy BIOS images with an `EFIL` UEFI compatibility layer. All **200 official BIOS versions** across 14 distinct 12G and 8 distinct 11G product lines contain the layer and its `DXEMain` DXE volume; `--nvme 4` inserts and verifies (raw + `.hdr`) in 200/200, and the R720/R420 2.9.0 outputs are byte-identical to the golden reference images ([below](#validation-across-the-12g-and-11g-line-up-efi-compatibility-layer)). This is static/structural validation, not a hardware test.
 * **Not verified**: anything on hardware other than those two machines, and the BIOS versions whose firmware differs statically from the validated image (listed below).
 
 ## What is in the box
@@ -19,7 +20,7 @@ A clean-room, fully source-owned Rust successor to the closed-source `ser8989` D
 | `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, and the `TECF` parameter block format — 23 unit tests aligned to hardware-validated builds. Linked into both front-ends; not deployed on its own |
 | `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Dual-socket, **no ConOut by design**, MP-Services-only DEPEX; its configuration is a checked parameter block read back at boot |
 | `src/turboedge-efi` | UEFI Shell application: runtime tuning and per-socket diagnostics from a USB stick |
-| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official package (Windows or Linux), extract, insert drivers, erase the 306F2 microcode, repair the FIT, pack FFS, report, verify, `bake`/`tune` — 16 unit tests |
+| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official package (Windows or Linux), extract 13G/12G/11G BIOS images, insert `NvmExpressDxe` / driver FFS files (including 12G/11G EFIL compatibility-layer DXE volumes), erase the 306F2 microcode and repair the FIT on 13G, write optional `$RBU` `.hdr` wrappers, pack FFS, report, verify, `bake`/`tune` — 27 unit tests |
 | `tools/nvmexpressdxe` | `NvmExpressDxe` driver variants selectable through `dellimg --nvme` |
 
 ## How it works
@@ -29,7 +30,7 @@ Haswell-EP ships with an on-die base microcode ROM; the BIOS also loads a patch 
 ## Quick start
 
 ```bash
-# host-side unit tests: 23 in turboedge-core, 16 in dellimg
+# host-side unit tests: 23 in turboedge-core, 27 in dellimg
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -97,22 +98,23 @@ The same parameters are environment variables for `cargo dxe` — `TURBOEDGE_COR
 
 | argument | effect |
 |---|---|
-| `<package.exe \| package.BIN \| payload.hdr \| image.bin> --out <file>` | read the BIOS image out of the official Dell Update Package for Windows (`.exe`) or Linux (`.BIN`), the `payload/*.hdr` it contains, or a raw 16 MB image — recognised by content, never by name. Without a transform the output is the extracted image, byte for byte |
-| `--nvme 5\|4\|small\|min` | put that `NvmExpressDxe` variant after the last DXE driver of `--nvme-fv`; any `NvmExpressDxe` already in the image is removed, wherever it lives |
-| `--nvme-fv <N>` | volume receiving `--nvme` (default 1) |
-| `--ffs <path>` | insert a driver FFS after the last DXE driver of `--ffs-fv` (default 2, the validated R630/R730 placement). A TurboEdge DXE already in the image is listed with its parameters and replaced only after a prompt |
-| `--ffs-fv <N>` | volume receiving `--ffs` (default 2) |
-| `--fit-patch` | erase the 306F2 microcode and repair the FIT; implied by `--ffs` |
+| `<package.exe \| package.BIN \| payload.hdr \| image.bin> --out <file>` | read the BIOS image out of the official Dell Update Package for Windows (`.exe`) or Linux (`.BIN`), the `payload/*.hdr` it contains, or a raw 4/8/16 MB image — recognised by content, never by name. Without a transform the output is the extracted image, byte for byte |
+| `--nvme 5\|4\|small\|min` | put that `NvmExpressDxe` variant into `--nvme-fv`; any `NvmExpressDxe` already in the image is removed, wherever it lives |
+| `--nvme-fv <N>` | volume receiving `--nvme` (default 1). On 13G images `1`/`2` are the compressed DXE volumes and `0` the outer FV; on 12G/11G EFIL images `1..` are the embedded DXE volumes (normally just `1`) |
+| `--ffs <path>` | insert a driver FFS into `--ffs-fv` (13G: after the last DXE driver; 12G/11G EFIL: at the free-space start after existing files). A TurboEdge DXE already in the image is listed with its parameters and replaced only after a prompt |
+| `--ffs-fv <N>` | volume receiving `--ffs` (default 2 on 13G, 1 on 12G/11G EFIL images) |
+| `--fit-patch` | erase the 306F2 microcode and repair the FIT on 13G images; implied by `--ffs` (rejected explicitly on EFIL images) |
+| `--hdr-out <path>` | also write the modified `$RBU` `.hdr` wrapper (original 0x54-byte header + modified image + original trailer). Needs an input package/`.hdr` carrying a `$RBU` wrapper; Dell's `.hdr` signature is no longer valid, so flash the raw image (or use a programmer) |
 | `--yes` | answer the overwrite prompt with yes (for scripts); a declined or unanswered prompt writes nothing and exits with code 3 |
 | `--nvme-dir <dir>` | where the `NvmExpressDxe*.ffs` variants are (default: next to the tool) |
 | `bake <out.ffs> [-- <parameters...>]` | compile the TurboEdge DXE with these parameters and wrap it (needs the sources; `--repo <dir>` when not run inside them) |
 | `tune <template.ffs> <out.ffs> [-- <parameters...>]` | the same without a compiler: rewrite the parameter block of a built driver |
 | `pack <in.efi> <out.ffs>` | wrap a PE driver in the FFS container (MP-Services-only DEPEX) |
 | `params <file>...` | print the TurboEdge parameters inside a driver (`.efi`/`.ffs`), package or image |
-| `info [--tsv] <file>...` | what an image is made of: volumes and free space, microcodes, FIT, the modules that touch the MSRs the driver depends on, the TurboEdge / NvmExpressDxe files found. Changes nothing |
-| `verify <image>...` | re-parse images from disk: FFS checksums, every compressed volume, remaining microcodes, FIT checksum and dangling entries, patch state. Exits non-zero on any defect |
+| `info [--tsv] <file>...` | what an image is made of: 13G volumes/FIT/microcodes or 12G/11G EFIL descriptors/DXEMain volume, free space, checksums, boot block, the TurboEdge / NvmExpressDxe files found. Changes nothing |
+| `verify <image>...` | re-parse images from disk: FFS checksums, every compressed stream (13G GUIDed-LZMA, 12G LZMA-alone, 11G Tiano), descriptor slots, boot block, microcodes/FIT on 13G, patch state. Exits non-zero on any defect |
 
-Volumes are numbered by position: `1` and `2` are the compressed DXE volumes every 13G image carries, `0` is the outer firmware volume that holds them (uncompressed). A file goes into the volume asked for; when that one has no room it goes into the next one that has — the other compressed volume, then the outer FV — and a note says so.
+Volumes are numbered by position: on 13G, `1` and `2` are the compressed DXE volumes and `0` is the outer firmware volume that holds them (uncompressed). On 12G (8 MB) and 11G (4 MB) images the BIOS is a legacy firmware with an `EFIL` UEFI compatibility layer; its descriptor table points at EfiLdr, DxeIpl/DxeCore and one embedded `DXEMain` DXE volume, numbered `1`. On 13G, a file goes into the volume asked for; when that one has no room it goes into the next one that has — the other compressed volume, then the outer FV — and a note says so. On 12G/11G the modified DXE volume is recompressed into its existing descriptor slot; the new stream must be no larger than the old one (the remainder of the slot is filled with `0xFF`), preserving EFIL total size, Efildr64 module sizes and the boot block.
 
 **Incremental use.** An image that already went through `dellimg` can be fed back in for the next step, in any order; doing the steps one at a time gives the same image as doing them in one run. A transform that is already in effect is reported and leaves the image alone, and an image never ends up with two TurboEdge drivers:
 
@@ -127,7 +129,7 @@ Volumes are numbered by position: `1` and `2` are the compressed DXE volumes eve
 --fit-patch: ALREADY DONE - the 306F2 microcode is absent and no FIT entry refers to it (erased by an earlier run, or never present); FIT untouched
 ```
 
-`dellimg` is pure Rust end to end — no C toolchain and no external `lzma` binary — and writes the stock EDK2 stream shape (real unpacked size, no end marker). Compression uses the settings of the hardware-validated pipeline (16 MiB dictionary, lc3/lp0/pb2); every volume it recompresses is decompressed again with an independent decoder and compared before it is written.
+`dellimg` is pure Rust end to end — no C toolchain and no external `lzma` binary — and writes the stock EDK2/Tiano stream shapes. 13G uses the hardware-validated GUIDed-LZMA settings (16 MiB dictionary, lc3/lp0/pb2, 64 fast bytes); 12G uses LZMA-alone with the 7-Zip `-mx=9`-normalized settings (273 fast bytes, 152 match cycles) that reproduce the R720/R420 golden images byte for byte; 11G uses the built-in Tiano/EFI 5-bit Huffman compressor. Every volume it recompresses is decoded again (independent decoder for LZMA; EDK2-compatible decoder for Tiano) and compared before it is written.
 
 ## Validation across the 13G line-up
 
@@ -156,6 +158,22 @@ Every BIOS version Dell still offers for the 13G Xeon E5 servers was downloaded 
 * The rest is the opposite direction — modules that reference fewer of these registers than in 2.19.0 (`DellBdsDxe` in 57 versions, `DapcSmm` in 46).
 
 The register references are a static fingerprint (the MSR index as an immediate next to a `wrmsr`/`rdmsr` in the same module), not a trace of what runs; and nothing in this section is a hardware test. For a first flash stay with 2.19.0 on an R630/R730/R730xd or R430, the images closest to the validated one.
+
+## Validation across the 12G and 11G line-up (EFI compatibility layer)
+
+Dell's 12G (Rx20, 8 MiB image) and 11G (Rx10, 4 MiB image) PowerEdge BIOSes are legacy firmware with a UEFI compatibility layer: an `EFIL` container holds an `Efildr64` loader module plus four `0x40`-byte descriptors — the raw `EfiLdr` PE, compressed DxeIpl and DxeCore PEs, and the compressed `DXEMain` DXE volume (12G: LZMA-alone; 11G: Tiano/EFI 5-bit Huffman). `dellimg` inserts `NvmExpressDxe` (or a driver FFS) at the free-space start of that DXE volume, recompresses the modified volume into the existing descriptor slot (the new stream must be no larger than the old one; the rest of the slot is filled with `0xFF`), patches only the descriptor's stored-size field, and preserves the EFIL total size, `Efildr64` module sizes and the last `0x20000`-byte boot block. `--hdr-out` writes the modified image back into the original `$RBU` wrapper; its Dell signature is no longer valid, so flash the raw image (programmer/SPI) rather than expecting the vendor update flow to accept the `.hdr`.
+
+**Coverage**: every BIOS version Dell lists for the 14 distinct 12G products (**151 versions**, 1.0.4–2.9.0; R720xd shares R720 packages, XC720xd has no separate Dell BIOS entry) and the 8 distinct 11G products (**49 versions**, 1.0.5–6.6.0; PE VRTX uses the M520/M620/M820 blade packages): **200 packages, 123 unique images, 200/200 contain an EFIL layer with one `DXEMain` DXE volume.** There are no legacy-only images in this set.
+
+| family | versions | unique images | EFIL + DXEMain | `--nvme 4` OK + verify raw/.hdr | stream margin (old − new) | smallest free after |
+|---|---:|---:|---:|---:|---:|---:|
+| 12G (Rx20, LZMA) | 151 | 91 | 151/151 | 151/151 | 0x23ce..0x3555 | 0x356b0 |
+| 11G (Rx10, Tiano) | 49 | 32 | 49/49 | 49/49 | 0x2b6f..0x438a | 0x149238 |
+| **total** | **200** | **123** | **200/200** | **200/200** | **0x23ce..0x438a** | **0x356b0** |
+
+**Golden check**: R720 2.9.0 output SHA-256 is `68e3216906b43221e050a3ddcd7bc2e9e4f4b31a3d7021e62c0331a79d37a3f1` (exact golden; R620/T620 2.9.0 share the same input image and produce the same output); R420 2.9.0 output SHA-256 is `993915dd7682a9b2cfae4bae6a19ce460914e6636d5fa819fc8c5da9627b3d82` (exact golden; R320/R520 2.9.0 share it). The golden FFS offsets are preserved (R720 `0x7c57f0`, R420 `0x7c3610`). Re-running the same `--nvme 4` on the modified raw image reports `ALREADY DONE` and writes a byte-identical image.
+
+**Variant sweep**: on the latest BIOS of each product line (14 unique images, 22 model entries) all four variants `5`, `4`, `small`, and `min` insert and `verify` PASS in every case: 56/56 unique-image variant runs and 88/88 model-variant rows.
 
 ## Safety notes
 

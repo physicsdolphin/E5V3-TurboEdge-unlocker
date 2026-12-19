@@ -8,7 +8,7 @@ name = "dellimg"
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-description = "Dell PowerEdge 13G BIOS image pipeline: extract from the official package, insert NvmExpressDxe variants and driver FFS files, erase the 306F2 microcode and repair the FIT; also packs PE drivers into FFS containers"
+description = "Dell PowerEdge 13G/12G/11G BIOS image pipeline: extract from the official package, insert NvmExpressDxe variants and driver FFS files into 13G outer-FV or 12G/11G EFIL compatibility-layer DXE volumes, erase the 306F2 microcode and repair the FIT on 13G, write optional $RBU .hdr wrappers; also packs PE drivers into FFS containers"
 
 [dependencies]
 # TECF parameter block format (shared with the driver; std build, no deps)

@@ -6,8 +6,9 @@
 
 use std::path::Path;
 
+use crate::efildr::{scan_layout, EfiLdrImage};
 use crate::fw::*;
-use crate::image::{Image, NvmeSet};
+use crate::image::{try_load_input, Image, NvmeSet};
 
 /// MSRs the TurboEdge driver depends on: anything the firmware itself writes
 /// here is worth knowing about before flashing.
@@ -75,8 +76,34 @@ pub struct OuterFileFacts {
     pub size: usize,
 }
 
+pub struct EfiEntryFacts {
+    pub index: usize,
+    pub codec: &'static str,
+    pub content: &'static str,
+    pub src_offset: usize,
+    pub stored_size: usize,
+    pub decoded_len: usize,
+    pub path: String,
+}
+
+pub struct EfiFacts {
+    pub base: usize,
+    pub total: usize,
+    pub module_off: Option<usize>,
+    pub module_file_size: u32,
+    pub module_mem_size: u32,
+    pub codec_hint: Option<u8>,
+    pub entries: Vec<EfiEntryFacts>,
+    pub boot_off: usize,
+    pub boot_sha12: String,
+    pub boot_ok: bool,
+}
+
 pub struct Facts {
     pub sha: String,
+    pub layout: &'static str,
+    pub note: String,
+    pub efil: Option<EfiFacts>,
     pub outer_off: usize,
     pub outer_len: usize,
     pub outer_files: usize,
@@ -145,22 +172,20 @@ fn classify(fv: usize, m: &Module, f: &mut Facts, nvme: Option<&NvmeSet>) {
     }
 }
 
-/// Collect everything `info` and `verify` have to say about one image.
-pub fn gather(img: &[u8], nvme: Option<&NvmeSet>) -> Result<Facts, String> {
-    if img.len() != IMAGE_SIZE {
-        return Err(format!("{} bytes, want a 16 MB image", img.len()));
-    }
-    let image = Image::open(img.to_vec())?;
-    let mut f = Facts {
+fn base_facts(img: &[u8], layout: &'static str) -> Facts {
+    Facts {
         sha: sha256_hex(img),
-        outer_off: image.outer_off,
+        layout,
+        note: String::new(),
+        efil: None,
+        outer_off: 0,
         outer_len: 0,
         outer_files: 0,
         outer_header_ok: false,
         outer_broken: 0,
         outer_plain: Vec::new(),
         outer_free: 0,
-        ap_startup: img[AP_STARTUP_OFF..AP_STARTUP_OFF + 16] == AP_STARTUP_DATA,
+        ap_startup: false,
         vols: Vec::new(),
         microcodes: Vec::new(),
         fit_off: None,
@@ -175,7 +200,109 @@ pub fn gather(img: &[u8], nvme: Option<&NvmeSet>) -> Result<Facts, String> {
         uc_in_vols: Vec::new(),
         turboedge: Vec::new(),
         nvme: Vec::new(),
+    }
+}
+
+fn gather_legacy(img: &[u8]) -> Facts {
+    let mut f = base_facts(img, "legacy");
+    f.note = format!(
+        "no EFI compatibility layer: {} MB legacy BIOS image (no EFIL container / UEFI DXE volume)",
+        img.len() / 0x10_0000
+    );
+    f
+}
+
+fn gather_efildr(img: &[u8], nvme: Option<&NvmeSet>) -> Result<Facts, String> {
+    let efi = EfiLdrImage::open(img.to_vec())?;
+    let mut f = base_facts(img, "efildr");
+    f.outer_off = efi.base();
+    f.outer_len = efi.total();
+    let mut ef = EfiFacts {
+        base: efi.base(),
+        total: efi.total(),
+        module_off: efi.layout.module.as_ref().map(|m| m.off),
+        module_file_size: efi.layout.module.as_ref().map(|m| m.file_size).unwrap_or(0),
+        module_mem_size: efi.layout.module.as_ref().map(|m| m.mem_size).unwrap_or(0),
+        codec_hint: efi.layout.module.as_ref().map(|m| m.codec_hint),
+        entries: Vec::new(),
+        boot_off: efi.boot_off(),
+        boot_sha12: String::new(),
+        boot_ok: false,
     };
+    for entry in &efi.entries {
+        let content = if entry.is_fv {
+            "fv"
+        } else if entry.is_pe {
+            "pe"
+        } else {
+            "other"
+        };
+        ef.entries.push(EfiEntryFacts {
+            index: entry.desc.index,
+            codec: entry.codec.name(),
+            content,
+            src_offset: entry.desc.src_offset,
+            stored_size: entry.desc.stored_size,
+            decoded_len: entry.decoded.len(),
+            path: entry.desc.path.clone(),
+        });
+    }
+    let boot_off = efi.boot_off();
+    ef.boot_sha12 = sha256_hex(&img[boot_off..])[..12].to_string();
+    ef.boot_ok = efi.boot_block_ok();
+    f.efil = Some(ef);
+
+    for (i, v) in efi.vols.iter().enumerate() {
+        let (inner, end) = try_walk_fv(&v.fv).map_err(|e| format!("EFI volume {}: {e}", i + 1))?;
+        let stream_off = efi.base() + efi.entries[v.entry_index].desc.src_offset;
+        let mut vf = VolFacts {
+            off: stream_off,
+            size: v.fv.len(),
+            files: inner.len(),
+            drivers: 0,
+            free: v.fv.len().saturating_sub(end),
+            broken: 0,
+            fv_header_ok: fv_header_ok(&v.fv),
+        };
+        for (ioff, isz) in &inner {
+            let g = &v.fv[*ioff..*ioff + *isz];
+            if !ffs_header_ok(&g[..24]) || !ffs_data_ok(g) {
+                vf.broken += 1;
+            }
+            if ffs_type(g) == FFS_TYPE_DRIVER {
+                vf.drivers += 1;
+            }
+        }
+        for m in modules_of_fv(&v.fv, 0) {
+            classify(i + 1, &m, &mut f, nvme);
+        }
+        f.vols.push(vf);
+    }
+    Ok(f)
+}
+
+/// Collect everything `info` and `verify` have to say about one image.
+pub fn gather(img: &[u8], nvme: Option<&NvmeSet>) -> Result<Facts, String> {
+    if scan_layout(img).is_some() {
+        return gather_efildr(img, nvme);
+    }
+    if img.len() == IMAGE_SIZE {
+        return gather_gen13(img, nvme);
+    }
+    if img.len() == 0x80_0000 || img.len() == 0x40_0000 {
+        return Ok(gather_legacy(img));
+    }
+    Err(format!(
+        "{} bytes: not a 4/8/16 MB Dell BIOS image (no EFIL container, no 13G 16 MB layout)",
+        img.len()
+    ))
+}
+
+fn gather_gen13(img: &[u8], nvme: Option<&NvmeSet>) -> Result<Facts, String> {
+    let image = Image::open(img.to_vec())?;
+    let mut f = base_facts(img, "13g");
+    f.outer_off = image.outer_off;
+    f.ap_startup = img[AP_STARTUP_OFF..AP_STARTUP_OFF + 16] == AP_STARTUP_DATA;
     let outer = &img[image.outer_off..];
     f.outer_len = fv_length(outer);
     f.outer_header_ok = fv_header_ok(outer);
@@ -288,7 +415,78 @@ fn params_text(params: &Result<ParamBlock, String>) -> String {
     }
 }
 
+fn info_efildr_human(path: &Path, source: &str, f: &Facts) {
+    println!("{}", "=".repeat(78));
+    println!("{}", path.display());
+    println!("source: {source}");
+    println!("image sha256 {}", f.sha);
+    let Some(ef) = &f.efil else { return; };
+    println!(
+        "layout: EFIL compatibility layer @{:#x} ({:#x} bytes), {} entry/entries",
+        ef.base,
+        ef.total,
+        ef.entries.len()
+    );
+    if let Some(off) = ef.module_off {
+        println!(
+            "Efildr64 module @{off:#x}: file {:#x}, mem {:#x}{}",
+            ef.module_file_size,
+            ef.module_mem_size,
+            ef.codec_hint.map(|c| format!(", codec hint {c}")).unwrap_or_default()
+        );
+    }
+    for e in &ef.entries {
+        println!(
+            "  EFIL entry {}: {}/{} stream @EFIL+{:#x} ({:#x} bytes) -> {:#x} bytes, path {}",
+            e.index, e.codec, e.content, e.src_offset, e.stored_size, e.decoded_len, e.path
+        );
+    }
+    for (i, v) in f.vols.iter().enumerate() {
+        println!(
+            "  EFI volume {} @stream {:#x}: inner {:#x} bytes, {} files ({} DXE drivers), free {:#x}, {} broken, header {}",
+            i + 1,
+            v.off,
+            v.size,
+            v.files,
+            v.drivers,
+            v.free,
+            v.broken,
+            onoff(v.fv_header_ok)
+        );
+    }
+    println!(
+        "boot block @{:#x} (0x20000 bytes, sha256[..12] {}): {}",
+        ef.boot_off,
+        ef.boot_sha12,
+        onoff(ef.boot_ok)
+    );
+    for (fv, off, what) in &f.nvme {
+        println!("NvmExpressDxe in EFI volume {fv} @ {off:#x}: {what}");
+    }
+    if !f.turboedge.is_empty() {
+        println!("TurboEdge DXE: {} found", f.turboedge.len());
+        for te in &f.turboedge {
+            println!("  EFI volume {} @ {:#x} (FFS sha256[..12] {}):", te.fv, te.off, te.sha12);
+            for line in params_text(&te.params).lines() {
+                println!("    {line}");
+            }
+        }
+    }
+}
+
 pub fn info_human(path: &Path, source: &str, f: &Facts) {
+    if f.layout == "efildr" {
+        info_efildr_human(path, source, f);
+        return;
+    }
+    if f.layout == "legacy" {
+        println!("{}", "=".repeat(78));
+        println!("{}", path.display());
+        println!("source: {source}");
+        println!("image sha256 {}", f.sha);
+        println!("layout: {}", f.note);
+        return;
+    }
     println!("{}", "=".repeat(78));
     println!("{}", path.display());
     println!("source: {source}");
@@ -369,7 +567,7 @@ pub fn info_human(path: &Path, source: &str, f: &Facts) {
     }
 }
 
-pub const INFO_TSV_HEADER: &str = "file\tsha16\touter_fv\tvols(size/files/drivers/free)\tap_startup\tmicrocodes(cpu:rev@off)\tfit_off\tfit_entries\tfit_306f2\tfit_checksum\tmp_users\tcpu_modules(fv:name:sha12:msrs)\tmsr_modules(fv:name:wr:rd)\tuc_in_vols\tturboedge(fv:off:sha12)\tnvme\touter_free\touter_plain(off:name:kind:size)";
+pub const INFO_TSV_HEADER: &str = "file\tsha16\touter_fv\tvols(size/files/drivers/free)\tap_startup\tmicrocodes(cpu:rev@off)\tfit_off\tfit_entries\tfit_306f2\tfit_checksum\tmp_users\tcpu_modules(fv:name:sha12:msrs)\tmsr_modules(fv:name:wr:rd)\tuc_in_vols\tturboedge(fv:off:sha12)\tnvme\touter_free\touter_plain(off:name:kind:size)\tlayout\tefil\tdxemain\tboot";
 
 /// One tab-separated line per image (header: [`INFO_TSV_HEADER`]).
 pub fn info_tsv(path: &Path, f: &Facts) -> String {
@@ -384,6 +582,50 @@ pub fn info_tsv(path: &Path, f: &Facts) -> String {
     let te: Vec<String> = f.turboedge.iter().map(|t| format!("{}:{:x}:{}", t.fv, t.off, t.sha12)).collect();
     let nvme: Vec<String> = f.nvme.iter().map(|(fv, o, w)| format!("{fv}:{o:x}:{w}")).collect();
     let plain: Vec<String> = f.outer_plain.iter().map(|p| format!("{:x}:{}:{}:{}", p.off, p.name.replace(' ', "_"), p.kind.replace(' ', "_"), p.size)).collect();
+    let efil_col = f
+        .efil
+        .as_ref()
+        .map(|ef| {
+            let entries: Vec<String> = ef
+                .entries
+                .iter()
+                .map(|e| format!("{}:{}/{}:{:x}->{:x}", e.index, e.codec, e.content, e.stored_size, e.decoded_len))
+                .collect();
+            format!(
+                "base={:#x};total={:#x};module={};file={:#x};mem={:#x};hint={};n={};entries={}",
+                ef.base,
+                ef.total,
+                ef.module_off.map(|o| format!("{o:#x}")).unwrap_or_default(),
+                ef.module_file_size,
+                ef.module_mem_size,
+                ef.codec_hint.map(|c| c.to_string()).unwrap_or_default(),
+                ef.entries.len(),
+                entries.join(",")
+            )
+        })
+        .unwrap_or_default();
+    let dxemain_col = f
+        .efil
+        .as_ref()
+        .and_then(|_| f.vols.first())
+        .map(|v| {
+            format!(
+                "off={:#x};size={:#x};files={};drivers={};free={:#x};broken={};hdr={}",
+                v.off,
+                v.size,
+                v.files,
+                v.drivers,
+                v.free,
+                v.broken,
+                if v.fv_header_ok { 1 } else { 0 }
+            )
+        })
+        .unwrap_or_default();
+    let boot_col = f
+        .efil
+        .as_ref()
+        .map(|ef| format!("off={:#x};sha12={};ok={}", ef.boot_off, ef.boot_sha12, if ef.boot_ok { 1 } else { 0 }))
+        .unwrap_or_default();
     [
         path.display().to_string(),
         f.sha[..16].to_string(),
@@ -403,6 +645,10 @@ pub fn info_tsv(path: &Path, f: &Facts) -> String {
         nvme.join(","),
         format!("{:#x}", f.outer_free),
         plain.join(","),
+        f.layout.to_string(),
+        efil_col,
+        dxemain_col,
+        boot_col,
     ]
     .join("\t")
 }
@@ -411,20 +657,138 @@ pub fn info_tsv(path: &Path, f: &Facts) -> String {
 // verify
 // ---------------------------------------------------------------------------
 
+fn verify_efildr(path: &Path, b: &[u8], nvme: Option<&NvmeSet>) -> bool {
+    let efi = match EfiLdrImage::open(b.to_vec()) {
+        Ok(e) => e,
+        Err(e) => {
+            println!("cannot parse EFIL compatibility layer: {e}");
+            println!("RESULT: FAIL [unparseable]");
+            return false;
+        }
+    };
+    let f = match gather(b, nvme) {
+        Ok(f) => f,
+        Err(e) => {
+            println!("{e}");
+            println!("RESULT: FAIL [unparseable]");
+            return false;
+        }
+    };
+    let ef = f.efil.as_ref().expect("efildr facts");
+    println!(
+        "EFIL compatibility layer @{:#x} ({:#x} bytes): {} entries, {} embedded DXE volume(s)",
+        ef.base,
+        ef.total,
+        ef.entries.len(),
+        f.vols.len()
+    );
+    if let Some(off) = ef.module_off {
+        println!(
+            "Efildr64 module @{off:#x}: file {:#x}, mem {:#x}",
+            ef.module_file_size, ef.module_mem_size
+        );
+    }
+    for e in &ef.entries {
+        println!(
+            "  EFIL entry {}: {}/{} stream @EFIL+{:#x} ({:#x} bytes) -> {:#x} bytes",
+            e.index, e.codec, e.content, e.src_offset, e.stored_size, e.decoded_len
+        );
+    }
+    let mut bad: Vec<String> = Vec::new();
+    if let Some(off) = ef.module_off {
+        if ef.module_file_size as usize != ef.total || ef.module_mem_size as usize != ef.total {
+            bad.push(format!(
+                "Efildr64 module size fields @{off:#x} ({:#x}/{:x}) do not match EFIL total {:#x}",
+                ef.module_file_size, ef.module_mem_size, ef.total
+            ));
+        }
+    }
+    for (i, v) in f.vols.iter().enumerate() {
+        println!(
+            "  EFI volume {} @stream {:#x}: {:#x} bytes, {} files, {} DXE drivers, {} broken, free {:#x}, header {}",
+            i + 1,
+            v.off,
+            v.size,
+            v.files,
+            v.drivers,
+            v.broken,
+            v.free,
+            onoff(v.fv_header_ok)
+        );
+        if !v.fv_header_ok {
+            bad.push(format!("EFI volume {}: header checksum", i + 1));
+        }
+        if v.broken > 0 {
+            bad.push(format!("EFI volume {}: {} FFS file(s) fail their checksum(s)", i + 1, v.broken));
+        }
+    }
+    println!(
+        "boot block @{:#x} (0x20000 bytes, sha256[..12] {}): {}",
+        ef.boot_off,
+        ef.boot_sha12,
+        onoff(ef.boot_ok)
+    );
+    if !ef.boot_ok {
+        bad.push("boot block is erased or overlaps the EFIL layer".into());
+    }
+    for (fv, off, what) in &f.nvme {
+        println!("NvmExpressDxe in EFI volume {fv} @ {off:#x} ({what})");
+    }
+    if f.nvme.len() > 1 {
+        bad.push(format!("{} NvmExpressDxe drivers (must never be more than one)", f.nvme.len()));
+    }
+    if f.turboedge.len() > 1 {
+        bad.push(format!("{} TurboEdge DXE drivers (must never be more than one)", f.turboedge.len()));
+    }
+    // Re-check that every descriptor still decodes to its declared payload.
+    for e in &efi.entries {
+        let stored = &b[efi.base() + e.desc.src_offset..efi.base() + e.desc.src_offset + e.desc.stored_size];
+        let ok = match e.codec {
+            crate::efildr::Codec::Raw => stored == e.decoded.as_slice(),
+            crate::efildr::Codec::Lzma => lzma_decompress(stored).map(|d| d == e.decoded).unwrap_or(false),
+            crate::efildr::Codec::Tiano => crate::tiano::decompress(stored).map(|d| d == e.decoded).unwrap_or(false),
+        };
+        if !ok {
+            bad.push(format!("EFIL entry {}: descriptor decode mismatch", e.desc.index));
+        }
+    }
+    println!("sha256 {}", f.sha);
+    let _ = path;
+    if bad.is_empty() {
+        println!("RESULT: PASS");
+        true
+    } else {
+        println!("RESULT: FAIL [{}]", bad.join("; "));
+        false
+    }
+}
+
 /// Re-parse an image from disk and PASS/FAIL it.
 pub fn verify_one(path: &Path, nvme: Option<&NvmeSet>) -> bool {
     println!("{}", "=".repeat(78));
-    let Ok(b) = std::fs::read(path) else {
-        println!("cannot read {}", path.display());
-        println!("RESULT: FAIL [unreadable]");
-        return false;
+    let loaded = match try_load_input(path) {
+        Ok(l) => l,
+        Err(e) => {
+            println!("{e}");
+            println!("RESULT: FAIL [unreadable]");
+            return false;
+        }
     };
+    let b = &loaded.img;
     println!("{} ({} bytes)", path.display(), b.len());
+    if scan_layout(b).is_some() {
+        return verify_efildr(path, b, nvme);
+    }
     if b.len() != IMAGE_SIZE {
-        println!("RESULT: FAIL [not a 16 MB image]");
+        if b.len() == 0x80_0000 || b.len() == 0x40_0000 {
+            println!("no EFI compatibility layer: {} MB legacy BIOS image has no EFIL/DXE volume", b.len() / 0x10_0000);
+            println!("RESULT: FAIL [unsupported: legacy BIOS without EFI compatibility layer]");
+        } else {
+            println!("RESULT: FAIL [not a 16 MB 13G image and no EFIL compatibility layer]");
+        }
         return false;
     }
-    let f = match gather(&b, nvme) {
+    let f = match gather(b, nvme) {
         Ok(f) => f,
         Err(e) => {
             println!("{e}");
