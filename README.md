@@ -104,7 +104,7 @@ $d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...       # �
 
 ## 致谢
 
-* **ser8989 (Sergey Bakaev)** —— 原始 S3TurboHack/DXETurboHack/RAWTurboHack 驱动与 S3TurboTool v1.53。没有他的工作就没有本项目；其闭源二进制的行为为互操作目的做了逆向并文档化，此处不分发任何原始代码或二进制。该工具经社区渠道流传（Koshak1013 的 HuananzhiX99_BIOS_mods、miyconst 的 Turbo Boost Unlock 工具包、Telegram 群组），原始发布帖已无法直接链接。
+* **ser8989 (Sergey Bakaev)** —— 原始 S3TurboHack/DXETurboHack/RAWTurboHack 驱动与 S3TurboTool v1.53，原始发布与支持帖在 [4PDA 论坛](https://4pda.to/forum/index.php?showtopic=1015953)（俄语，2021 年 2 月开帖，作者本人答疑），另有 [Pikabu 公告](https://pikabu.ru/story/s3turbotool_programma_dlya_anloka_i_andervoltinga_protsessorov_xeon_e5_v3_obnovlenie_2_8034402)（2021-02-21）。没有他的工作就没有本项目；其闭源二进制的行为为互操作目的做了逆向并文档化，此处不分发任何原始代码或二进制。工具此后经 Koshak1013 的 HuananzhiX99_BIOS_mods、miyconst 的 Turbo Boost Unlock 工具包、Telegram 群组等社区渠道流传。
 * [`freecableguy/v3x4`](https://github.com/freecableguy/v3x4)（GPL-3.0）—— 独立的开源 Haswell-EP 实现；参考过其对同一组 OC mailbox 命令的公开文档（仅文档，无代码）。
 * **社区讨论与指南**（X99 解锁的典型帖子）：
   * WinRaid：[Haswell-E/EP Xeon CPUID:306F2 Turbo Unlock](https://winraid.level1techs.com/t/guide-haswell-e-ep-xeon-cpuid-306f2-turbo-unlock/32696)（v3x4 配套指南）、[Overclock BIOS mods for Chinese X99 MBs](https://winraid.level1techs.com/t/guide-overclock-bios-mods-for-chinese-x99-mbs/104683)（S3TurboTool 步骤指南）

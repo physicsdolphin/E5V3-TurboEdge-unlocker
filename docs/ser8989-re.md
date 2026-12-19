@@ -226,6 +226,6 @@ The DXE dual-socket driver is a strict superset (its CPU2 payload is gated by pr
 
 ## 10. Credits
 
-* **ser8989 (Sergey Bakaev)** — original S3TurboHack/DXETurboHack/RAWTurboHack driver and S3TurboTool v1.53. This document describes how the closed-source binary behaves; no original code or binaries are distributed in this repo.
+* **ser8989 (Sergey Bakaev)** — original S3TurboHack/DXETurboHack/RAWTurboHack driver and S3TurboTool v1.53, released and supported on the [4PDA forum](https://4pda.to/forum/index.php?showtopic=1015953) (Russian, February 2021). This document describes how the closed-source binary behaves; no original code or binaries are distributed in this repo.
 * [`freecableguy/v3x4`](https://github.com/freecableguy/v3x4) (GPL-3.0) — independent open-source Haswell-EP implementation whose public documentation of the same OC mailbox commands corroborates this analysis (consulted for documentation only).
 * Dell PowerEdge hardware validation: R630/R730 (shared KM6P8 image, one machine) dual E5-2643v3 @ BIOS 2.19.0 — the same machine later ran this project's Rust driver.
