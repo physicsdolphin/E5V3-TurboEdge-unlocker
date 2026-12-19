@@ -17,7 +17,7 @@ A clean-room, fully source-owned Rust successor to the closed-source `ser8989` D
 | `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, and the `TECF` parameter block format — 20 unit tests aligned to hardware-validated builds. Linked into both front-ends; not deployed on its own |
 | `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Dual-socket, **no ConOut by design**, MP-Services-only DEPEX; its configuration is a checked parameter block read back at boot |
 | `src/turboedge-efi` | UEFI Shell application: runtime tuning and per-socket diagnostics from a USB stick |
-| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official package (Windows or Linux), extract, insert drivers, erase the 306F2 microcode, repair the FIT, pack FFS, report, verify, `bake`/`tune` — 14 unit tests |
+| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official package (Windows or Linux), extract, insert drivers, erase the 306F2 microcode, repair the FIT, pack FFS, report, verify, `bake`/`tune` — 15 unit tests |
 | `tools/nvmexpressdxe` | `NvmExpressDxe` driver variants selectable through `dellimg --nvme` |
 
 ## How it works
@@ -27,7 +27,7 @@ Haswell-EP ships with an on-die base microcode ROM; the BIOS also loads a patch 
 ## Quick start
 
 ```bash
-# host-side unit tests: 20 in turboedge-core, 14 in dellimg
+# host-side unit tests: 20 in turboedge-core, 15 in dellimg
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -76,7 +76,7 @@ $d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 vccin 1850 un
 |---|---|
 | `core`, `cache`, `sa` `<mV>` | FIVR voltage offsets, −1000…1000 (0 = leave alone) |
 | `vccin` `<mV\|none>` | fixed VCCIN, 1000…2500 |
-| `svid` `on\|off` | the SVID-telemetry "FIVR bug" bit that rides on the VCCIN command (needs a VCCIN) |
+| `svid` `on\|off` | the SVID-telemetry "FIVR bug" bit that rides on the VCCIN command; `svid on` gives a socket without a VCCIN the validated 1800 mV unless its `vccin` is named |
 | `uncore` `<min> <max>\|none` | uncore ratio window, 10…33 (MSR 0x620) |
 | `cpu2` `same\|off\|custom` | second socket: same as the first / untouched / its own values |
 | `core2`, `cache2`, `sa2`, `vccin2`, `uncore2` | the second socket's own values (implies `cpu2 custom`) |

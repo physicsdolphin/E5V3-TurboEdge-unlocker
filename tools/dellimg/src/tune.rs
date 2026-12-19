@@ -13,10 +13,14 @@ use turboedge_core::{BeepTone, Config, CpuConfig};
 use crate::fw::*;
 use turboedge_core::params::PARAM_SIZE;
 
+/// The VCCIN of the validated preset, assumed by `svid on`.
+const DEFAULT_VCCIN_MV: u16 = 1800;
+
 pub const PARAMS_HELP: &str = "parameters (the words of the Shell application; a knob without a 2 goes to both sockets):
   core|cache|sa <mV>     core2|cache2|sa2 <mV>     voltage offsets, -1000..1000 (0 = leave alone)
   vccin <mV|none>       vccin2 <mV|none>          fixed VCCIN, 1000..2500 mV
-  svid on|off                                     SVID-telemetry \"FIVR bug\" bit (needs a VCCIN)
+  svid on|off                                     SVID-telemetry \"FIVR bug\" bit; rides on a VCCIN,
+                                                 so a socket left without one gets 1800 mV
   uncore <min> <max>    uncore2 <min> <max>       uncore ratio window, 10..33; or uncore none
   cpu2 same|off|custom                            second socket: same as the first / untouched / its own
   turbo on|off   lock on|off   beep off|low|med|high";
@@ -138,6 +142,8 @@ impl Tune {
             }
         };
         let (mut own, mut cpu2_given) = (false, false);
+        let mut vccin_given = [false; 2];
+        let mut svid_given = false;
         let mut i = 0;
         while i < toks.len() {
             let t = toks[i].as_str();
@@ -152,7 +158,10 @@ impl Tune {
                     "core" => c.core_mv = num("core", take(toks, &mut i, "core")?)?,
                     "cache" => c.cache_mv = num("cache", take(toks, &mut i, "cache")?)?,
                     "sa" => c.sa_mv = num("sa", take(toks, &mut i, "sa")?)?,
-                    "vccin" => c.vccin_mv = vccin("vccin", take(toks, &mut i, "vccin")?)?,
+                    "vccin" => {
+                        vccin_given[s] = true;
+                        c.vccin_mv = vccin("vccin", take(toks, &mut i, "vccin")?)?;
+                    }
                     _ => {
                         let min = take(toks, &mut i, "uncore min")?;
                         c.uncore = if min == "none" {
@@ -169,7 +178,10 @@ impl Tune {
                 }
             } else {
                 match t {
-                    "svid" => self.svid = switch("svid", take(toks, &mut i, "svid")?)?,
+                    "svid" => {
+                        svid_given = true;
+                        self.svid = switch("svid", take(toks, &mut i, "svid")?)?;
+                    }
                     "turbo" => self.turbo_unlock = switch("turbo", take(toks, &mut i, "turbo")?)?,
                     "lock" => self.oc_lock = switch("lock", take(toks, &mut i, "lock")?)?,
                     "beep" => {
@@ -200,6 +212,15 @@ impl Tune {
         // `cpu2 same|off|custom` was said explicitly.
         if own && self.second == Second::Follow && !cpu2_given {
             self.second = Second::Own;
+        }
+        // `svid on` rides on a VCCIN: a socket left without one gets the
+        // validated 1800 mV, unless its VCCIN was named explicitly.
+        if svid_given && self.svid {
+            for (s, c) in self.cpu.iter_mut().enumerate() {
+                if c.vccin_mv.is_none() && !vccin_given[s] && (s == 0 || self.second != Second::Off) {
+                    c.vccin_mv = Some(DEFAULT_VCCIN_MV);
+                }
+            }
         }
         match self.second {
             Second::Follow => self.cpu[1] = self.cpu[0],
@@ -430,6 +451,22 @@ mod tests {
         // `cpu2 same` after a `*2` knob is the last word
         let b = tuned(&base, "core2 -40 cpu2 same");
         assert_eq!(b.flags & flags::CPU2_SAME, flags::CPU2_SAME);
+    }
+
+    #[test]
+    fn svid_on_gives_a_vccinless_socket_the_default_vccin() {
+        let base = tuned(&Tune::build_defaults().block().unwrap(), "vccin none vccin2 none");
+        assert_eq!((base.cpu1.vccin_mv, base.flags & flags::SVID_DISABLE), (0, 0));
+        let b = tuned(&base, "svid on");
+        assert_eq!((b.cpu1.vccin_mv, b.cpu2.vccin_mv, b.flags & flags::SVID_DISABLE), (1800, 1800, flags::SVID_DISABLE));
+        // an explicitly named VCCIN is the user's
+        let b = tuned(&base, "svid on vccin 1850 vccin2 none");
+        assert_eq!((b.cpu1.vccin_mv, b.cpu2.vccin_mv), (1850, 0));
+        let b = tuned(&base, "cpu2 off svid on");
+        assert_eq!((b.cpu1.vccin_mv, b.cpu2.is_identity()), (1800, true));
+        // and the word alone was not there: nothing changes
+        let b = tuned(&base, "core -40");
+        assert_eq!((b.cpu1.vccin_mv, b.flags & flags::SVID_DISABLE), (0, 0));
     }
 
     #[test]
