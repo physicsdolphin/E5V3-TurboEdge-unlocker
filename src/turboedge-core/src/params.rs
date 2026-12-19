@@ -9,28 +9,29 @@
 //! Version 1 blocks belonged to drivers that compiled the values into code
 //! and carried the block for information only; the driver refuses them.
 //!
-//! Layout (little-endian, 56 bytes, no padding):
+//! Layout (little-endian, 96 bytes, no padding):
 //!
 //! ```text
 //! 0x00  magic    "TECF"
-//! 0x04  version  u16 = 4
-//! 0x06  size     u16 = 56
+//! 0x04  version  u16 = 5
+//! 0x06  size     u16 = 96
 //! 0x08  flags    u32  bit0 turbo unlock, bit1 OC lock, bit2 CPU2 = CPU1,
 //!                    bit3 SVID/FIVR-bug disable for CPU1, bit4 for CPU2
 //!                    (each rides on that socket's VCCIN command)
 //! 0x0C  beep     u16  PIT divisor of the completion beep, 0 = silent
 //! 0x0E  checksum u16  sum of every byte of the block with this field zero
-//! 0x10  cpu1     CpuParams (20 bytes: offsets, VCCIN, uncore window,
-//! 0x24  cpu2              requested core / ring ratio (0 = the fused
-//! ```                   maximum read from the mailbox), 2 reserved bytes)
+//! 0x10  cpu1     CpuParams (40 bytes: offsets, VCCIN, uncore window,
+//! 0x38  cpu2              requested core / ring ratio (0 = the fused
+//! ```                   maximum), the 18 per-core-count turbo bins
+//!                        (0 = the core / ring default), 2 reserved bytes)
 
 use core::fmt;
 
-use crate::{BeepTone, Config, ConfigError, CpuConfig};
+use crate::{BeepTone, Config, ConfigError, CpuConfig, TURBO_BINS};
 
 pub const PARAM_MAGIC: [u8; 4] = *b"TECF";
-pub const PARAM_VERSION: u16 = 4;
-pub const PARAM_SIZE: usize = 56;
+pub const PARAM_VERSION: u16 = 5;
+pub const PARAM_SIZE: usize = 96;
 
 pub mod flags {
     pub const TURBO_UNLOCK: u32 = 1 << 0;
@@ -59,6 +60,9 @@ pub struct CpuParams {
     pub core_ratio: u8,
     /// Ring ratio request byte of cmd 0x211, 0 = fused maximum.
     pub ring_ratio: u8,
+    /// Per-active-core-count turbo ratio bins (bin 0 = 1C ... bin 17 = 18C);
+    /// 0 = the socket's core / ring default. See `CpuConfig::bins`.
+    pub bins: [u8; TURBO_BINS],
     /// Keeps `repr(C)` free of implicit padding (the struct aligns at 4).
     pub reserved: [u8; 2],
 }
@@ -79,7 +83,7 @@ pub struct ParamBlock {
 }
 
 // The byte layout above is part of the on-image format: no padding allowed.
-const _: () = assert!(core::mem::size_of::<CpuParams>() == 20);
+const _: () = assert!(core::mem::size_of::<CpuParams>() == 40);
 const _: () = assert!(core::mem::size_of::<ParamBlock>() == PARAM_SIZE);
 
 const fn sum32(s: u32, v: u32) -> u32 {
@@ -95,7 +99,28 @@ const fn sum_cpu(s: u32, c: &CpuParams) -> u32 {
     let s = sum32(s, c.cache_mv as u32);
     let s = sum32(s, c.sa_mv as u32);
     let s = sum16(s, c.vccin_mv);
-    s + c.uncore_min as u32 + c.uncore_max as u32 + c.core_ratio as u32 + c.ring_ratio as u32
+    let s = s + c.uncore_min as u32 + c.uncore_max as u32 + c.core_ratio as u32 + c.ring_ratio as u32;
+    let mut acc = s;
+    let mut i = 0;
+    loop {
+        if i == TURBO_BINS {
+            break;
+        }
+        acc += c.bins[i] as u32;
+        i += 1;
+    }
+    acc
+}
+
+const fn bins_are_zero(b: &[u8; TURBO_BINS]) -> bool {
+    let mut i = 0;
+    while i < TURBO_BINS {
+        if b[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 const fn sum_magic(s: u32, m: &[u8; 4]) -> u32 {
@@ -163,10 +188,31 @@ fn write_cpu(f: &mut fmt::Formatter<'_>, p: &CpuParams, svid: bool) -> fmt::Resu
         write!(f, "; ratio {} fixed", p.core_ratio)?;
     }
     if p.ring_ratio != 0 {
-        write!(f, "; ring {} fixed", p.ring_ratio)
-    } else if p.core_ratio != 0 {
-        write!(f, "")
+        write!(f, "; ring {} fixed", p.ring_ratio)?;
+    }
+    if bins_are_zero(&p.bins) {
+        Ok(())
     } else {
+        // compress the 18 lanes into change points: "36 x1, 35 x1, 34 x2, 32 x14"
+        write!(f, "; per-bin turbo ratios ")?;
+        let mut first = true;
+        let mut i = 0;
+        while i < TURBO_BINS {
+            let mut j = i;
+            while j < TURBO_BINS && p.bins[j] == p.bins[i] {
+                j += 1;
+            }
+            if !first {
+                write!(f, ", ")?;
+            }
+            first = false;
+            if j - i == 1 {
+                write!(f, "{}c {}", i + 1, p.bins[i])?;
+            } else {
+                write!(f, "{}..{}c {}", i + 1, j, p.bins[i])?;
+            }
+            i = j;
+        }
         Ok(())
     }
 }
@@ -181,6 +227,7 @@ impl CpuParams {
             && self.uncore_max == 0
             && self.core_ratio == 0
             && self.ring_ratio == 0
+            && bins_are_zero(&self.bins)
     }
 
     /// The SVID flag is not part of the per-socket record: it is one knob for
@@ -210,6 +257,10 @@ impl CpuParams {
                 Some(r) => r,
                 None => 0,
             },
+            bins: match c.bins {
+                Some(t) => t,
+                None => [0; TURBO_BINS],
+            },
             reserved: [0; 2],
         }
     }
@@ -232,6 +283,7 @@ impl CpuParams {
                 0 => None,
                 r => Some(r),
             },
+            bins: if bins_are_zero(&self.bins) { None } else { Some(self.bins) },
             uncore: match (self.uncore_min, self.uncore_max) {
                 (0, 0) => None,
                 (min, max) => Some((min, max)),
@@ -320,6 +372,11 @@ impl ParamBlock {
             uncore_max: bytes[o + 15],
             core_ratio: bytes[o + 16],
             ring_ratio: bytes[o + 17],
+            bins: {
+                let mut bins = [0u8; TURBO_BINS];
+                bins.copy_from_slice(&bytes[o + 18..o + 18 + TURBO_BINS]);
+                bins
+            },
             reserved: [0; 2],
         };
         let b = ParamBlock {
@@ -330,7 +387,7 @@ impl ParamBlock {
             beep_divisor: rd16(12),
             checksum: rd16(14),
             cpu1: cpu(16),
-            cpu2: cpu(36),
+            cpu2: cpu(56),
         };
         if !magic_eq(&b.magic, &PARAM_MAGIC) {
             return Err(ParamError::BadMagic(b.magic));
@@ -476,6 +533,21 @@ impl fmt::Display for Knobs<'_> {
         } else {
             write!(f, "none")?;
         }
+        write!(f, " TURBOEDGE_BINS=")?;
+        if bins_are_zero(&c1.bins) {
+            write!(f, "none")?;
+        } else {
+            let mut first = true;
+            let mut i = 0;
+            while i < TURBO_BINS {
+                if !first {
+                    write!(f, ",")?;
+                }
+                first = false;
+                write!(f, "{}", c1.bins[i])?;
+                i += 1;
+            }
+        }
         let beep = match b.beep_divisor {
             1000 => "med",
             other => beep_name(other),
@@ -522,6 +594,21 @@ impl fmt::Display for Knobs<'_> {
             } else {
                 write!(f, "none")?;
             }
+            write!(f, " TURBOEDGE_CPU2_BINS=")?;
+            if bins_are_zero(&cpu2.bins) {
+                write!(f, "none")?;
+            } else {
+                let mut first = true;
+                let mut i = 0;
+                while i < TURBO_BINS {
+                    if !first {
+                        write!(f, ",")?;
+                    }
+                    first = false;
+                    write!(f, "{}", cpu2.bins[i])?;
+                    i += 1;
+                }
+            }
         }
         write!(
             f,
@@ -545,6 +632,7 @@ mod tests {
     const R630_CPU: CpuConfig = CpuConfig {
         core_ratio: None,
         ring_ratio: None,
+        bins: None,
         core_mv: -25,
         cache_mv: 0,
         sa_mv: 0,
@@ -586,6 +674,7 @@ mod tests {
                 uncore: Some((12, 33)),
                 core_ratio: None,
                 ring_ratio: None,
+                bins: None,
             },
             cpu2: CpuConfig::IDENTITY,
             turbo_unlock: false,
@@ -619,12 +708,14 @@ mod tests {
     fn layout_is_the_documented_one() {
         let raw = bytes_of(&ParamBlock::encode(&R630));
         assert_eq!(&raw[..4], b"TECF");
-        assert_eq!(&raw[4..8], &[4, 0, 56, 0]);
+        assert_eq!(&raw[4..8], &[5, 0, 96, 0]);
         assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()), 0b1_1111);
         // cpu1.core_mv = -25 at 0x10, cpu2.core_mv at 0x24 (two's complement)
         assert_eq!(&raw[0x10..0x14], &(-25i32).to_le_bytes());
-        assert_eq!(&raw[0x24..0x28], &(-25i32).to_le_bytes());
+        assert_eq!(&raw[0x38..0x3C], &(-25i32).to_le_bytes()); // cpu2.core_mv
         assert_eq!(&raw[0x20..0x22], &[0, 0]); // cpu1 ratio bytes: fused maximum
+        assert!(raw[0x22..0x34].iter().all(|&b| b == 0)); // cpu1 bins: defaults only
+        assert_eq!(raw[0x34..0x36], [0, 0]); // reserved
         // VCCIN 1800 = 0x0708 at 0x1C
         assert_eq!(&raw[0x1C..0x1E], &1800u16.to_le_bytes());
         // the checksum equals the plain byte sum with the field itself zeroed
@@ -650,7 +741,7 @@ mod tests {
         assert_eq!(
             format!("{}", b.knobs()),
             "TURBOEDGE_CORE_MV=-25 TURBOEDGE_CACHE_MV=0 TURBOEDGE_SA_MV=0 TURBOEDGE_VCCIN_MV=1800 \
-             TURBOEDGE_SVID=on TURBOEDGE_SVID2=all TURBOEDGE_UNCORE_MIN=none TURBOEDGE_UNCORE_MAX=none TURBOEDGE_RATIO=none TURBOEDGE_RING=none TURBOEDGE_CPU2=same \
+             TURBOEDGE_SVID=on TURBOEDGE_SVID2=all TURBOEDGE_UNCORE_MIN=none TURBOEDGE_UNCORE_MAX=none TURBOEDGE_RATIO=none TURBOEDGE_RING=none TURBOEDGE_BINS=none TURBOEDGE_CPU2=same \
              TURBOEDGE_TURBO=on TURBOEDGE_OC_LOCK=on TURBOEDGE_BEEP=off"
         );
         let mut other = b;
@@ -673,7 +764,7 @@ mod tests {
     #[test]
     fn second_socket_on_its_own() {
         let mut cfg = R630;
-        cfg.cpu2 = CpuConfig { core_mv: -40, cache_mv: -10, sa_mv: 0, vccin_mv: None, svid_disable: false, uncore: Some((12, 30)), core_ratio: None, ring_ratio: None };
+        cfg.cpu2 = CpuConfig { core_mv: -40, cache_mv: -10, sa_mv: 0, vccin_mv: None, svid_disable: false, uncore: Some((12, 30)), core_ratio: None, ring_ratio: None, bins: None };
         let b = ParamBlock::encode(&cfg);
         assert!(b.is_valid());
         assert_eq!(b.flags & flags::CPU2_SAME, 0);
@@ -710,6 +801,33 @@ mod tests {
         same.flags |= flags::SVID_DISABLE_CPU2;
         same.checksum = same.checksum_value();
         assert!(ParamBlock::decode(&bytes_of(&same)).unwrap().to_config().cpu2.svid_disable);
+    }
+
+    #[test]
+    fn per_bin_ratios_round_trip() {
+        let mut cfg = R630;
+        let mut t = [0u8; TURBO_BINS];
+        t[0] = 36; // 1C
+        t[1] = 35; // 2C
+        t[2] = 34;
+        t[7] = 32; // 8C
+        t[17] = 30; // 18C
+        cfg.cpu1.bins = Some(t);
+        cfg.cpu2.bins = Some(t);
+        let b = ParamBlock::encode(&cfg);
+        assert!(b.is_valid());
+        let back = ParamBlock::decode(&bytes_of(&b)).unwrap().to_config();
+        assert_eq!((back.cpu1.bins, back.cpu2.bins), (Some(t), Some(t)));
+        // untouched bins stay 0 = default
+        assert_eq!(b.cpu1.bins[3..7], [0, 0, 0, 0]);
+        assert!(format!("{b}").contains("; per-bin turbo ratios"));
+        assert!(format!("{}", b.knobs()).contains("TURBOEDGE_BINS=36,35,34,0,0,0,0,32"));
+        // all-zero bins encode as None
+        cfg.cpu1.bins = Some([0; TURBO_BINS]);
+        cfg.cpu2.bins = Some([0; TURBO_BINS]);
+        assert_eq!(ParamBlock::encode(&cfg).cpu1.bins, [0; TURBO_BINS]);
+        let back = ParamBlock::encode(&cfg).to_config();
+        assert_eq!((back.cpu1.bins, back.cpu2.bins), (None, None));
     }
 
 }

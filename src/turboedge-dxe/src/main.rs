@@ -91,6 +91,7 @@ const fn cpu1_config() -> CpuConfig {
         },
         core_ratio: parse_opt_u8(env!("TURBOEDGE_RATIO")),
         ring_ratio: parse_opt_u8(env!("TURBOEDGE_RING")),
+        bins: bins_config(env!("TURBOEDGE_BINS")),
     }
 }
 
@@ -126,8 +127,39 @@ const fn cpu2_config(cpu1: CpuConfig) -> CpuConfig {
             },
             core_ratio: parse_opt_u8(env!("TURBOEDGE_CPU2_RATIO")),
             ring_ratio: parse_opt_u8(env!("TURBOEDGE_CPU2_RING")),
+            bins: bins_config(env!("TURBOEDGE_CPU2_BINS")),
         }
     }
+}
+
+/// Parse the comma-separated bin list (trailing bins inherit the last value).
+const fn bins_config(spec: &str) -> Option<[u8; turboedge_core::TURBO_BINS]> {
+    if str_eq(spec, "none") {
+        return None;
+    }
+    let mut t = [0u8; turboedge_core::TURBO_BINS];
+    let b = spec.as_bytes();
+    let mut i = 0; // byte cursor
+    let mut bin = 0; // bin index
+    let mut last = 0u8;
+    while i < b.len() && bin < turboedge_core::TURBO_BINS {
+        let mut n = 0u32;
+        while i < b.len() && b[i] >= b'0' && b[i] <= b'9' {
+            n = n * 10 + (b[i] - b'0') as u32;
+            i += 1;
+        }
+        last = n as u8;
+        t[bin] = last;
+        bin += 1;
+        if i < b.len() && b[i] == b',' {
+            i += 1;
+        }
+    }
+    while bin < turboedge_core::TURBO_BINS {
+        t[bin] = last;
+        bin += 1;
+    }
+    Some(t)
 }
 
 const fn beep_config() -> Option<BeepTone> {

@@ -100,6 +100,11 @@ pub struct CpuConfig {
     /// Ring / cache ratio for the cmd 0x211 request byte (8..=120).
     /// `None` = the fused maximum.
     pub ring_ratio: Option<u8>,
+    /// Ratio per active-core-count bin (bin 0 = 1 core active, ..., bin 17 =
+    /// 18 cores), written to MSRs 0x1AD/0x1AE/0x1AF. A 0 entry means "the
+    /// default" (see [`CpuConfig::core_ratio`] / fused maximum); `None` means
+    /// every bin takes the default — ser8989's flat replication.
+    pub bins: Option<[u8; TURBO_BINS]>,
 }
 
 impl CpuConfig {
@@ -113,6 +118,7 @@ impl CpuConfig {
         uncore: None,
         core_ratio: None,
         ring_ratio: None,
+        bins: None,
     };
 }
 
@@ -196,6 +202,13 @@ impl CpuConfig {
                 return Err(ConfigError::RatioOutOfRange(r));
             }
         }
+        if let Some(t) = self.bins {
+            for r in t.iter().copied().filter(|&r| r != 0) {
+                if !(8..=120).contains(&r) {
+                    return Err(ConfigError::RatioOutOfRange(r));
+                }
+            }
+        }
         if self.svid_disable && self.vccin_mv.is_none() {
             return Err(ConfigError::SvidWithoutVccin);
         }
@@ -249,9 +262,36 @@ pub fn uncore_dword(min: u8, max: u8) -> u32 {
     max as u32 | ((min as u32) << 8)
 }
 
+/// Turbo ratio bins per active-core count: 1C..8C live in MSR 0x1AD, 9C..16C
+/// in 0x1AE, 17C/18C in the low dword of 0x1AF (whose bit 63 arms them).
+pub const TURBO_BINS: usize = 18;
+
 /// Broadcast a per-core ratio to all four byte lanes (ser8989 `imul 0x01010101`).
 pub fn replicate_ratio(ratio: u8) -> u32 {
     ratio as u32 * 0x0101_0101
+}
+
+/// The bin values for all 18 core counts: the per-bin table where given,
+/// otherwise `default` everywhere (the flat ser8989 replication).
+pub fn bin_table(bins: Option<[u8; TURBO_BINS]>, default: u8) -> [u8; TURBO_BINS] {
+    match bins {
+        None => [default; TURBO_BINS],
+        Some(t) => {
+            let mut out = t;
+            for b in out.iter_mut() {
+                if *b == 0 {
+                    *b = default;
+                }
+            }
+            out
+        }
+    }
+}
+
+/// MSR 0x1AD (bins 1C..8C) as two dwords: lanes 4..8 high, 0..4 low.
+pub fn bins_dwords(t: &[u8; TURBO_BINS]) -> (u32, u32) {
+    let pack = |b: [u8; 4]| u32::from_le_bytes(b);
+    (pack([t[4], t[5], t[6], t[7]]), pack([t[0], t[1], t[2], t[3]]))
 }
 
 // ---------------------------------------------------------------------------
@@ -343,13 +383,15 @@ pub fn program_steps<'a>(
     }
     if turbo_unlock {
         // The chosen ratio (default: the fused maximum) into every bin —
-        // that is the all-core unlock.
-        let rep = replicate_ratio(cfg.core_ratio.unwrap_or(caps.core_max_ratio));
-        s.push(Step::MsrWrite { msr: MSR_TURBO_RATIO_LIMIT, value: u64::from(rep) << 32 | u64::from(rep) });
-        s.push(Step::MsrWrite { msr: MSR_TURBO_RATIO_LIMIT_SECONDARY, value: u64::from(rep) << 32 | u64::from(rep) });
+        // that is the all-core unlock. A per-bin table replaces the flat
+        // replication lane by lane.
+        let t = bin_table(cfg.bins, cfg.core_ratio.unwrap_or(caps.core_max_ratio));
+        let (hi, lo) = bins_dwords(&t);
+        s.push(Step::MsrWrite { msr: MSR_TURBO_RATIO_LIMIT, value: u64::from(hi) << 32 | u64::from(lo) });
+        s.push(Step::MsrWrite { msr: MSR_TURBO_RATIO_LIMIT_SECONDARY, value: u64::from(hi) << 32 | u64::from(lo) });
         s.push(Step::MsrWrite {
             msr: MSR_TURBO_RATIO_ACTIVATION,
-            value: (u64::from(rep) | 0x8000_0000) << 32 | u64::from(rep), // bit 63 = OC semaphore
+            value: (u64::from(hi) | 0x8000_0000) << 32 | u64::from(lo), // bit 63 = OC semaphore
         });
     }
     if oc_lock {
@@ -493,6 +535,7 @@ mod tests {
             uncore: None,
             core_ratio: None,
             ring_ratio: None,
+            bins: None,
         };
         let caps = Caps { core_max_ratio: 33, cache_max_ratio: 33 };
         let mut buf = [STEP_PLACEHOLDER; MAX_STEPS];
@@ -523,6 +566,7 @@ mod tests {
             uncore: Some((12, 33)),
             core_ratio: None,
             ring_ratio: None,
+            bins: None,
         };
         let caps = Caps { core_max_ratio: 33, cache_max_ratio: 33 };
         let mut buf = [STEP_PLACEHOLDER; MAX_STEPS];
@@ -553,6 +597,7 @@ mod tests {
             uncore: Some((33, 33)),
             core_ratio: None,
             ring_ratio: None,
+            bins: None,
         };
         let caps = Caps { core_max_ratio: 29, cache_max_ratio: 27 };
         let mut buf = [STEP_PLACEHOLDER; MAX_STEPS];

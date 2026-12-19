@@ -20,6 +20,9 @@ pub const PARAMS_HELP: &str = "parameters (the words of the Shell application; a
   core|cache|sa <mV>     core2|cache2|sa2 <mV>     voltage offsets, -1000..1000 (0 = leave alone)
   ratio <n|none>        ratio2 <n|none>           all-core ratio instead of the fused maximum (8..120)
   ring <n|none>         ring2 <n|none>            ring / cache ratio instead of the fused maximum
+  bins <list|none>      bins2 <list|none>         per-core-count ratios, 1..=18 comma-separated values
+                                                  from 1C (e.g. bins 36,35,34,32); trailing bins
+                                                  inherit the last value, 0 = the default
   vccin <mV|none>       vccin2 <mV|none>          fixed VCCIN, 1000..2500 mV
   svid [1|2] on|off                               SVID-telemetry \"FIVR bug\" bit per socket; rides on a VCCIN,
                                                  so a socket left without one gets 1800 mV
@@ -50,7 +53,7 @@ struct Tune {
 impl Tune {
     /// The `build.rs` defaults: the hardware-validated R630 preset.
     fn build_defaults() -> Tune {
-        let cpu = CpuConfig { core_mv: -25, cache_mv: 0, sa_mv: 0, vccin_mv: Some(1800), svid_disable: true, uncore: None, core_ratio: None, ring_ratio: None };
+        let cpu = CpuConfig { core_mv: -25, cache_mv: 0, sa_mv: 0, vccin_mv: Some(1800), svid_disable: true, uncore: None, core_ratio: None, ring_ratio: None, bins: None };
         Tune { cpu: [cpu; 2], svid: true, svid2: None, turbo_unlock: true, oc_lock: true, beep: None, second: Second::Follow }
     }
 
@@ -118,6 +121,7 @@ impl Tune {
             ("TURBOEDGE_UNCORE_MAX", c1.uncore.map(|w| w.1.to_string()).unwrap_or_else(|| "none".into())),
             ("TURBOEDGE_RATIO", c1.core_ratio.map(|r| r.to_string()).unwrap_or_else(|| "none".into())),
             ("TURBOEDGE_RING", c1.ring_ratio.map(|r| r.to_string()).unwrap_or_else(|| "none".into())),
+            ("TURBOEDGE_BINS", bins_env(c1.bins)),
         ];
         match self.second {
             Second::Follow => e.push(("TURBOEDGE_CPU2", "same".into())),
@@ -133,6 +137,7 @@ impl Tune {
                     ("TURBOEDGE_CPU2_UNCORE_MAX", c2.uncore.map(|w| w.1.to_string()).unwrap_or_else(|| "none".into())),
                     ("TURBOEDGE_CPU2_RATIO", c2.core_ratio.map(|r| r.to_string()).unwrap_or_else(|| "none".into())),
                     ("TURBOEDGE_CPU2_RING", c2.ring_ratio.map(|r| r.to_string()).unwrap_or_else(|| "none".into())),
+                    ("TURBOEDGE_CPU2_BINS", bins_env(c2.bins)),
                 ]);
             }
         }
@@ -174,8 +179,8 @@ impl Tune {
         while i < toks.len() {
             let t = toks[i].as_str();
             let (name, s): (Option<&str>, usize) = match t {
-                "core" | "cache" | "sa" | "vccin" | "uncore" | "ratio" | "ring" | "svid" => (Some(t), 0),
-                "core2" | "cache2" | "sa2" | "vccin2" | "uncore2" | "ratio2" | "ring2" | "svid2" => (Some(&t[..t.len() - 1]), 1),
+                "core" | "cache" | "sa" | "vccin" | "uncore" | "ratio" | "ring" | "svid" | "bins" => (Some(t), 0),
+                "core2" | "cache2" | "sa2" | "vccin2" | "uncore2" | "ratio2" | "ring2" | "svid2" | "bins2" => (Some(&t[..t.len() - 1]), 1),
                 _ => (None, 0),
             };
             if let Some(name) = name {
@@ -189,6 +194,10 @@ impl Tune {
                         c.vccin_mv = vccin("vccin", take(toks, &mut i, "vccin")?)?;
                     }
                     "svid" => {} // handled after the match, with self.svid / self.svid2
+                    "bins" => {
+                        let word = take(toks, &mut i, "bins")?;
+                        c.bins = parse_bins(&word)?;
+                    }
                     "ratio" | "ring" => {
                         let word = take(toks, &mut i, name)?;
                         let r = if word == "none" { None } else { Some(num(name, word)? as u8) };
@@ -273,10 +282,43 @@ impl Tune {
     }
 }
 
+/// A comma-separated bin list (1C..): 1..=18 values, each 0 or 8..=120;
+/// trailing bins inherit the last value given. `none` clears.
+fn parse_bins(word: &str) -> Result<Option<[u8; turboedge_core::TURBO_BINS]>, String> {
+    if word == "none" {
+        return Ok(None);
+    }
+    let parts: Vec<&str> = word.split(',').collect();
+    if parts.is_empty() || parts.len() > turboedge_core::TURBO_BINS {
+        return Err(format!("bins: {word:?} (want 1..=18 comma-separated values)"));
+    }
+    let mut t = [0u8; turboedge_core::TURBO_BINS];
+    let mut last = 0u8;
+    for (i, p) in parts.iter().enumerate() {
+        let n: i32 = p.trim().parse().map_err(|_| format!("bins: {p:?} is not a number"))?;
+        if !(n == 0 || (8..=120).contains(&n)) {
+            return Err(format!("bins: {n} outside 8..=120 (or 0 = default)"));
+        }
+        last = n as u8;
+        t[i] = last;
+    }
+    for b in t.iter_mut().skip(parts.len()) {
+        *b = last;
+    }
+    Ok(Some(t))
+}
+
 /// The next token, as the value of `what`.
 fn take<'a>(toks: &'a [String], i: &mut usize, what: &str) -> Result<&'a str, String> {
     *i += 1;
     toks.get(*i).map(String::as_str).ok_or_else(|| format!("{what}: missing value"))
+}
+
+fn bins_env(b: Option<[u8; turboedge_core::TURBO_BINS]>) -> String {
+    match b {
+        None => "none".into(),
+        Some(t) => t.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(","),
+    }
 }
 
 fn onoff(v: bool) -> String {
@@ -490,6 +532,19 @@ mod tests {
         assert!(format!("{b}").contains("; ratio 33 fixed"));
         let b = tuned(&base, "ratio2 31 ring2 none");
         assert_eq!((b.cpu2.core_ratio, b.cpu2.ring_ratio), (31, 0));
+        let b = tuned(&base, "bins 36,35,34,32");
+        let t = b.cpu1.bins;
+        assert_eq!((t[0], t[1], t[2], t[3], t[17]), (36, 35, 34, 32, 32));
+        assert_eq!(b.cpu2.bins, b.cpu1.bins);
+        assert!(format!("{b}").contains("; per-bin turbo ratios"));
+        let b = tuned(&base, "bins2 30 bins none");
+        assert!(b.cpu1.bins == [0; 18] && b.cpu2.bins[0] == 30);
+        let err = |p: &str| {
+            let mut t = Tune::from_block(base);
+            t.apply(&toks(p)).is_err()
+        };
+        assert!(err("bins 36,7"));
+        assert!(err("bins"));
         let b = tuned(&base, "core -50 cpu2 off");
         assert!(b.cpu2.is_identity());
         let b = tuned(&base, "cpu2 custom core2 -30 cache2 -10 uncore2 12 30");

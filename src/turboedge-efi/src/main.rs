@@ -16,9 +16,11 @@
 //! Parameter keys (bare form applies to both sockets, `1`/`2` suffixes target
 //! one): `core|cache|sa <mV>`, `vccin <mV|none>`, `svid on|off`,
 //! `uncore <min> <max>|none` (8..63), `ratio|ring <n|none>` (all-core / ring
-//! ratio instead of the fused maximum, 8..120; the `svid`/`ratio`/`ring`
-//! keys also take `1`/`2` suffixes), `turbo on|off`, `lock on|off`,
-//! `beep low|med|high|off`.
+//! ratio instead of the fused maximum, 8..120), `bins <n,n,...|none>` (per-
+//! active-core-count ratios, 1C..: 1..=18 comma-separated values in one
+//! token, trailing bins inherit the last, 0 = default; the `svid`/`ratio`/
+//! `ring`/`bins` keys also take `1`/`2` suffixes), `turbo on|off`,
+//! `lock on|off`, `beep low|med|high|off`.
 
 #![no_std]
 #![no_main]
@@ -144,7 +146,7 @@ impl Out {
     fn hex(&mut self, digits: usize, mut v: u64) {
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let mut tmp = [0u8; 16];
-        for (i, slot) in tmp.iter_mut().enumerate().take(digits) {
+        for slot in tmp.iter_mut().take(digits) {
             *slot = HEX[(v & 0xF) as usize];
             v >>= 4;
         }
@@ -447,6 +449,10 @@ fn parse_apply(toks: &[&[u16]]) -> Result<ApplyRequest, ParseError> {
             ("ring", Some(0))
         } else if eq_ignore_case(t, "ring2") {
             ("ring", Some(1))
+        } else if eq_ignore_case(t, "bins") || eq_ignore_case(t, "bins1") {
+            ("bins", Some(0))
+        } else if eq_ignore_case(t, "bins2") {
+            ("bins", Some(1))
         } else if eq_ignore_case(t, "uncore") {
             ("uncore", None)
         } else if eq_ignore_case(t, "turbo") {
@@ -497,6 +503,32 @@ fn parse_apply(toks: &[&[u16]]) -> Result<ApplyRequest, ParseError> {
                 let on = read_on_off(next_tok(toks, &mut i)?)?;
                 for &s in targets.iter() {
                     req.sockets[s].cpu.svid_disable = on;
+                    req.sockets[s].present = true;
+                }
+            }
+            "bins" => {
+                // one token: 1..=18 comma-separated ratios, trailing bins inherit the last
+                let w = next_tok(toks, &mut i)?;
+                let mut t = [0u8; 18];
+                if !eq_ignore_case(w, "none") {
+                    let mut last = 0u8;
+                    for (n, p) in w.split(|c: &u16| *c == u16::from(b',') || *c == u16::from(b';')).enumerate() {
+                        if n >= 18 {
+                            return Err(ParseError::BadValue("bins"));
+                        }
+                        let v = parse_i32_tok(p).ok_or(ParseError::BadValue("bins"))?;
+                        if !(v == 0 || (8..=120).contains(&v)) {
+                            return Err(ParseError::BadValue("bins"));
+                        }
+                        last = v as u8;
+                        t[n] = last;
+                    }
+                    for b in t.iter_mut().skip(w.split(|c: &u16| *c == u16::from(b',') || *c == u16::from(b';')).count()) {
+                        *b = last;
+                    }
+                }
+                for &s in targets.iter() {
+                    req.sockets[s].cpu.bins = Some(t);
                     req.sockets[s].present = true;
                 }
             }

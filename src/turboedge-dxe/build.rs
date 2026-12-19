@@ -56,6 +56,35 @@ fn choice(key: &str, default: &str, options: &[(&str, &str)]) -> String {
     }
 }
 
+/// Validate a comma-separated bin list: 1..=18 values, each 0 or 8..=120.
+fn checked_bins(key: &str) -> String {
+    match env::var(key) {
+        Ok(v) if v == "none" => "none".to_string(),
+        Ok(v) => {
+            let parts: Vec<&str> = v.split(',').collect();
+            if parts.is_empty() || parts.len() > 18 {
+                eprintln!("cargo:error={key}={v:?}: want 1..=18 comma-separated values");
+                process::exit(1);
+            }
+            for p in &parts {
+                let n: i64 = match p.trim().parse() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        eprintln!("cargo:error={key}={v:?}: {p:?} is not a number");
+                        process::exit(1);
+                    }
+                };
+                if !(n == 0 || (8..=120).contains(&n)) {
+                    eprintln!("cargo:error={key}={v:?}: {n} outside 8..=120 (or 0 = default)");
+                    process::exit(1);
+                }
+            }
+            v
+        }
+        Err(_) => "none".to_string(),
+    }
+}
+
 fn main() {
     // PE header settings a flash volume dispatch needs (per-crate, so plain
     // `cargo build --release --target x86_64-unknown-uefi` works from the
@@ -83,6 +112,7 @@ fn main() {
         "TURBOEDGE_UNCORE_MAX",
         "TURBOEDGE_RATIO",
         "TURBOEDGE_RING",
+        "TURBOEDGE_BINS",
         "TURBOEDGE_CPU2",
         "TURBOEDGE_CPU2_CORE_MV",
         "TURBOEDGE_CPU2_CACHE_MV",
@@ -92,6 +122,7 @@ fn main() {
         "TURBOEDGE_CPU2_UNCORE_MAX",
         "TURBOEDGE_CPU2_RATIO",
         "TURBOEDGE_CPU2_RING",
+        "TURBOEDGE_CPU2_BINS",
         "TURBOEDGE_TURBO",
         "TURBOEDGE_OC_LOCK",
         "TURBOEDGE_BEEP",
@@ -118,6 +149,9 @@ fn main() {
     // All-core / ring ratio requests; none = the fused maximum (the unlock).
     println!("cargo::rustc-env=TURBOEDGE_RATIO={}", checked_opt("TURBOEDGE_RATIO", "none", 8, 120));
     println!("cargo::rustc-env=TURBOEDGE_RING={}", checked_opt("TURBOEDGE_RING", "none", 8, 120));
+    // Per-bin turbo ratios, up to 18 comma-separated values (1C.., trailing
+    // bins inherit the last value given; 0 in between = the default).
+    println!("cargo::rustc-env=TURBOEDGE_BINS={}", checked_bins("TURBOEDGE_BINS"));
     let cpu2 = choice("TURBOEDGE_CPU2", "same", &[("same", "same"), ("off", "off"), ("custom", "custom")]);
     println!("cargo::rustc-env=TURBOEDGE_CPU2={cpu2}");
     // The second socket's own values, for TURBOEDGE_CPU2=custom (SVID is shared).
@@ -129,6 +163,7 @@ fn main() {
     println!("cargo::rustc-env=TURBOEDGE_CPU2_UNCORE_MAX={}", checked_opt("TURBOEDGE_CPU2_UNCORE_MAX", "none", 8, 63));
     println!("cargo::rustc-env=TURBOEDGE_CPU2_RATIO={}", checked_opt("TURBOEDGE_CPU2_RATIO", "none", 8, 120));
     println!("cargo::rustc-env=TURBOEDGE_CPU2_RING={}", checked_opt("TURBOEDGE_CPU2_RING", "none", 8, 120));
+    println!("cargo::rustc-env=TURBOEDGE_CPU2_BINS={}", checked_bins("TURBOEDGE_CPU2_BINS"));
     println!("cargo::rustc-env=TURBOEDGE_TURBO={}", choice("TURBOEDGE_TURBO", "on", &[("on", "1"), ("off", "0")]));
     println!("cargo::rustc-env=TURBOEDGE_OC_LOCK={}", choice("TURBOEDGE_OC_LOCK", "on", &[("on", "1"), ("off", "0")]));
     println!("cargo::rustc-env=TURBOEDGE_BEEP={}", choice("TURBOEDGE_BEEP", "off", &[("low", "4000"), ("med", "1000"), ("high", "256"), ("off", "0")]));
