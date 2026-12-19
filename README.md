@@ -4,6 +4,8 @@
 
 **Intel Xeon E5 v3（Haswell-EP，CPUID 0x306F2）在 Dell PowerEdge 13G 服务器上的全核倍频解锁、FIVR/SVID 降压与 uncore 调节 —— R430 / T430 / R630 / T630 / M630 / FC430 / FC630 / C4130 / C6320 及同门机型。**
 
+范围说明：**解锁/降压仅适用于 13G + E5 v3**。12G（Rx20）/ 11G（Rx10）不参与解锁与降压——`dellimg` 对它们只做 `NvmExpressDxe` 插入（老式 BIOS + EFIL UEFI 兼容层，与超频无关）。
+
 闭源 `ser8989` DXETurboHack 驱动（S3TurboTool 附带）的净室 Rust 重写：同一套硬件时序（每条 mailbox 载荷都与真机刷写过的完全一致），没有任何黑箱。本项目实现的逆向报告见 [docs/ser8989-re.md](docs/ser8989-re.md)。
 
 ## 状态

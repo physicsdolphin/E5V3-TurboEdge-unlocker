@@ -2,6 +2,8 @@
 
 **All-core turbo unlock, FIVR/SVID undervolt and uncore tuning for Intel Xeon E5 v3 (Haswell-EP, CPUID 0x306F2) on Dell PowerEdge 13G servers — R430 / T430 / R630 / T630 / M630 / FC430 / FC630 / C4130 / C6320 and their siblings.**
 
+Scope: **the unlock/undervolt is 13G + E5 v3 only**. The 12G (Rx20) and 11G (Rx10) images do not get the unlock — `dellimg` only inserts `NvmExpressDxe` into them (legacy BIOS with the EFIL UEFI compatibility layer, nothing overclocking-related).
+
 A clean-room, fully source-owned Rust successor to the closed-source `ser8989` DXETurboHack driver distributed with S3TurboTool: the same hardware sequence (every mailbox payload matches the ones flashed on real hardware), none of the black boxes. The reverse-engineering report this code implements is [docs/ser8989-re.md](docs/ser8989-re.md).
 
 ## Status
