@@ -10,6 +10,8 @@ Scope: **the unlock/undervolt is 13G + E5 v3 only**. The 12G (Rx20) and 11G (Rx1
 
 A clean-room Rust rewrite of the closed-source `ser8989` DXETurboHack driver (S3TurboTool) — extended with new features and compatibility handling for the entire Dell PowerEdge line-up: the same hardware sequence (every mailbox payload matched against hardware-validated builds), **up to 8 independently parameterized sockets** (one driver for 2-way / 4-way / 8-way boards — it enumerates the packages present at boot), per-core-count turbo ratios, plus a pure-Rust image pipeline covering every 13G/12G/11G BIOS. Working principles, validation details and safety notes in [docs/faq.md](docs/faq.md); the ser8989 reverse-engineering report in [docs/ser8989-re.md](docs/ser8989-re.md).
 
+<img width="1280" height="720" alt="image" src="https://github.com/user-attachments/assets/d44d6384-b958-4654-99ba-ec8c49384078" />
+
 ## Status
 
 * **Hardware-verified**: R730 (dual E5-2643 v3, BIOS 2.19.0) — the ser8989-lineage patched driver and this project's `turboedge-dxe` driver were validated on the same machine in sequence; the Rust driver's per-core-count turbo bins (CPU1 37/37/36/36/35/35, CPU2 34/34/33/33/32/32), per-socket SVID disable + fixed VCCIN, per-socket uncore windows and a core offset were all confirmed from the OS. R720 (12G): the NVMe insertion image was flashed and is running.
