@@ -441,14 +441,14 @@ pub fn cmd_bake(av: &[String], pack: impl Fn(&Path, &Path)) -> i32 {
     println!("building turboedge-dxe in {}", repo.display());
     let status = Command::new("cargo")
         .current_dir(&repo)
-        .args(["build", "--release", "-p", "turboedge-dxe", "--target", "x86_64-unknown-uefi"])
+        .args(["build", "--release", "-p", "turboedge-dxe", "--target", "x86_64-unknown-uefi", "--target-dir", "target/bake"])
         .envs(env)
         .status()
         .unwrap_or_else(|e| die(format!("bake: cannot run cargo: {e}")));
     if !status.success() {
         die("bake: the build failed");
     }
-    let pe = repo.join("target/x86_64-unknown-uefi/release/turboedge-dxe.efi");
+    let pe = repo.join("target/bake/x86_64-unknown-uefi/release/turboedge-dxe.efi");
     let out = Path::new(pos[0]);
     pack(&pe, out);
     let ffs = crate::fw::read(out);
