@@ -10,6 +10,8 @@
 
 闭源 `ser8989` DXETurboHack 驱动（S3TurboTool 附带）的净室 Rust 重写，并在此基础上做了功能扩展与对 Dell PowerEdge 全系列机型的兼容处理：同一套硬件时序（每条 mailbox 载荷都与真机刷写过的完全一致）、**最多 8 路独立参数**（2 路/4 路/8 路机型同一套驱动，开机按在位 package 逐路编程）、逐核心数倍频档位，外加覆盖 13G/12G/11G 全系 BIOS 的纯 Rust 镜像管线。工作原理、验证细节与安全须知见 [docs/faq.md](docs/faq.md)，ser8989 逆向报告见 [docs/ser8989-re.md](docs/ser8989-re.md)。
 
+<img width="1280" height="720" alt="photo_2026-12-18_23-50-03" src="https://github.com/user-attachments/assets/9c75afd0-725f-441b-998a-4dc488fc3d66" />
+
 ## 状态
 
 * **真机验证**：R730（双 E5-2643 v3，BIOS 2.19.0）——ser8989 血统补丁驱动与本项目的 `turboedge-dxe` 驱动先后在同一台机器上验证；Rust 驱动的逐核心数倍频档位（CPU1 37/37/36/36/35/35，CPU2 34/34/33/33/32/32）、单路 SVID 屏蔽 + 单路固定 VCCIN、双路独立 uncore 窗口、核心电压偏置全部在 OS 内确认生效。R720（12G）的 NVMe 插入镜像已实机刷写运行。
