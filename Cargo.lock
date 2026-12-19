@@ -4,25 +4,25 @@ version = 4
 
 [[package]]
 name = "turboedge-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "turboedge-dxe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "turboedge-core",
 ]
 
 [[package]]
 name = "turboedge-efi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "turboedge-core",
 ]
 
 [[package]]
 name = "turboedge-pei"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "turboedge-core",
 ]
