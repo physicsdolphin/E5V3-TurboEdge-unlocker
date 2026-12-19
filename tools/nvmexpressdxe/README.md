@@ -22,3 +22,13 @@ acbd71d99a948f4b2c18580775d85343fa8e6ca4aa00c69ae855fffa52339230  NvmExpressDxe_
 
 `dellimg` recognises the files by content and works with any directory layout
 (`--nvme-dir <dir>` overrides the default of looking next to the tool).
+
+## Reverse-engineering notes
+
+Detailed Chinese analysis of each variant — UEFI driver model, NVMe controller
+bring-up, queues/PRP, BlockIo/PassThru, variant differences and provenance:
+
+- [NvmExpressDxe_4.md](NvmExpressDxe_4.md) — UDK2018-based full build (46 functions)
+- [NvmExpressDxe_5.md](NvmExpressDxe_5.md) — edk2-stable202108-based full build (38 functions)
+- [NvmExpressDxe_Small.md](NvmExpressDxe_Small.md) — minimal boot-only build (20 functions, 5,952 B PE)
+- [Small_Compressed_and_diff.md](Small_Compressed_and_diff.md) — Tiano container analysis and cross-variant comparison
