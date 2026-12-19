@@ -1,0 +1,5 @@
+# Firmware artifacts and images: never touch line endings
+*.ffs binary
+*.efi binary
+*.bin binary
+*.rom binary

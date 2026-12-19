@@ -1,0 +1,10 @@
+[package]
+name = "turboedge-efi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TurboEdge UEFI Shell application: runtime FIVR/turbo tuning and diagnostics without reflashing"
+
+[dependencies]
+turboedge-core = { path = "../turboedge-core", default-features = false }
+

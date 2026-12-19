@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "src/turboedge-core",
+    "src/turboedge-dxe",
+    "src/turboedge-efi",
+]
+# turboedge-dxe / turboedge-efi are x86_64-unknown-uefi binaries and cannot
+# build for the host triple; plain `cargo build` / `cargo test` therefore only
+# covers the host library. Build the UEFI images with `cargo uefi`
+# (see .cargo/config.toml aliases).
+default-members = ["src/turboedge-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
