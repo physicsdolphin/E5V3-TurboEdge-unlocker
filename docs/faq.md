@@ -119,7 +119,7 @@ FIVR 偏移写入 FIVR 状态，重启/复位即清零；OC_LOCK 是 `MSR 0x194`
 **一句话：** Dell 13G 没有 S3、BIOS 是带签名的官方镜像，且 `dellimg` 管理的是完整 13G/12G/11G 官方镜像管线；X99 主板是手动改装，需要 UEFITool 注入 PEI/DXE 卷并自行移除微码，所以走独立的 PEI 交付路径。
 
 * **Dell 13G**：官方 BIOS 升级包 → `dellimg` 提取、擦 Haswell-EP 家族微码并修 FIT、注入 `turboedge-dxe.ffs`、按需插入 NVMe 驱动 → `verify` → SPI 离线刷裸镜像。Dell 不支持 S3（R730 实测 `powercfg /a` 报告 S1/S2/S3/休眠/S0 低电量待机全部“系统固件不支持此待机状态”），所以 Dell 镜像管线不含 S3-resume DEPEX 路径，也不注入 PEI 模块；`dellimg --ffs` 会拒绝 PEIM。
-* **非 Dell X99**：手动改装路线——用微码工具（如 mmtool）移除 306F2 微码，再用 UEFITool 把 `turboedge-pei.ffs` 插入 PEI 卷（Insert after 任意 PEIM；没有空位时可 Replace as is `PchS3Peim`，但会失去真正的 PCH S3 恢复模块，优先插入）。也可与 `turboedge-dxe.ffs` 同装：PEI 先跑设 OC lock，DXE 看到锁已置位自动跳过；双装时建议 PEI 版 `beep off`。`turboedge-pei` 与 Dell 镜像管线无关。详见 [getting-started.md](getting-started.md) 第 8.3 节与 [architecture.md](architecture.md) 第 11 节。
+* **非 Dell X99**：手动改装路线——用微码工具（如 mmtool）移除 306F2 微码，再用 UEFITool 把 `turboedge-pei.ffs` 插入 PEI 卷（Insert after 任意 PEIM；没有空位时可 Replace as is `PchS3Peim`，但会失去真正的 PCH S3 恢复模块，优先插入）。也可与 `turboedge-dxe.ffs` 同装：PEI 先跑设 OC lock，DXE 看到锁已置位自动跳过；双装时建议 PEI 版 `beep off`。若只有 AMI anchor PPI 且希望 DXE 在正常启动补齐其余路，注意 DXE 在 BSP 上做前条件检查：PEI 默认 `lock on` 置位 socket 0 的 OC_LOCK 会让 DXE 整体跳过，需将 PEI 版设为 `lock off` 才能让 DXE 通过前条件并逐路编程。`turboedge-pei` 与 Dell 镜像管线无关。详见 [getting-started.md](getting-started.md) 第 8.3 节与 [architecture.md](architecture.md) 第 11 节。
 
 ## 安全与恢复
 

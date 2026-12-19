@@ -148,7 +148,7 @@ OC mailbox 是 Haswell-EP 提供的一个经 MSR 0x150 访问的命令/数据接
 
 * 每条需要检查的命令在 `wrmsr(0x150, data, cmd)` 之后只做**一次**读回检查：读回值高 32 位的低字节 DL 为 0 表示成功；没有重试循环。ser8989 也是每条命令一次 `cmp dl, 0`。
 * `cmd 0x13`（VCCIN）从不检查状态。
-* 在 `src/turboedge-core` 中，命令序列被抽象成 `Step::Mailbox { cmd, data, check_status }`，由 `turboedge-dxe` / `turboedge-pei` / `turboedge-efi` 翻译为 `rdmsr`/`wrmsr`；24 个单元测试对齐真机验证过的载荷。
+* 在 `src/turboedge-core` 中，命令序列被抽象成 `Step::Mailbox { cmd, data, check_status }`，由 `turboedge-dxe` / `turboedge-pei` / `turboedge-efi` 翻译为 `rdmsr`/`wrmsr`；27 个单元测试对齐真机验证过的载荷。
 * 实现顺序（每路）：先读 Core/Cache 最大倍频（`probe_steps`），再按配置生成 `program_steps`：Core 偏移、Cache 偏移、SA 偏移、VCCIN、uncore、Turbo 倍频 MSR、OC lock。
 
 **例子：** 读取 Core 最大倍频写入 `MSR 0x150` 的 EDX=`0x8000_0001`、EAX=0；读回 `EAX[7:0]` 为最大倍频（例如 33）。之后对 Core 设置 −25 mV 就是写 EDX=`0x8000_0011`、EAX=`voltage_payload(-25) | 33`（即 `0xFCC0_0000 | 33`）。
@@ -195,10 +195,10 @@ Haswell-EP 的 FIVR（全集成电压调节器）分为几个电压域：
 | −60 | −1984 | `0xF840_0000` |
 | −70 | −2304 | `0xF700_0000` |
 | −90 | −2976 | `0xF460_0000` |
-| −100 | −3296 | `0xF320_0000`（核心库测试向量；ser8989 报告 §5.1 记作 −3328） |
+| −100 | −3296 | `0xF320_0000` |
 | +5 | 160 | 测试向量（`5<<15/1000 = 163.84 → 163 & !31 = 160`） |
 
-（上表前六行量化值与 ser8989 逆向 [ser8989-re.md](ser8989-re.md) §5.1 及核心库单元测试的断言对应；`voltage_payload(-25) == 0xFCC0_0000`、`voltage_payload(-30) == 0xFC20_0000` 是硬件验证过的构建值；`0xFAE0_0000` 对应 −40 mV，出现在 §11 的 RAWTurboHack blob 中。−100 mV 按当前 `offset_quanta()` 实现与 `full_domain_config_sequence` 测试向量为 `0xF320_0000`，与 ser8989 报告表中的 −3328 存在 32 quanta 的差异，此处以实际代码/测试为准并保留报告原值说明。）
+（上表量化值与 ser8989 逆向 [ser8989-re.md](ser8989-re.md) §5.1 及核心库单元测试的断言对应；`voltage_payload(-25) == 0xFCC0_0000`、`voltage_payload(-30) == 0xFC20_0000` 是硬件验证过的构建值；`0xFAE0_0000` 对应 −40 mV，出现在 §11 的 RAWTurboHack blob 中；`full_domain_config_sequence` 测试向量确认 −100 mV → `0xF320_0000`。）
 
 ## 5. VCCIN 与 SVID 遥测
 
@@ -390,7 +390,7 @@ MP Services 标准 EDK2 vtable 布局（DXE EFI_MP_SERVICES_PROTOCOL）：+0x00 
 
 ### 10.3 共享核心库与 UEFI Shell 应用
 
-* `src/turboedge-core`：`no_std` 纯逻辑协议库，包含 OC mailbox 命令编码、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验；前端只在 `run_steps` 中把它们翻译成真实 `rdmsr`/`wrmsr`，因此硬件序列可在宿主机单元测试（24 个测试，对齐真机验证过的载荷）。
+* `src/turboedge-core`：`no_std` 纯逻辑协议库，包含 OC mailbox 命令编码、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验；前端只在 `run_steps` 中把它们翻译成真实 `rdmsr`/`wrmsr`，因此硬件序列可在宿主机单元测试（27 个测试，对齐真机验证过的载荷）。
 * `src/turboedge-efi`：UEFI Shell 应用 `turboedge.efi`（`dist/turboedge.efi`），在控制台已初始化的 Shell 环境运行，安全地打印诊断并做运行时调参：
   * `turboedge` / `turboedge info`：逐路诊断转储；
   * `turboedge apply <params...>`：对 socket 编程（参数词表与 `bake/tune` 相同，例如 `turboedge apply core -30 vccin 1800 svid on uncore 12 33 turbo on lock on`）；
@@ -460,8 +460,8 @@ MP Services 标准 EDK2 vtable 布局（DXE EFI_MP_SERVICES_PROTOCOL）：+0x00 
 * 带参：`dellimg bake --pei <out.ffs> [--] <params...>`（隔离 `target/bake`）；`dellimg tune` 同样支持 PEIM 模板；`dellimg params` 识别 DXE 与 PEIM。
 * 注入：UEFITool 打开 BIOS，把 `turboedge-pei.ffs` 插入 PEI 卷（Insert after 任意 PEIM）；PEI 卷没有空位时也可对现有 `PchS3Peim` 做 Replace as is（优先插入，以免失去真正的 PCH S3 恢复模块）。前置：用微码工具（mmtool）移除 306F2 微码，否则前条件拒绝（安全空操作）。
 * **Dell 不需要它**：Dell 无 S3；`dellimg --ffs` 明确拒绝 PEIM，Dell 镜像管线不管理主板 PEI 卷。
-* **与 DXE 同装**：PEI 先跑并设置 OC lock；DXE 随后看到 OC lock 已置位，前条件检查会使其跳过（正常启动时）。双装时建议 PEI 版 `beep off`，避免两声。只有 AMI anchor PPI 的板上 PEI 只编第一路，其余路由 DXE 在正常启动补齐。
-  * 注意（按当前实现核对）：DXE 的前条件检查在当前 BSP（socket 0 所在 package）上执行；若 PEI 默认 `lock on` 已置位 socket 0 的 OC_LOCK，DXE 会因前条件失败整体返回，不会补齐其余路。需要依赖 DXE 补齐其余路时，PEI 版应设 `lock off`（或在双装场景下另行配置），使 DXE 能通过前条件并按完整 v7 参数逐路编程。
+* **与 DXE 同装**：PEI 先跑并设置 OC lock；DXE 随后看到 OC lock 已置位，前条件检查会使其跳过（正常启动时）。双装时建议 PEI 版 `beep off`，避免两声。只有 AMI anchor PPI 的板上 PEI 只编第一路（ser8989 PEI 模块的能力上限）。
+  * 若希望由 DXE 在正常启动补齐其余路（按当前实现核对）：DXE 的前条件检查在当前 BSP（socket 0 所在 package）上执行；若 PEI 默认 `lock on` 已置位 socket 0 的 OC_LOCK，DXE 会因前条件失败整体返回，不会补齐其余路。需要依赖 DXE 补齐其余路时，PEI 版应设 `lock off`（或在双装场景下另行配置），使 DXE 能通过前条件并按完整 v7 参数逐路编程。
 * **验证状态**：构建、FFS 容器、参数管线已结构验证；真机 S3-resume 验证尚待 X99/非 Dell 板用户回报。
 
 ## 12. 多路编程

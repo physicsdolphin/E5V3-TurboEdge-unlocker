@@ -171,7 +171,7 @@ wrmsr(0x194, rdmsr(0x194) | BIT20);         // MSR_FLEX_RATIO.OC_LOCK — sticky
 | 20 | fixed-voltage mode | 0 = offset mode |
 | 31:21 | offset, signed quanta | `q = ((mv << 15) / 1000) & 0xFFE0` |
 
-Offset quantum table (negative mv): −25→−832, −30→−992, −50→−1664, −60→−1984, −70→−2304, −90→−2976, −100→−3328. Equivalently the dword for a pure offset is `q << 16` (−25 mV → `0xFCC00000`, −30 mV → `0xFC200000`).
+Offset quantum table (negative mv): −25→−832, −30→−992, −50→−1664, −60→−1984, −70→−2304, −90→−2976, −100→−3296. Equivalently the dword for a pure offset is `q << 16` (−25 mV → `0xFCC00000`, −30 mV → `0xFC200000`, −100 mV → `0xF3200000`). An earlier revision of this table listed −3328 for −100 mV; applying the formula above gives −3276 before masking and −3296 after masking, which also matches the Rust `offset_quanta()` / `full_domain_config_sequence` test vector.
 
 ### 5.2 VCCIN payload (cmd 0x13 data)
 

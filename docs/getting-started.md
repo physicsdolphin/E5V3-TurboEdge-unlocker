@@ -364,7 +364,7 @@ $d params my.ffs          # 单个驱动 FFS 的参数
 
 1. **前置微码处理**：与 X99 鸡血改板一致——用微码工具（如 mmtool）移除 306F2 微码；否则模块按前条件礼貌拒绝（安全空操作）。
 2. **注入**：用 UEFITool 打开 BIOS，把 `turboedge-pei.ffs` 插入 PEI 卷（Insert after 任意 PEIM）；PEI 卷没有空位时也可以对现有 `PchS3Peim` 做 Replace as is（我们的模块用**自己的 GUID**，不依赖替换位；替换会让平台失去真正的 PCH S3 恢复模块，优先选插入）。
-3. **与 DXE 同装**：与 `turboedge-dxe.ffs` 同装没有冲突——PEI 先跑，DXE 看到 OC lock 已置位会自动跳过。双产物同装时建议 PEI 版设 `beep off`，免得一声变两声。
+3. **与 DXE 同装**：与 `turboedge-dxe.ffs` 同装没有冲突——PEI 先跑，DXE 看到 OC lock 已置位会自动跳过。双产物同装时建议 PEI 版设 `beep off`，免得一声变两声。若只有 AMI anchor PPI 且希望 DXE 在正常启动补齐其余路，见下一条的 `lock off` 说明。
 4. **单路/多路**：装有 PI 规范 MP-services PPI（`EE16160A-…`）的板子按 package 逐路编程，与 DXE 驱动同能力；只装 AMI 变体 PPI 的板子按 BSP 只编程第一路——这正是 ser8989 PEI 模块的能力上限。需要 DXE 在正常启动补齐其余路时，注意 DXE 的前条件检查在当前 BSP（socket 0 所在 package）上执行：若 PEI 保持默认 `lock on` 并置位了 socket 0 的 OC_LOCK，DXE 会因前条件失败整体跳过、不会补齐其余路；此时将 PEI 版设为 `lock off`（或另行配置），DXE 才能通过前条件并按完整 v7 参数逐路编程。
 5. **Dell 不需要它**：Dell PowerEdge 无 S3（R730 实测 `powercfg /a` 报告 S1/S2/S3/休眠/S0 低电量待机全部“系统固件不支持此待机状态”），因此 Dell 镜像管线不注入 PEI 模块，`dellimg --ffs` 明确拒绝 PEIM。
 6. **注意**：IA32 PEIM 在 64 位 PEI core 的固件上不会被 dispatch（X99 时代 AMI 固件几乎都是 32 位 PEI）。真机 S3 验证尚待社区回报；目前 PEI 的构建、FFS 容器与参数管线已验证，但真机 S3 唤醒尚未验证。
