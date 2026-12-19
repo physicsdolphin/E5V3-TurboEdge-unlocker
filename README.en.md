@@ -2,6 +2,8 @@
 
 # E5V3-TurboEdge-unlocker
 
+**🚀 The first publicly available turbo-unlock patch for Dell PowerEdge servers** (all-core unlock/undervolt for PowerEdge × Xeon E5 v3 — no public solution existed before)
+
 **All-core turbo unlock, FIVR/SVID undervolt and uncore tuning for Intel Xeon E5 v3 (Haswell-EP, CPUID 0x306F2) on Dell PowerEdge 13G servers — R430 / T430 / R630 / T630 / M630 / FC430 / FC630 / C4130 / C6320 and their siblings.**
 
 Scope: **the unlock/undervolt is 13G + E5 v3 only**. The 12G (Rx20) and 11G (Rx10) images do not get the unlock — `dellimg` only inserts `NvmExpressDxe` into them (legacy BIOS with the EFIL UEFI compatibility layer, nothing overclocking-related).
