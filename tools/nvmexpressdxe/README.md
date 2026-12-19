@@ -1,9 +1,8 @@
 # NvmExpressDxe variants
 
-Prebuilt `NvmExpressDxe` FFS files collected from existing firmware images
-(EDK2-derived `NvmExpressDxe` builds); they are the only binaries in this
-repository and are publicly circulated in the X99/PowerEdge BIOS-modding
-community (Win-Raid forum et al.). Select one with `dellimg --nvme`.
+Prebuilt `NvmExpressDxe` FFS files sourced from the community — the driver
+files circulating on Win-Raid and similar BIOS-modding forums; they are the
+only binaries in this repository. Select one with `dellimg --nvme`.
 
 | file | size (bytes) | use case |
 |---|---:|---|
