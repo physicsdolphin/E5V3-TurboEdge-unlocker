@@ -102,6 +102,7 @@ $d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...       # �
 ## 文档
 
 * [docs/faq.md](docs/faq.md) —— 工作原理（微码与 OC mailbox）、验证机器与两轮真机验证、13G 167 版本 / 12G·11G 200 版本的结构验证细节、压缩流与可复现性、安全须知
+* [docs/dellimg.md](docs/dellimg.md) —— dellimg 全量参数说明：命令、镜像变换、驱动参数（bake/tune）、`TURBOEDGE_*` 环境变量与默认值、典型工作流
 * [docs/ser8989-re.md](docs/ser8989-re.md) —— ser8989 DXETurboHack 完整逆向报告（本项目实现的规范）
 
 ## 致谢

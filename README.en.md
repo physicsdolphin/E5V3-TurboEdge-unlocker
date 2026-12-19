@@ -102,6 +102,7 @@ An image that already went through `dellimg` can be fed back in for the next ste
 ## Documentation
 
 * [docs/faq.md](docs/faq.md) — working principles (microcode patches and the OC mailbox), the validation machines and both hardware campaigns, the 13G (167 versions) and 12G/11G (200 versions) structural-validation details, compression streams and reproducibility, safety notes
+* [docs/dellimg.md](docs/dellimg.md) — the complete dellimg reference: commands, image transforms, driver parameters (bake/tune), `TURBOEDGE_*` environment variables, defaults and typical workflows (Chinese)
 * [docs/ser8989-re.md](docs/ser8989-re.md) — the complete reverse-engineering report of the ser8989 DXETurboHack driver (the specification this project implements)
 
 ## Credits
