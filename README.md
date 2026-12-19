@@ -4,9 +4,9 @@
 
 **全网首发：首个公开发布的 Dell PowerEdge 服务器（Intel Xeon E5 v3）Turbo Unlock 解决方案** —— 在 Dell PowerEdge 13G 上为 Intel Xeon E5 v3（Haswell-EP，CPUID 306F2/F3/F4——量产步进 + ES/QS 步进）提供全核倍频解锁、FIVR/SVID 降压与 uncore 调节。此前没有公开可用的 Dell PowerEdge Xeon E5 v3 Turbo Unlock 实现。
 
-支持机型：R430 / R530 / T430、R630 / R730 / R730xd、T630、M630 / FC630、FC430、C4130、C6320 及同门 13G 机型。**解锁/降压仅适用于 13G + E5 v3**；E5 v4（Broadwell-EP，CPUID 406F1）不受支持（驱动检查 CPUID 后拒绝执行）。12G（Rx20）/ 11G（Rx10）不参与解锁与降压——`dellimg` 对它们只做 `NvmExpressDxe` 插入（老式 BIOS + EFIL UEFI 兼容层，与超频无关）。兼容的非 Dell X99 平台走独立的 PEI 模块路径（`turboedge-pei`，IA32，面向 32 位 PEI core）。
+支持机型：R430 / R530 / T430、R630 / R730 / R730xd、T630、M630 / FC630、FC430、C4130、C6320 及同门 13G 机型。**解锁/降压仅适用于 13G + E5 v3**；E5 v4（Broadwell-EP，CPUID 406F1）不受支持（驱动检查 CPUID 后拒绝执行）。12G（Rx20）/ 11G（Rx10）不参与解锁与降压——`dellimg` 对它们只做 `NvmExpressDxe` 插入（老式 BIOS + EFIL UEFI 兼容层，与超频无关）。兼容的非 Dell X99 平台既可使用同一套 DXE 驱动（`turboedge-dxe.ffs`，手动注入 DXE 卷），也可使用独立的 PEI 模块（`turboedge-pei.ffs`，IA32，面向 32 位 PEI core，用于覆盖 S3 resume）。
 
-闭源 `ser8989` DXETurboHack 驱动（S3TurboTool 附带）的净室 Rust 重写，并在此基础上做了功能扩展与对 Dell PowerEdge 全系列机型的兼容处理：同一套硬件时序（每条 mailbox 载荷都与真机刷写过的完全一致）、**最多 8 路独立参数**（2 路/4 路/8 路机型同一套驱动，开机按在位 package 逐路编程）、逐核心数倍频档位，外加覆盖 13G/12G/11G 全系 BIOS 的纯 Rust 镜像管线。非 Dell 主板另提供 `turboedge-pei`（ser8989 `S3TurboHack` 的净室重写），在每次启动（含 S3 resume）重新应用参数。工作原理（含 UEFI、DXE、PEI、FIT、FIVR、SVID、OC mailbox、MSR 等术语表）见 [docs/architecture.md](docs/architecture.md)，验证证据见 [docs/validation.md](docs/validation.md)，完整逆向报告见 [docs/ser8989-re.md](docs/ser8989-re.md)。
+闭源 `ser8989` DXETurboHack 驱动（S3TurboTool 附带）的净室 Rust 重写，并在此基础上做了功能扩展与对 Dell PowerEdge 全系列机型的兼容处理：同一套硬件时序（每条 mailbox 载荷都与真机刷写过的完全一致）、**最多 8 路独立参数**（2 路/4 路/8 路机型同一套驱动，开机按在位 package 逐路编程）、逐核心数倍频档位，外加覆盖 13G/12G/11G 全系 BIOS 的纯 Rust 镜像管线。非 Dell 主板另提供 `turboedge-pei`（ser8989 `S3TurboHack` 的净室重写），在每次启动（含 S3 resume）重新应用参数；非 Dell X99 同样可以直接使用 `turboedge-dxe`。工作原理（含 UEFI、DXE、PEI、FIT、FIVR、SVID、OC mailbox、MSR 等术语表）见 [docs/architecture.md](docs/architecture.md)，验证证据见 [docs/validation.md](docs/validation.md)，完整逆向报告见 [docs/ser8989-re.md](docs/ser8989-re.md)。
 
 <img width="1280" height="720" alt="photo_2026-12-18_23-50-03" src="https://github.com/user-attachments/assets/9c75afd0-725f-441b-998a-4dc488fc3d66" />
 
@@ -19,7 +19,7 @@
 * **运行时工具**：UEFI Shell 应用 `turboedge.efi` 从 U 盘做运行时调参与逐路诊断。
 * **纯 Rust BIOS 镜像管线 `dellimg`**：读取官方升级包 / `.hdr` / 裸镜像，插入 `NvmExpressDxe` / 驱动 FFS，擦除 Haswell-EP 家族微码并修复 FIT，可选 POST 横幅 `PowerEdge` → `TurboEdge` 改名，`bake`/`tune`/`pack`/`pack-pei`/`params`/`info`/`verify`。
 * **12G/11G NVMe 启动**：向带 EFIL UEFI 兼容层的老式 BIOS 插入 `NvmExpressDxe`，从 PCIe NVMe 硬盘原生启动操作系统。
-* **非 Dell X99 平台**：独立交付的 `turboedge-pei.ffs`（IA32 PEIM）在 PEI 阶段每次启动（含 S3 resume）重新应用参数；不属于 Dell 镜像管线，需手动注入 PEI 卷。
+* **非 Dell X99 平台**：可使用与 13G 相同的 `turboedge-dxe.ffs`（手动注入 DXE 卷，正常启动解锁）；另有独立交付的 `turboedge-pei.ffs`（IA32 PEIM，注入 PEI 卷），在 PEI 阶段每次启动（含 S3 resume）重新应用参数，用于覆盖 S3 resume 或单独使用；均不属于 Dell 镜像管线。
 * **可复现构建**：相同源码必得相同字节；相同默认构建的 SHA-256 见 [docs/getting-started.md](docs/getting-started.md)。
 
 ## 兼容性矩阵
@@ -29,14 +29,14 @@
 | Dell PowerEdge 13G + Xeon E5 v3 | Turbo Unlock、FIVR/SVID 电压控制、Uncore 调节（另可用 `dellimg --nvme` 插入 NVMe 驱动） |
 | Dell PowerEdge 12G | 仅 NVMe 启动支持 |
 | Dell PowerEdge 11G | 仅 NVMe 启动支持 |
-| 兼容的非 Dell X99 平台 | 独立的 PEI 实现（`turboedge-pei`，IA32，面向 32 位 PEI core） |
+| 兼容的非 Dell X99 平台 | DXE 驱动（`turboedge-dxe.ffs`，手动注入 DXE 卷）与/或 PEI 模块（`turboedge-pei.ffs`，IA32，面向 32 位 PEI core；覆盖 S3 resume） |
 | Xeon E5 v4 | 不支持 Turbo Unlock；CPUID 检查拒绝执行 |
 
 补充边界：
 
 * 13G 机型包括 R430 / R530 / T430、R630 / R730 / R730xd、T630、M630 / FC630、FC430、C4130、C6320 及同门机型；解锁/降压仅适用于 13G + E5 v3（CPUID 306F2/F3/F4）。
 * 12G/11G 的 NVMe 功能与 Turbo Unlock 机制无关，**不代表 Turbo Unlock 在这些机器上可用**。
-* 非 Dell PEI 模块是独立交付路径：IA32，面向兼容的 32 位 PEI core；真机 S3-resume 验证尚未完成。
+* 非 Dell X99 可使用 DXE 驱动（正常启动）与/或 PEI 模块（覆盖 S3 resume）；PEI 模块是独立交付路径：IA32，面向兼容的 32 位 PEI core；真机 S3-resume 验证尚未完成。
 * E5 v4 不被支持用于 Turbo Unlock；其可用于 13G 的应急启动恢复（见 [重要安全信息](#重要安全信息)）。
 
 ## 硬件验证状态
@@ -79,7 +79,7 @@
 * **Dell 13G 用户（使用默认验证预设）**：从 [docs/getting-started.md](docs/getting-started.md) 开始，按顺序完成识别机型/CPU/BIOS、备份、镜像修改、`dellimg verify`、刷写与验证。
 * **需要自定义驱动参数 / 从源码构建**：见 [docs/getting-started.md](docs/getting-started.md) 的"构建或获取驱动产物"章节，以及完整的 [docs/dellimg.md](docs/dellimg.md) 参数参考。
 * **只为 NVMe 启动（12G/11G，或 13G 仅插入 NVMe 驱动）**：见 [docs/getting-started.md](docs/getting-started.md) 的 NVMe 流程；不涉及解锁/降压。
-* **非 Dell X99 用户（需要 PEI 模块）**：见 [docs/getting-started.md](docs/getting-started.md) 的非 Dell 主板流程与 [docs/architecture.md](docs/architecture.md) 的 PEI 模块架构。
+* **非 Dell X99 用户**：可使用与 13G 相同的 DXE 驱动（见 [docs/getting-started.md](docs/getting-started.md) 的非 Dell 主板流程）；若需 S3 resume 覆盖，再/改注入 PEI 模块（`turboedge-pei.ffs`，IA32）；PEI 架构见 [docs/architecture.md](docs/architecture.md) 第 11 节。
 * **想了解原理、验证证据或完整逆向**：分别见 [docs/architecture.md](docs/architecture.md)、[docs/validation.md](docs/validation.md)、[docs/ser8989-re.md](docs/ser8989-re.md)。
 
 **动手前请先阅读 [重要安全信息](#重要安全信息) 与 [docs/getting-started.md](docs/getting-started.md) 中的破坏性操作与恢复说明。**
@@ -88,7 +88,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/getting-started.md](docs/getting-started.md) | 终端用户顺序指南：识别机型/CPU/BIOS、修改与恢复路径、备份、构建或获取驱动产物、修改镜像、`dellimg verify`、刷写、首次启动与 OS 侧验证、排障与恢复；覆盖默认配置、自定义构建、仅 NVMe、非 Dell X99 PEI 四类用户 |
+| [docs/getting-started.md](docs/getting-started.md) | 终端用户顺序指南：识别机型/CPU/BIOS、修改与恢复路径、备份、构建或获取驱动产物、修改镜像、`dellimg verify`、刷写、首次启动与 OS 侧验证、排障与恢复；覆盖默认配置、自定义构建、仅 NVMe、非 Dell X99（DXE/PEI）等用户路径 |
 | [docs/architecture.md](docs/architecture.md) | 技术架构（由概念到实现到寄存器细节）：Haswell-EP Turbo Unlock 背景、微码与 FIT、OC Mailbox、FIVR 电压控制、VCCIN/SVID、Turbo Ratio、Uncore、OC_LOCK、UEFI 启动流程、DXE 驱动、PEI 模块、多路编程、参数块设计、运行时与复位语义 |
 | [docs/validation.md](docs/validation.md) | 验证与实验证据：证据分级、真机验证机器、R730 实验、ser8989 血统对比、Rust 驱动验证、13G 167 版本 / 12G·11G 200 版本结构验证、静态固件引用分析、金标准 SHA-256、幂等与可复现性、压缩算法与固件布局、未验证项与限制 |
 | [docs/faq.md](docs/faq.md) | 问答式常见问题：机制、兼容性、恢复、v4 应急启动、iDRAC 恢复、DXE/PEI 区别、VCCIN/SVID、OC lock 等 |
@@ -105,7 +105,7 @@
 |---|---|
 | `src/turboedge-core` | `no_std` 协议库：OC mailbox 命令、电压/SVID 编码、MSR 计划、前条件检查、`TECF` 参数块格式——27 个单元测试对齐真机验证过的载荷 |
 | `src/turboedge-dxe` | UEFI boot-service 驱动，BIOS 注入用的 FFS 载荷。最多 8 路独立参数、**设计上不碰 ConOut**、DEPEX 仅依赖 MP Services |
-| `src/turboedge-pei` | UEFI PEI 模块（**IA32** PEIM，面向 32 位 PEI core 的非 Dell 主板）：每次启动（含 S3 resume）重新应用参数，补上 DXE 驱动在睡眠唤醒后不被 dispatch 的缺口（[v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) 的解法；ser8989 `S3TurboHack` 的净室重写，逆向见 [docs/ser8989-re.md](docs/ser8989-re.md) §10） |
+| `src/turboedge-pei` | UEFI PEI 模块（**IA32** PEIM，面向 32 位 PEI core 的非 Dell 主板，可选）：每次启动（含 S3 resume）重新应用参数，补上 DXE 驱动在睡眠唤醒后不被 dispatch 的缺口（[v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) 的解法；ser8989 `S3TurboHack` 的净室重写，逆向见 [docs/ser8989-re.md](docs/ser8989-re.md) §10）；非 Dell X99 同样可使用 `turboedge-dxe` |
 | `src/turboedge-efi` | UEFI Shell 应用：从 U 盘做运行时调参与逐路诊断 |
 | `tools/dellimg` | 跨平台 Rust 镜像管线，单一二进制：读官方升级包、提取镜像、插入 `NvmExpressDxe` / 驱动 FFS、擦除 306F2/F3/F4 微码并修复 FIT、`bake`（含 `--pei`）/`tune`/`pack`/`pack-pei`/`params`/`info`/`verify`——30 个单元测试 |
 | `tools/nvmexpressdxe` | 供 `dellimg --nvme` 选择的 `NvmExpressDxe` 驱动变体（[出处说明](tools/nvmexpressdxe/README.md)） |

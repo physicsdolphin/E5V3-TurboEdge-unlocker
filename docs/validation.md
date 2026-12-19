@@ -58,7 +58,7 @@
 
 ### 3.4 Dell 13G 无 S3 的实测观察
 
-R730 上运行 Windows `powercfg /a`，报告 S1/S2/S3/休眠/S0 低电量待机全部“系统固件不支持此待机状态”。因此 Dell 镜像管线不包含 ser8989 的 S3-resume DEPEX 路径，也不注入 PEI 模块；`turboedge-pei` 只面向支持 S3 的非 Dell 主板。
+R730 上运行 Windows `powercfg /a`，报告 S1/S2/S3/休眠/S0 低电量待机全部“系统固件不支持此待机状态”。因此 Dell 镜像管线不包含 ser8989 的 S3-resume DEPEX 路径，也不注入 PEI 模块；`turboedge-pei` 面向需要 S3 resume 覆盖的非 Dell 主板（非 Dell X99 也可使用 DXE 驱动）。
 
 ## 4. 与 ser8989 血统的对比
 
@@ -316,6 +316,7 @@ Dell 12G（Rx20，8 MiB 镜像）和 11G（Rx10，4 MiB 镜像）PowerEdge 的 B
 
 * **真机验证仅限**：Dell R730（双 E5-2643 v3，BIOS 2.19.0）上的 ser8989 血统驱动与 `turboedge-dxe`；Dell R720（12G）的 NVMe 插入镜像。其他机型/BIOS 版本未做真机验证。
 * **4 路/8 路多路枚举未做真机验证**：参数块 v7（8 slot）已结构级测试，2 路机行为与旧版完全一致；R930（4 路）/8 路 EX 板仅参数示例，多路枚举需硬件验证。
+* **非 Dell X99 平台未做真机验证**：DXE 驱动（`turboedge-dxe.ffs`，手动注入 DXE 卷）同样可用于非 Dell X99 的正常启动解锁；PEI 模块（`turboedge-pei.ffs`，手动注入 PEI 卷）用于 S3 resume / 每次启动。两者在非 Dell X99 上均无真机验证记录，PEI 真机 S3 resume 验证待社区回报。
 * **`bins` 9C–18C 通道**：已按 [architecture.md](architecture.md) §6.3 布局实现并由核心库 3 个专用测试覆盖；R730 真机样本为 6 核（≤8C），因此 9C–18C 逐档写入尚待 >8 核（10/12/14/16/18 核）E5 v3 真机验证；平坦解锁与 ≤8 核档位路径不受影响。
 * **`turboedge-pei` 真机 S3-resume 未验证**：构建、FFS 容器与参数管线已验证；等待 X99/非 Dell 板用户回报。IA32 PEIM 会被 64 位 PEI core 静默跳过（X99 时代 AMI 固件几乎都是 32 位 PEI）；只有 AMI anchor PPI 的板上 PEI 仅编程第一路（BSP）。需要 DXE 在正常启动补齐其余路时注意：DXE 在 BSP 上做前条件检查，若 PEI 默认 `lock on` 已置位 socket 0 的 OC_LOCK，DXE 会整体跳过（需 PEI 设 `lock off` 才能让 DXE 通过前条件并逐路编程）。
 * 13G **167 个版本**与 12G/11G **200 个包**是固件管线/结构验证，不是物理机器数量测试；11G/12G 不参与 Turbo Unlock。

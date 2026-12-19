@@ -22,7 +22,7 @@ dellimg verify <image.bin>...
 | 命令 | 作用 |
 |---|---|
 | `<输入> --out <输出>` | 提取镜像并应用变换。输入按**内容**识别（不按扩展名）：官方 `.exe` 安装包、`payload/*.hdr`、带 `$RBU` 包装的 `.BIN`、裸镜像均可。没有变换时输出 = 提取结果。已处理过的镜像可以喂回来继续增量操作（如从芯片读出构建、保留 NVRAM） |
-| `bake` | 带参数编译 TurboEdge DXE 并包进 FFS（需要仓库源码；用隔离的 `target/bake` 目录，不污染共享构建缓存）。产出 v7 参数块（8 路 slot）。`--repo` 指定源码仓库位置（默认上溯当前目录）。**`--pei`**（作为第一个参数）改为编译 `turboedge-pei`（`i686-unknown-uefi`，需要 `rustup target add i686-unknown-uefi`）并打包成 PEIM FFS（type `0x06`）：同一套参数、同一套默认值，供 UEFITool 注入非 Dell 主板的 PEI 卷（PEI depex = `PUSH {PI-spec MP-services PPI} OR PUSH {AMI 变体} END`）。PEI 与 DXE 使用同一套参数语法与 `TECF` 块格式，但两者是独立产物、各自 `bake`/`tune`（不能把 DXE 产物的参数块直接当作 PEI 产物使用） |
+| `bake` | 带参数编译 TurboEdge DXE 并包进 FFS（需要仓库源码；用隔离的 `target/bake` 目录，不污染共享构建缓存）。产出 v7 参数块（8 路 slot）。`--repo` 指定源码仓库位置（默认上溯当前目录）。**`--pei`**（作为第一个参数）改为编译 `turboedge-pei`（`i686-unknown-uefi`，需要 `rustup target add i686-unknown-uefi`）并打包成 PEIM FFS（type `0x06`）：同一套参数、同一套默认值，供 UEFITool 注入非 Dell 主板的 PEI 卷（覆盖 S3 resume / 每次启动；非 Dell X99 同样可用普通 DXE 产物手动注入 DXE 卷）（PEI depex = `PUSH {PI-spec MP-services PPI} OR PUSH {AMI 变体} END`）。PEI 与 DXE 使用同一套参数语法与 `TECF` 块格式，但两者是独立产物、各自 `bake`/`tune`（不能把 DXE 产物的参数块直接当作 PEI 产物使用） |
 | `tune` | 不需要编译器：读模板 FFS，只重写 `TECF` 参数块及其校验和，其余与 `bake` 产出逐字节相同。v7 模板写回 v7（336 字节，8 路）；旧 v6 双路模板（96 字节节区装不下 336）写回 v6 并拒绝 `cpu3`..`cpu8`——8 路参数请 `bake` 新驱动。对 PEIM 模板同样适用（类型无关，按 `TECF` 定位） |
 | `pack` | 把一个 PE 驱动（`.efi`）包进 DXE 驱动 FFS 容器（type `0x07`，DEPEX 仅 MP Services） |
 | `pack-pei` | 把一个 PE 模块（`.efi`）包进 PEIM FFS 容器（type `0x06`，PEI depex = 两个 MP-services PPI 的 OR） |
@@ -146,7 +146,8 @@ $d BIOS_XXX_WN64_2.9.0.EXE --nvme 4 --out r720.bin && $d verify r720.bin
 $d info r730.bin
 $d params r730.bin
 
-# 非 Dell 主板（X99 等）：PEI 模块，供 UEFITool 注入 PEI 卷（Dell 镜像不用它）
+# 非 Dell 主板（X99 等）：DXE 产物同样可用（turboedge-dxe.ffs，手动注入 DXE 卷，正常启动解锁）
+# PEI 模块为可选路径（覆盖 S3 resume），供 UEFITool 注入 PEI 卷（Dell 镜像不用它）
 rustup target add i686-unknown-uefi
 $d bake --pei dist/turboedge-pei.ffs -- core -50 uncore 12 33     # 默认预设省略参数即可
 $d tune dist/turboedge-pei.ffs pei.ffs -- core -50 uncore 12 33   # 无编译器改参，同样适用

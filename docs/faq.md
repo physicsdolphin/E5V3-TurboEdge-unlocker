@@ -8,7 +8,7 @@
 
 ### TurboEdge 实际上改变了什么？
 
-**一句话：** 它在修改过的 Dell PowerEdge 13G BIOS 中擦除 Haswell-EP 微码补丁、注入一个在启动时编程 OC mailbox/MSR 的驱动，使 E5 v3 可以全核解锁、FIVR/SVID 降压与 uncore 调节；另外提供 12G/11G 的 NVMe 启动支持和非 Dell 主板的 PEI 模块。
+**一句话：** 它在修改过的 Dell PowerEdge 13G BIOS 中擦除 Haswell-EP 微码补丁、注入一个在启动时编程 OC mailbox/MSR 的驱动，使 E5 v3 可以全核解锁、FIVR/SVID 降压与 uncore 调节；另外提供 12G/11G 的 NVMe 启动支持、可在非 Dell X99 上使用的 DXE 驱动，以及面向非 Dell 主板的可选 PEI 模块（覆盖 S3 resume）。
 
 具体改动分两层：
 
@@ -106,20 +106,29 @@ FIVR 偏移写入 FIVR 状态，重启/复位即清零；OC_LOCK 是 `MSR 0x194`
 
 * **PEI（Pre-EFI Initialization）**：内存/芯片组早期初始化；PEI core 按 section type `0x1B` 的 PEI DEPEX 分发 PEIM，PEIM 之间通过 PPI 通信。`turboedge-pei` 是一个 IA32 PEIM。
 * **DXE（Driver Execution Environment）**：DXE core 按 section type `0x13` 的 DEPEX 分发 DXE 驱动，驱动通过 Protocol 通信，提供 Boot/Runtime Services。`turboedge-dxe` 是一个 UEFI boot-service DXE 驱动，DEPEX 仅依赖 MP Services。
-* 正常启动两者都经过；S3 睡眠唤醒路径走 PEI 恢复，**不会重新 dispatch DXE 驱动**。因此 Dell 13G 无 S3，DXE 驱动足够；支持 S3 的非 Dell X99 主板需要 PEI 模块。详见 [architecture.md](architecture.md) 第 9、10、11 节。
+* 正常启动两者都经过；S3 睡眠唤醒路径走 PEI 恢复，**不会重新 dispatch DXE 驱动**。因此 Dell 13G 无 S3，DXE 驱动足够；非 Dell X99 也可用 DXE 驱动完成正常启动解锁，若需要 S3 唤醒后保持解锁才需要（或叠加）PEI 模块。详见 [architecture.md](architecture.md) 第 9、10、11 节。
 
 ### 为什么 S3 resume 需要 PEI 模块？
 
-**一句话：** 因为 DXE 驱动只在正常启动被 dispatch，S3 唤醒时不会重新运行 DXE，睡眠后解锁会丢失；PEIM 在 PEI 阶段每次启动（包括 resume）都会执行。
+**一句话：** 因为 DXE 驱动只在正常启动被 dispatch，S3 唤醒时不会重新运行 DXE，睡眠后解锁会丢失；PEIM 在 PEI 阶段每次启动（包括 resume）都会执行。非 Dell X99 并非必须用 PEI：DXE 驱动可用于正常启动，PEI 只是覆盖 S3 resume 的可选路径。
 
 这是 [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) 讨论并验证过的痛点与解法：上游与 ser8989 的解法都是在 PEI 阶段再放一个模块（`S3TurboHack`，逆向见 [ser8989-re.md](ser8989-re.md) §10）。我们的 `turboedge-pei.ffs` 与 DXE 驱动共用同一套参数语法/`TECF` 块格式与前条件，每次启动（含 resume）重新应用；它是 **IA32** PEIM（X99 时代 AMI 固件为 32 位 PEI core；64 位 PEI 固件会静默跳过它）。注入方法见 [getting-started.md](getting-started.md) 第 8.3 节。真机 S3 唤醒验证尚待社区回报；目前构建、FFS 容器与参数管线已验证。
 
+### 非 Dell X99 一定要用 PEI 模块吗？
+
+**一句话：** 不一定。非 Dell X99 同样可以使用与 Dell 13G 相同的 DXE 驱动（`turboedge-dxe.ffs`，手动注入 DXE 卷）；PEI 模块（`turboedge-pei.ffs`，IA32）是可选的补充或替代方案，用于覆盖 S3 resume（DXE 只在正常启动被 dispatch，S3 唤醒后不会重新运行）。
+
+* **只用 DXE**：用微码工具（如 mmtool）移除 306F2 微码，把 `turboedge-dxe.ffs` 注入 DXE 卷；正常启动时解锁生效，S3 唤醒后参数丢失（重启正常启动时 DXE 才重新应用）。
+* **只用 PEI**：把 `turboedge-pei.ffs` 注入 PEI 卷（也需移除 306F2 微码）；每次启动（含 S3 resume）重新应用，单路/多路能力取决于板子暴露的 PPI（见 [getting-started.md](getting-started.md) 第 8.3 节）。
+* **两者同装**：PEI 先跑并设 OC_LOCK，DXE 随后跳过；建议 PEI 版 `beep off`。只有 AMI anchor PPI 且希望 DXE 补齐其余路时，注意 PEI 默认 `lock on` 会让 DXE 整体跳过，需 PEI 设 `lock off`。
+* 非 Dell 镜像不走 `dellimg --ffs` 的 Dell 镜像管线，使用 UEFITool 手动注入；真机 S3 验证尚待社区回报。详见 [getting-started.md](getting-started.md) 第 8.3 节与 [architecture.md](architecture.md) 第 11 节。
+
 ### 为什么 Dell PowerEdge 的工作流和 X99 主板不同？
 
-**一句话：** Dell 13G 没有 S3、BIOS 是带签名的官方镜像，且 `dellimg` 管理的是完整 13G/12G/11G 官方镜像管线；X99 主板是手动改装，需要 UEFITool 注入 PEI/DXE 卷并自行移除微码，所以走独立的 PEI 交付路径。
+**一句话：** Dell 13G 没有 S3、BIOS 是带签名的官方镜像，且 `dellimg` 管理的是完整 13G/12G/11G 官方镜像管线；X99 主板是手动改装，需要 UEFITool 注入 DXE 卷（以及可选的 PEI 卷）并自行移除微码，所以走独立的非 Dell 手动注入路径。
 
 * **Dell 13G**：官方 BIOS 升级包 → `dellimg` 提取、擦 Haswell-EP 家族微码并修 FIT、注入 `turboedge-dxe.ffs`、按需插入 NVMe 驱动 → `verify` → SPI 离线刷裸镜像。Dell 不支持 S3（R730 实测 `powercfg /a` 报告 S1/S2/S3/休眠/S0 低电量待机全部“系统固件不支持此待机状态”），所以 Dell 镜像管线不含 S3-resume DEPEX 路径，也不注入 PEI 模块；`dellimg --ffs` 会拒绝 PEIM。
-* **非 Dell X99**：手动改装路线——用微码工具（如 mmtool）移除 306F2 微码，再用 UEFITool 把 `turboedge-pei.ffs` 插入 PEI 卷（Insert after 任意 PEIM；没有空位时可 Replace as is `PchS3Peim`，但会失去真正的 PCH S3 恢复模块，优先插入）。也可与 `turboedge-dxe.ffs` 同装：PEI 先跑设 OC lock，DXE 看到锁已置位自动跳过；双装时建议 PEI 版 `beep off`。若只有 AMI anchor PPI 且希望 DXE 在正常启动补齐其余路，注意 DXE 在 BSP 上做前条件检查：PEI 默认 `lock on` 置位 socket 0 的 OC_LOCK 会让 DXE 整体跳过，需将 PEI 版设为 `lock off` 才能让 DXE 通过前条件并逐路编程。`turboedge-pei` 与 Dell 镜像管线无关。详见 [getting-started.md](getting-started.md) 第 8.3 节与 [architecture.md](architecture.md) 第 11 节。
+* **非 Dell X99**：手动改装路线——用微码工具（如 mmtool）移除 306F2 微码；可先用 UEFITool 把 `turboedge-dxe.ffs` 注入 DXE 卷（与 Dell 13G 同一套驱动，正常启动解锁），若需覆盖 S3 resume 再把 `turboedge-pei.ffs` 注入 PEI 卷（Insert after 任意 PEIM；没有空位时可 Replace as is `PchS3Peim`，但会失去真正的 PCH S3 恢复模块，优先插入），也可只注 PEI 模块。与 `turboedge-dxe.ffs` 同装时：PEI 先跑设 OC lock，DXE 看到锁已置位自动跳过；双装时建议 PEI 版 `beep off`。若只有 AMI anchor PPI 且希望 DXE 在正常启动补齐其余路，注意 DXE 在 BSP 上做前条件检查：PEI 默认 `lock on` 置位 socket 0 的 OC_LOCK 会让 DXE 整体跳过，需将 PEI 版设为 `lock off` 才能让 DXE 通过前条件并逐路编程。两者均与 Dell 镜像管线无关。详见 [getting-started.md](getting-started.md) 第 8.3 节与 [architecture.md](architecture.md) 第 11 节。
 
 ## 安全与恢复
 
@@ -200,7 +209,7 @@ $d params dist/turboedge-dxe.ffs
 
 **一句话：** 因为 PEIM 属于主板 PEI 卷，而 `dellimg` 只管理 Dell 镜像的 DXE 卷；Dell 无 S3，不需要 PEI 模块。
 
-`dellimg --ffs` 明确拒绝 PEIM（type `0x06`）；非 Dell X99 主板用 UEFITool 把 `turboedge-pei.ffs` 插入 PEI 卷。详见 [getting-started.md](getting-started.md) 第 8.3 节与 [architecture.md](architecture.md) 第 11 节。
+`dellimg --ffs` 明确拒绝 PEIM（type `0x06`）；非 Dell X99 主板可用 UEFITool 手动把 `turboedge-dxe.ffs` 注入 DXE 卷（正常启动解锁）与/或把 `turboedge-pei.ffs` 插入 PEI 卷（覆盖 S3 resume）。详见 [getting-started.md](getting-started.md) 第 8.3 节与 [architecture.md](architecture.md) 第 11 节。
 
 ### `--brand` 改了什么？
 

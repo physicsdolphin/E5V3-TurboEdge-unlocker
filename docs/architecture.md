@@ -65,7 +65,7 @@ Intel Xeon E5 v3（Haswell-EP，量产 CPUID 306F2，ES/QS 步进 306F3/F4）在
 |---|---|---|
 | Dell PowerEdge 13G + E5 v3 | 本项目的核心目标 | 官方 BIOS 镜像 → `dellimg` 擦微码/修 FIT/插驱动 → SPI 刷写；`turboedge-dxe` 在 DXE 阶段按 `TECF` 参数块编程；可选 UEFI Shell `turboedge.efi` 运行时调参 |
 | Dell PowerEdge 12G / 11G | 仅 NVMe 启动 | `dellimg --nvme` 向 EFIL UEFI 兼容层的 `DXEMain` DXE 卷插入 `NvmExpressDxe`；**不参与解锁/降压** |
-| 兼容的非 Dell X99 平台 | 独立 PEI 路径 | `turboedge-pei.ffs`（IA32 PEIM）手动用 UEFITool 注入 PEI 卷，每次启动（含 S3 resume）重新应用；不属于 Dell 镜像管线 |
+| 兼容的非 Dell X99 平台 | DXE 驱动 + 可选 PEI 模块 | `turboedge-dxe.ffs`（与 13G 同一套驱动）手动注入 DXE 卷，正常启动编程；`turboedge-pei.ffs`（IA32 PEIM）注入 PEI 卷，覆盖 S3 resume / 每次启动编程；均需手动 UEFITool 注入并移除 306F2 微码，不属于 Dell 镜像管线 |
 | Xeon E5 v4（Broadwell-EP，406F1） | 不支持 Turbo Unlock | 驱动 CPUID 前条件拒绝执行；其微码 406F1 保留，可作为 13G 应急启动恢复 CPU（见第 14 节与 [getting-started.md](getting-started.md)） |
 
 ### 1.4 与 ser8989 的关系与有意差异
@@ -345,7 +345,7 @@ S3 resume（支持 S3 的非 Dell 主板）：
 ```
 
 * **Dell PowerEdge 无 S3**：R730 实测 Windows `powercfg /a` 报告 S1/S2/S3/休眠/S0 低电量待机全部“系统固件不支持此待机状态”。因此 Dell 镜像管线故意不包含 ser8989 的 S3-resume DEPEX 路径，也不注入 PEI 模块；`dellimg --ffs` 会拒绝 PEIM。
-* **非 Dell X99 平台**：S3 是真实场景（32 位 PEI core 的 AMI 固件），可注入 `turboedge-pei.ffs` 覆盖 resume 路径（第 11 节）。
+* **非 Dell X99 平台**：DXE 驱动（`turboedge-dxe.ffs`）可注入 DXE 卷用于正常启动；S3 是真实场景（32 位 PEI core 的 AMI 固件），如需覆盖 resume 路径，可再/改注入 `turboedge-pei.ffs`（第 11 节）。
 
 ### 9.3 Dell 特有发现：过早 dispatch 与 ConOut 卡死
 
@@ -401,7 +401,7 @@ MP Services 标准 EDK2 vtable 布局（DXE EFI_MP_SERVICES_PROTOCOL）：+0x00 
 
 ### 11.1 为什么需要 PEI
 
-如第 9 节，S3 resume 不会重新 dispatch DXE 驱动。对于支持 S3 的非 Dell 主板（X99 工作站等），只在 DXE 注入会在每次睡眠唤醒后丢失解锁。解决方式是同时在 **PEI 阶段**运行一个模块：PEI core 在每次启动（包括 S3 resume）都会按 DEPEX dispatch PEIM。
+如第 9 节，S3 resume 不会重新 dispatch DXE 驱动。对于支持 S3 的非 Dell 主板（X99 工作站等），只在 DXE 注入会在每次睡眠唤醒后丢失解锁。解决方式是同时在 **PEI 阶段**运行一个模块：PEI core 在每次启动（包括 S3 resume）都会按 DEPEX dispatch PEIM。非 Dell X99 并非必须使用 PEI 模块：DXE 驱动同样可以注入 DXE 卷用于正常启动；PEI 模块覆盖的是 S3 resume 以及每次启动重新应用参数。
 
 `turboedge-pei` 是 ser8989 `S3TurboHack` PEI 模块的净室重写（逆向见 [ser8989-re.md](ser8989-re.md) §10），并修正了原模块的若干限制。
 
@@ -459,7 +459,7 @@ MP Services 标准 EDK2 vtable 布局（DXE EFI_MP_SERVICES_PROTOCOL）：+0x00 
 * 构建：`rustup target add i686-unknown-uefi` 后 `cargo pei`（别名 `build --release -p turboedge-pei --target i686-unknown-uefi`）。
 * 带参：`dellimg bake --pei <out.ffs> [--] <params...>`（隔离 `target/bake`）；`dellimg tune` 同样支持 PEIM 模板；`dellimg params` 识别 DXE 与 PEIM。
 * 注入：UEFITool 打开 BIOS，把 `turboedge-pei.ffs` 插入 PEI 卷（Insert after 任意 PEIM）；PEI 卷没有空位时也可对现有 `PchS3Peim` 做 Replace as is（优先插入，以免失去真正的 PCH S3 恢复模块）。前置：用微码工具（mmtool）移除 306F2 微码，否则前条件拒绝（安全空操作）。
-* **Dell 不需要它**：Dell 无 S3；`dellimg --ffs` 明确拒绝 PEIM，Dell 镜像管线不管理主板 PEI 卷。
+* **使用位置**：非 Dell X99 可用 UEFITool 把 `turboedge-dxe.ffs` 注入 DXE 卷（正常启动解锁），并按需把 `turboedge-pei.ffs` 注入 PEI 卷覆盖 S3 resume（或单独使用 PEI）；两种路径都需先用微码工具移除 306F2 微码。Dell 不需要 PEI 模块：Dell 无 S3；`dellimg --ffs` 明确拒绝 PEIM，Dell 镜像管线不管理主板 PEI 卷。
 * **与 DXE 同装**：PEI 先跑并设置 OC lock；DXE 随后看到 OC lock 已置位，前条件检查会使其跳过（正常启动时）。双装时建议 PEI 版 `beep off`，避免两声。只有 AMI anchor PPI 的板上 PEI 只编第一路（ser8989 PEI 模块的能力上限）。
   * 若希望由 DXE 在正常启动补齐其余路（按当前实现核对）：DXE 的前条件检查在当前 BSP（socket 0 所在 package）上执行；若 PEI 默认 `lock on` 已置位 socket 0 的 OC_LOCK，DXE 会因前条件失败整体返回，不会补齐其余路。需要依赖 DXE 补齐其余路时，PEI 版应设 `lock off`（或在双装场景下另行配置），使 DXE 能通过前条件并按完整 v7 参数逐路编程。
 * **验证状态**：构建、FFS 容器、参数管线已结构验证；真机 S3-resume 验证尚待 X99/非 Dell 板用户回报。

@@ -17,18 +17,19 @@
 | Dell PowerEdge 13G + Xeon E5 v3，想使用默认验证预设 | Turbo Unlock、FIVR/SVID 降压、uncore 调节 | 按本指南第 2–11 章顺序执行；默认使用 `dist/turboedge-dxe.ffs`（R630 基线预设） |
 | Dell 13G + E5 v3，想自定义参数或从源码构建 | 同上，自定义驱动参数 | 第 7 章自定义 `bake`/`tune`，其余章节相同；参数全表见 [dellimg.md](dellimg.md) |
 | 只想让 12G/11G（或 13G）支持从 NVMe 启动 | 12G/11G：仅 `NvmExpressDxe` 插入；**不涉及解锁/降压** | 第 2–6、8–11 章的 NVMe 流程；跳过 `--ffs`、`--fit-patch` 与解锁参数 |
-| 兼容的非 Dell X99 主板（32 位 PEI core），需要 S3 唤醒后保持参数 | 独立 PEI 模块 `turboedge-pei.ffs`（IA32） | 第 7 章的 PEI 构建、第 8.3 节非 Dell 主板流程、第 12 章相关条目；不属于 Dell 镜像管线 |
+| 兼容的非 Dell X99 主板（正常启动解锁） | DXE 驱动 `turboedge-dxe.ffs`（与 Dell 13G 同一套驱动与参数），手动注入 DXE 卷 | 第 7 章驱动构建、第 8.3 节非 Dell 主板流程、第 12 章；不属于 Dell 镜像管线 |
+| 兼容的非 Dell X99 主板（需要 S3 唤醒后保持参数） | 可选使用 PEI 模块 `turboedge-pei.ffs`（IA32；也可只用 DXE 或两者同装） | 第 7 章 PEI 构建、第 8.3 节非 Dell 主板流程、第 12 章；PEI 真机 S3 resume 验证待社区回报 |
 
 **不支持的范围：**
 
 * **Xeon E5 v4**（Broadwell-EP，CPUID 406F1）不支持 Turbo Unlock/降压；驱动检查 CPUID 后会拒绝执行。E5 v4 可用于 13G 的应急启动恢复（第 5 章与第 12 章）。
 * **12G/11G** 只支持 NVMe 启动相关功能；其 BIOS 镜像不被用于 Turbo Unlock/降压，NVMe 功能与超频机制无关。
-* **非 Dell 主板**：不做 Dell 镜像插入路径；`turboedge-pei.ffs` 需用 UEFITool 手动注入 PEI 卷，真机 S3-resume 验证尚未完成。
+* **非 Dell 主板**：不走 Dell 镜像管线；非 Dell X99 可用 `turboedge-dxe.ffs`（手动注入 DXE 卷，正常启动解锁）与/或可选的 `turboedge-pei.ffs`（手动注入 PEI 卷，覆盖 S3 resume），均需自行移除 306F2 微码；PEI 真机 S3-resume 验证尚未完成。
 
 ### 1.2 需要的工具与材料
 
 * 从 support.dell.com 下载的**官方** Dell BIOS 升级包（`.exe` / `.BIN`）或 `.hdr` / 芯片读出镜像；固件始终留在你的机器上处理（`dellimg` 是本地工具）。
-* `dellimg` 可执行文件（本地构建，见第 7 章）以及对应驱动产物 `turboedge-dxe.ffs`（非 Dell PEI 路径另需 `turboedge-pei.ffs`）。
+* `dellimg` 可执行文件（本地构建，见第 7 章）以及对应驱动产物 `turboedge-dxe.ffs`（非 Dell X99 同样可用；若要用 PEI 覆盖 S3 resume 则另需 `turboedge-pei.ffs`）。
 * 13G 刷写所需的 **SPI 编程器**（如 CH341A + 夹具）以及拆机工具（修改过的 BIOS 无法通过正常固件更新流程刷入；见第 5、10 章）。
 * 用于保存原始镜像备份的独立存储介质。
 * 如果从源码构建：Rust 工具链（`cargo` / `rustup`）；构建 PEI 模块另需执行 `rustup target add i686-unknown-uefi`。
@@ -58,7 +59,7 @@ Dell PowerEdge 的 BIOS 与机型代际强相关；**解锁/降压只适用于 1
 | **13G**（Rx30 / 同门机型） | Turbo Unlock、FIVR/SVID 降压、uncore 调节；也可用 `dellimg --nvme` 插入 NVMe 驱动 | R430 / R530 / T430、R630 / R730 / R730xd、T630、M630 / FC630、FC430、C4130、C6320 及同门机型。KM6P8 固件为 R630/R730/R730xd 共用（真机验证机自报型号 R730） |
 | **12G**（Rx20） | 仅 NVMe 启动支持（`NvmExpressDxe` 插入）；**不参与解锁/降压** | 老式 BIOS + EFIL UEFI 兼容层。验证覆盖包含 R720/R720xd（R720xd 与 R720 共用包）、R620/T620、R420/R320/R520 等；XC720xd 无独立 BIOS 条目 |
 | **11G**（Rx10） | 仅 NVMe 启动支持；**不参与解锁/降压** | 老式 BIOS + EFIL UEFI 兼容层。验证覆盖含 8 个 11G 产品；PE VRTX 使用 M520/M620/M820 刀片包 |
-| **非 Dell X99 平台** | 独立的 PEI 模块路径（`turboedge-pei`，IA32） | 面向兼容的 32 位 PEI core 的非 Dell 主板；不属于 Dell `dellimg` 镜像管线 |
+| **非 Dell X99 平台** | DXE 驱动路径（`turboedge-dxe.ffs`，与 13G 同一驱动）与可选的 PEI 模块路径（`turboedge-pei.ffs`，IA32，覆盖 S3 resume） | 面向兼容的 32 位 PEI core 的非 Dell 主板；需手动 UEFITool 注入相应卷，不属于 Dell `dellimg` 镜像管线 |
 
 识别方法：
 
@@ -239,7 +240,7 @@ $d tune dist/turboedge-dxe.ffs my.ffs -- \
 $d tune dist/turboedge-dxe.ffs r930.ffs -- \
     bins 36,35,34,33,32,31,30,29,28 bins2 34,33,32,31,30 core2 -40 cpu4 off cpu8 custom core8 -20 uncore8 12 33
 
-# 非 Dell X99：PEI 模块（同一套参数；供 UEFITool 注入 PEI 卷）
+# 非 Dell X99：PEI 模块（可选，覆盖 S3 resume；DXE 产物同样可用，供 UEFITool 注入 DXE 卷）
 $d bake --pei dist/turboedge-pei.ffs
 $d bake --pei dist/turboedge-pei.ffs -- core -50 uncore 12 33
 $d tune dist/turboedge-pei.ffs pei.ffs -- core -50 uncore 12 33
@@ -358,16 +359,17 @@ $d params r730.bin        # 镜像内 TurboEdge 驱动当前携带的参数
 $d params my.ffs          # 单个驱动 FFS 的参数
 ```
 
-### 8.3 非 Dell X99 主板（PEI 模块路径）
+### 8.3 非 Dell X99 主板（DXE 与 PEI 模块路径）
 
-`turboedge-pei.ffs` 与 Dell 镜像管线无关，是给**手动改装的非 Dell 主板**（X99 工作站等）准备的第二个产物：DXE 驱动只在正常启动被 dispatch，S3 唤醒后整机回到锁死状态；PEIM 在 PEI 阶段跑，唤醒路径也逃不掉。这是 [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) 讨论并验证过的方案（上游用 S3TurboTool 的 PEI 模块 + UEFITool 注入），也是 miyconst 指南里单路用户「只注一个 PEI 模块」的用法。
+`turboedge-dxe.ffs` 与 `turboedge-pei.ffs` 都不属于 Dell `dellimg` 镜像管线，面向**手动改装的非 Dell 主板**（X99 工作站等）。**非 Dell X99 同样适用 DXE 驱动方案**：把 `turboedge-dxe.ffs` 注入 DXE 卷后，正常启动时由 DXE 驱动按参数编程（与 Dell 13G 使用同一套驱动/参数块/默认值）。`turboedge-pei.ffs`（IA32 PEIM）则是可选的补充或替代路径：DXE 驱动只在正常启动被 dispatch，S3 唤醒后整机回到锁死状态；PEIM 在 PEI 阶段跑，每次启动（含 S3 resume）重新应用参数——这是 [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) 讨论并验证过的方案（上游用 S3TurboTool 的 PEI 模块 + UEFITool 注入），也是 miyconst 指南里单路用户「只注一个 PEI 模块」的用法。
 
-1. **前置微码处理**：与 X99 鸡血改板一致——用微码工具（如 mmtool）移除 306F2 微码；否则模块按前条件礼貌拒绝（安全空操作）。
-2. **注入**：用 UEFITool 打开 BIOS，把 `turboedge-pei.ffs` 插入 PEI 卷（Insert after 任意 PEIM）；PEI 卷没有空位时也可以对现有 `PchS3Peim` 做 Replace as is（我们的模块用**自己的 GUID**，不依赖替换位；替换会让平台失去真正的 PCH S3 恢复模块，优先选插入）。
-3. **与 DXE 同装**：与 `turboedge-dxe.ffs` 同装没有冲突——PEI 先跑，DXE 看到 OC lock 已置位会自动跳过。双产物同装时建议 PEI 版设 `beep off`，免得一声变两声。若只有 AMI anchor PPI 且希望 DXE 在正常启动补齐其余路，见下一条的 `lock off` 说明。
-4. **单路/多路**：装有 PI 规范 MP-services PPI（`EE16160A-…`）的板子按 package 逐路编程，与 DXE 驱动同能力；只装 AMI 变体 PPI 的板子按 BSP 只编程第一路——这正是 ser8989 PEI 模块的能力上限。需要 DXE 在正常启动补齐其余路时，注意 DXE 的前条件检查在当前 BSP（socket 0 所在 package）上执行：若 PEI 保持默认 `lock on` 并置位了 socket 0 的 OC_LOCK，DXE 会因前条件失败整体跳过、不会补齐其余路；此时将 PEI 版设为 `lock off`（或另行配置），DXE 才能通过前条件并按完整 v7 参数逐路编程。
-5. **Dell 不需要它**：Dell PowerEdge 无 S3（R730 实测 `powercfg /a` 报告 S1/S2/S3/休眠/S0 低电量待机全部“系统固件不支持此待机状态”），因此 Dell 镜像管线不注入 PEI 模块，`dellimg --ffs` 明确拒绝 PEIM。
-6. **注意**：IA32 PEIM 在 64 位 PEI core 的固件上不会被 dispatch（X99 时代 AMI 固件几乎都是 32 位 PEI）。真机 S3 验证尚待社区回报；目前 PEI 的构建、FFS 容器与参数管线已验证，但真机 S3 唤醒尚未验证。
+1. **前置微码处理**：与 X99 鸡血改板一致——用微码工具（如 mmtool）移除 306F2 微码；否则驱动/模块按前条件礼貌拒绝（安全空操作）。
+2. **注入 DXE 驱动（正常启动方案）**：用 UEFITool 打开 BIOS，把 `turboedge-dxe.ffs` 插入 DXE 卷（与 Dell 13G 同一个 DXE 驱动 FFS；非 Dell 镜像不走 `dellimg --ffs` 的 Dell 镜像管线，使用 UEFITool 手动注入）。正常启动时 DXE 驱动按参数编程；只用 DXE 时 S3 resume 不会重新 dispatch DXE，睡眠唤醒后的参数会在下次正常启动（重启）时重新应用。
+3. **注入 PEI 模块（可选，覆盖 S3 resume）**：用 UEFITool 把 `turboedge-pei.ffs` 插入 PEI 卷（Insert after 任意 PEIM）；PEI 卷没有空位时也可以对现有 `PchS3Peim` 做 Replace as is（我们的模块用**自己的 GUID**，不依赖替换位；替换会让平台失去真正的 PCH S3 恢复模块，优先选插入）。可以只用 DXE、只用 PEI，或两者同装。
+4. **PEI 与 DXE 同装**：与 `turboedge-dxe.ffs` 同装没有冲突——PEI 先跑，DXE 看到 OC lock 已置位会自动跳过。双产物同装时建议 PEI 版设 `beep off`，免得一声变两声。若只有 AMI anchor PPI 且希望 DXE 在正常启动补齐其余路，见下一条的 `lock off` 说明。
+5. **单路/多路**：装有 PI 规范 MP-services PPI（`EE16160A-…`）的板子按 package 逐路编程，与 DXE 驱动同能力；只装 AMI 变体 PPI 的板子按 BSP 只编程第一路——这正是 ser8989 PEI 模块的能力上限。需要 DXE 在正常启动补齐其余路时，注意 DXE 的前条件检查在当前 BSP（socket 0 所在 package）上执行：若 PEI 保持默认 `lock on` 并置位了 socket 0 的 OC_LOCK，DXE 会因前条件失败整体跳过、不会补齐其余路；此时将 PEI 版设为 `lock off`（或另行配置），DXE 才能通过前条件并按完整 v7 参数逐路编程。
+6. **Dell 不需要它**：Dell PowerEdge 无 S3（R730 实测 `powercfg /a` 报告 S1/S2/S3/休眠/S0 低电量待机全部“系统固件不支持此待机状态”），因此 Dell 镜像管线不注入 PEI 模块，`dellimg --ffs` 明确拒绝 PEIM。
+7. **注意**：IA32 PEIM 在 64 位 PEI core 的固件上不会被 dispatch（X99 时代 AMI 固件几乎都是 32 位 PEI）。真机 S3 验证尚待社区回报；目前 PEI 的构建、FFS 容器与参数管线已验证，但真机 S3 唤醒尚未验证。
 
 ## 9. 运行 `dellimg verify`
 
@@ -392,7 +394,7 @@ $d params r630.bin
 
 * **13G**：修改过的 BIOS 无法通过 iDRAC 的固件校验，厂商在线升级流程不会接受它。必须拆下主板，在背面找到 BIOS 芯片（SOP-16 封装），用 SPI 编程器（CH341A + 夹具）离线刷写**裸镜像**（`--out` 的 `.bin` 输出）。不要使用 `--hdr-out` 生成的 `.hdr` 去刷厂商升级流程（其 Dell 签名已失效）。
 * **12G/11G**：同样刷写修改后的**裸镜像**（编程器/SPI）；`--hdr-out` 写出的 `.hdr` 签名不再有效，别指望厂商升级流程接受 `.hdr`。
-* **非 Dell X99（PEI 路径）**：按第 8.3 节用 UEFITool 注入 PEI 卷、微码工具移除 306F2 后得到的修改 BIOS，按该主板/社区的常规 BIOS 刷写方式处理（本指南不另造平台特定的刷写命令）。
+* **非 Dell X99（DXE / PEI 路径）**：按第 8.3 节用 UEFITool 把 `turboedge-dxe.ffs` 注入 DXE 卷（正常启动解锁）和/或把 `turboedge-pei.ffs` 注入 PEI 卷（覆盖 S3 resume），并用微码工具移除 306F2 后得到的修改 BIOS，按该主板/社区的常规 BIOS 刷写方式处理（本指南不另造平台特定的刷写命令）。
 
 ## 11. 首次启动与 OS 侧验证
 
@@ -422,9 +424,9 @@ $d params r630.bin
 | 刷入后没有解锁 / 倍频未变化 | 检查：① CPU 是否为 E5 v3 且 CPUID 为 306F2/F3/F4（v4 会被拒绝）；② 是否使用 `--ffs` 注入驱动（13G 隐含 `--fit-patch` 擦除 Haswell-EP 微码）；③ 前条件检查是否失败（`IA32_BIOS_SIGN_ID` 微码修订不为 0 或 MSR 0x194 bit 20 已置位——OC lock 在复位前保持，需重启）；④ 参数块是否损坏（损坏块让驱动变成空操作；用 `$d params <file>` 检查）；⑤ 参数是否作用于预期路（不带路号作用于第 1 路，其余路默认镜像第 1 路）；⑥ 镜像是否 `verify` PASS 且注入了正确驱动。 |
 | 运行时调参器改倍频无效 | OC lock（MSR 0x194 bit 20）已置位——在复位前保持；重启后再试。FIVR 偏移也会在重启时清零。 |
 | FIVR "bug"（SVID 遥测屏蔽）没生效 | 该位只在 VCCIN = 1800 mV 时生效；其他 VCCIN 值需要完全断电（冷启动）后生效，热重启不行。`svid on` 的路若未指定 `vccin` 会自动配验证过的 1800 mV，除非点名了它的 `vccin`。 |
-| 非 Dell 板 S3 唤醒后解锁丢失 | DXE 驱动只在正常启动被 dispatch，S3 resume 路径不会重新跑 DXE。使用 `turboedge-pei.ffs`（IA32 PEIM）注入 PEI 卷，每次启动（含 resume）重新应用参数。注意 64 位 PEI core 会静默跳过 IA32 PEIM；真机 S3 唤醒验证尚待社区回报。见第 8.3 节与 [faq.md](faq.md) |
+| 非 Dell 板 S3 唤醒后解锁丢失 | DXE 驱动只在正常启动被 dispatch，S3 resume 路径不会重新跑 DXE（非 Dell X99 并非必须用 PEI：DXE 方案对正常启动有效）。使用 `turboedge-pei.ffs`（IA32 PEIM）注入 PEI 卷，每次启动（含 resume）重新应用参数。注意 64 位 PEI core 会静默跳过 IA32 PEIM；真机 S3 唤醒验证尚待社区回报。见第 8.3 节与 [faq.md](faq.md) |
 | Dell 机器需要 PEI 模块吗？ | 不需要。Dell PowerEdge 不支持 S3（R730 实测 `powercfg /a` 全部睡眠状态“系统固件不支持此待机状态”）；`dellimg --ffs` 会拒绝 PEIM。 |
-| `dellimg --ffs` 拒绝 PEI 模块 | 预期行为：PEIM 属于主板 PEI 卷，用 UEFITool 手动注入非 Dell 主板；Dell 镜像不需要它。 |
+| `dellimg --ffs` 拒绝 PEI 模块 | 预期行为：PEIM 属于主板 PEI 卷，用 UEFITool 手动注入非 Dell 主板；非 Dell X99 还可用 UEFITool 手动注入 DXE 卷（`turboedge-dxe.ffs`）。Dell 镜像不需要 PEI。 |
 | `tune` 拒绝 `cpu3`..`cpu8` | 模板是旧 v6 双路块（96 字节，2 路），物理节区装不下 336 字节 v7；用 `bake` 生成新的 v7 驱动（8 路 slot）。旧 v6 驱动在 2 路机上的行为与新版一致。 |
 | 13G 镜像里驱动/NVMe 被放进“非默认卷” | 正常：指定的卷放不下时会自动尝试其他有空间的卷（另一个压缩 DXE 卷，再不行外层 FV）并在输出里注明。实测落位见第 8.2 节与 [validation.md](validation.md) |
 | 想确认某 BIOS 版本是否存在静态差异 | 见 [validation.md](validation.md) 第 8 节：105 个版本与 R630 2.19.0 寄存器引用相同；其余 62 个的模块差异逐项列出。静态指纹不是运行追踪，也不属于硬件测试；首次刷写优先用 R630/R730/R730xd 或 R430 的 2.19.0 |
