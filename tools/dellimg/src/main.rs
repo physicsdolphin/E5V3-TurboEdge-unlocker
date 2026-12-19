@@ -134,12 +134,17 @@ struct Args {
     brand_given: bool,
 }
 
-/// `--brand` touches only pure display strings: the boot/setup title module
-/// (identified by its GUID; it has no UI name in flash) and the setup HII
-/// text. Deliberately untouched: the product-family table, the SMBIOS
+/// `--brand` touches only pure display strings. The boot/setup title lives in
+/// different modules per product line — in a GUID-named FFS on R630/T630
+/// class machines, in DellFirmwareManagementDxe elsewhere — plus the setup
+/// HII text. Deliberately untouched: the product-family table, the SMBIOS
 /// builder (Dell's own update packages match "PowerEdge" in the SMBIOS data)
 /// and the ME/ASF blob with its fixed-length OEM slots.
-const BRAND_MODULES: &[&str] = &["45024B26CB90B14A9A80C23328617A37", "DellHiiSetup"];
+const BRAND_MODULES: &[&str] = &[
+    "45024B26CB90B14A9A80C23328617A37",
+    "DellFirmwareManagementDxe",
+    "DellHiiSetup",
+];
 
 fn val<'a>(av: &'a [String], i: &mut usize, flag: &str) -> &'a str {
     *i += 1;

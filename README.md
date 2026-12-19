@@ -104,6 +104,7 @@ The same parameters are environment variables for `cargo dxe` — `TURBOEDGE_COR
 | `--ffs <path>` | insert a driver FFS into `--ffs-fv` (13G: after the last DXE driver; 12G/11G EFIL: at the free-space start after existing files). A TurboEdge DXE already in the image is listed with its parameters and replaced only after a prompt |
 | `--ffs-fv <N>` | volume receiving `--ffs` (default 2 on 13G, 1 on 12G/11G EFIL images) |
 | `--fit-patch` | erase the 306F2 microcode and repair the FIT on 13G images; implied by `--ffs` (rejected explicitly on EFIL images) |
+| `--brand` / `--no-brand` | the boot/setup display strings `PowerEdge` become `TurboEdge` — same length, rewritten in place, **on by default**. Only the boot-title and setup-text modules of each product line are touched; the SMBIOS data (Dell's own update packages match their model check against it), the product-family table and the ME/ASF blob with its fixed-length OEM slots stay stock either way, and the splash logo is an image no string replace can reach |
 | `--hdr-out <path>` | also write the modified `$RBU` `.hdr` wrapper (original 0x54-byte header + modified image + original trailer). Needs an input package/`.hdr` carrying a `$RBU` wrapper; Dell's `.hdr` signature is no longer valid, so flash the raw image (or use a programmer) |
 | `--yes` | answer the overwrite prompt with yes (for scripts); a declined or unanswered prompt writes nothing and exits with code 3 |
 | `--nvme-dir <dir>` | where the `NvmExpressDxe*.ffs` variants are (default: next to the tool) |
