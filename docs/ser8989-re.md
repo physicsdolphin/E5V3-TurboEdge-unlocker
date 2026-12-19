@@ -209,12 +209,12 @@ Immediate/config offsets (DXE): Core/Cache/SA/CPU1 = 897/907/917, VCCIN = 927 (u
 
 | | PEI (`S3TurboHack`) | DXE (`DXETurboHack`) | RAW (`RAWTurboHack`) |
 |---|---|---|---|
-| shape | replaces `PchS3Peim` (271DD6F2-54CB-45E6-8585-8C923C1AC706) | inserted after last DXE driver in FV `8C8CE578-…` | 118-byte 16-bit blob injected into the image |
+| shape | replaces `PchS3Peim` (271DD6F2-54CB-45E6-8585-8C923C1AC706; full analysis in §10) | inserted after last DXE driver in FV `8C8CE578-…` | 118-byte 16-bit blob injected into the image (§11) |
 | sockets | **1 only** | **2 (independent configs)** | 1 only |
 | sleep (S3) | yes | no | yes |
 | rationale | earliest execution timing | MP services / dual socket | no free FFS slot / no new file possible |
 
-The DXE dual-socket driver is a strict superset (its CPU2 payload is gated by processor-count logic and never executes on 1S systems). `turboedge` therefore implements only the DXE behavior plus a UEFI Shell application.
+The DXE dual-socket driver is a strict superset (its CPU2 payload is gated by processor-count logic and never executes on 1S systems). `turboedge` implements the DXE behavior, the UEFI Shell application, and — since v3x4 issue #9 is exactly the S3-resume gap this PEI route fills — the PEI module as well (§10).
 
 ## 9. Known quirks & limitations
 
@@ -224,7 +224,158 @@ The DXE dual-socket driver is a strict superset (its CPU2 payload is gated by pr
 * VCCIN ≠ 1800 mV + previously-enabled FIVR bug: changes apply only after full power-off.
 * `BeepOff` companion utility in S3TurboTool (suggested scan targets: StatusCodeDxe/StatusCodePei/Bds) rewrites `EC 0C 03 EE` beep-on sequences to `0C 24 FC EE` in *other* firmware modules to silence POST beeps — unrelated to driver construction. (Resolves the "StatusCodeDxe body" mystery: it is a user-supplied scan input for that silencer, not a build ingredient.)
 
-## 10. Credits
+## 10. `S3TurboHack` — the PEI module
+
+Full static analysis of `S3TurboTool/S3TurboHack/ser8989_S3TurboHack.ffs` (7630 bytes, S3TurboTool v1.53), done in IDA on the extracted PE32. Cross-checked against a repatched copy circulating in the 华南 X99-ZD4 鸡血 BIOS pack (`60_S3TurboHack.ffs`, same size, **62 bytes different** — every delta is an S3TurboTool-style opcode patch, see §10.5).
+
+This is the module v3x4 issue #9's resolution shipped: the PEI-phase route that re-applies the hack on S3 resume (and on every boot). It is the specification `turboedge-pei` implements — minus the parts noted in §10.6.
+
+### 10.1 Container
+
+FFS file, type `0x06` (**PEIM**), attributes `0x00`, file checksum `0xAA` (fixed), state `0xF8`, size `0x1DCE` (7630). Sections, in order:
+
+| # | Type | Value |
+|---|------|-------|
+| 1 | `0x1B` PEI-DEPEX | `PUSH {01F34D25-4DE2-23AD-3FF3-36353FF323F1} END` |
+| 2 | `0x10` PE32 | the module, 7520 bytes |
+| 3 | `0x15` UI | UTF-16 "ser8989_S3TurboHack" |
+| 4 | `0x14` VERSION | "1.0" |
+
+Two facts worth calling out:
+
+* **The FFS GUID is `PchS3Peim`'s (`271DD6F2-54CB-45E6-8585-8C923C1AC706`)** — the module is distributed as a drop-in *replacement* for the platform PCH S3 PEIM (UEFITool "Replace as is"), which is why miyconst's guide swaps it into that exact slot. All the bookkeeping in §10.4 exists to impersonate the replaced module.
+* The DEPEX GUID `{01F34D25-…}` is **not** the EDK2 `gEfiPeiMpServicesPpiGuid {EE16160A-E8BE-47A6-820A-C6900DB0250A}` — and, verified against a flashed R730 image, **it is not an MP-services PPI at all**. In the Dell 13G firmware the GUID appears 46 times (always inside PEIM DEPEX sections of the PEI FV at `0xdb0000` — DxeIpl, HeciInit, MeUma, SpsPei, Tcg2Pei, …) plus one installed descriptor whose interface is a **23-function table** of get/set-style accessors dispatched through a common core (tag `0/1/2/4/8`, byte reads, byte stores at fixed struct offsets) — nothing MP-shaped (the MP-services PPI has exactly 7 functions, and the PI-spec GUID itself is absent from the whole 16 MB image). It is a config/access PPI of the Intel-reference-code lineage that both Dell 13G and the Chinese AMI X99 boards carry, and ser8989 used it **purely as a dispatch timing anchor** — his module never calls through it. The rewrite keeps exactly that role: anchor for the DEPEX, never invoked (see §10.6). DEPEX opcodes are shared with DXE (PUSH `0x02`, END `0x08`); only the section type differs (`0x1B` vs `0x13`).
+* **Full-firmware re-verification (R730 chip readout, 16 MB)**: enumerating every statically-initialized `EFI_PEI_PPI_DESCRIPTOR` in the image (310 distinct GUIDs after filtering) turns up **no MP-services-shaped interface anywhere in PEI** — the only 7-function interface is the Intel WdtPei watchdog PPI (`{F38D1338-…}`, strings `(Wdt) ReloadAndStartTimer`), and the other short tables are the FFS2/FFS3 volume GUIDs (noise), a 23-fn config PPI (`{01F34D25-…}`), a PCH USB-policy PPI (`{09EA894A-…}`, strings `PchUsbPolicyPpi`), and a MeUma↔UncoreInitPeim 6-fn config pair. There are **zero LAPIC-MMIO or x2APIC ICR writes** (`0xFEE003xx`, `mov ecx,830h`) anywhere in the image; the only AP-wakeup constants (INIT `0x000C4500`, SIPI `0x000C06xx`) sit *inside* `UncoreInitPeim` as private data — internal machinery (S3-resume / per-socket memory training), not an exposed interface. **Conclusion: the Dell PEI phase exposes no processor-switching facility**; dual-socket programming needs the DXE MP-services protocol, exactly as the DXE driver uses.
+
+### 10.2 PE image
+
+IA32 (`machine 0x014C`), PE32 (`magic 0x10B`), subsystem `0x0B`, entry RVA `0x1B60`, section/file alignment `0x20`, image base `0xFFDB14EC`. Two sections:
+
+| # | name | VA | raw | contents |
+|---|------|----|-----|----------|
+| 1 | `.text` (RO, "Not pageable") | `0x220` | `0x1920` | PeiServices bookkeeping + GUID/PPI-descriptor data (§10.4) |
+| 2 | RWX | `0x1B60` | `0x200` (virtual 0x1000) | the hardware stub — **the entry point itself** |
+
+32-bit is not incidental: X99-era AMI firmwares run a **32-bit PEI core** (32-bit PEI + 64-bit DXE is the classic Aptio layout). A 64-bit PEIM would be silently skipped there. Any PEI rewrite targeting these boards must be IA32.
+
+### 10.3 Entry (RVA 0x1B60) — unconditional hardware work
+
+Runs on **every dispatch, normal boot included** — the boot-mode check (§10.4) comes only *after* the hardware work:
+
+```c
+// 1. probe — same two READ commands as §5, values kept in registers/stack
+wrmsr(0x150, 0x80000001_00000000); rdmsr(0x150);      // core caps, status byte saved
+wrmsr(0x150, 0x80000201_00000000); rdmsr(0x150);      // cache caps, status byte saved
+
+// 2. ~180 bytes of NOP sled: the S3TurboTool patch zone. Enabled knobs
+//    (core/cache/SA offsets: mov eax,imm32 / mov edx,cmd / wrmsr) are
+//    spliced into these NOPs by the GUI — the PEI analog of §6.
+
+// 3. turbo ratios — replicate the probed max across all lanes
+wrmsr(0x1AD, replicated); wrmsr(0x1AE, replicated);
+wrmsr(0x1AF, replicated | BIT31);                      // activation semaphore, same as §5
+
+// 4. uncore — read-modify-write of the low dword
+uncore = rdmsr(0x620) hi preserved, low = max|(min<<8);   // stock: max 0x1D (29)
+
+// 5. beep — PIT ch2, divisor 1000 (Medium), the 3000×3000 delay
+//    (repatched copies have this NOPed out)
+
+// 6. VCCIN — default fire-and-forget with the wrmsr NOPed:
+mov eax, 0x773        // 1850 mV quanta, bit31 clear
+mov edx, 0x80000013   // cmd 0x13
+nop; nop              // <- the wrmsr, disabled in stock
+jmp services_tail
+```
+
+**No CPUID, no MSR 0x8B microcode check, no MSR 0x194 OC-lock check anywhere in the module** — it programs blindly and relies on per-machine GUI patching. The Rust rewrite deliberately keeps the DXE driver's precondition set (§7): on a board where the microcode was not removed it no-ops instead of misprogramming.
+
+There is **no MP-services call and no second-socket logic** — the module is BSP-only, single socket (§8's table row explained).
+
+### 10.4 Services tail — PchS3Peim impersonation
+
+After the hardware stub, control jumps into section 1. On IA32 the PEI services table has 4-byte pointers, so offsets are halved versus x64: InstallPpi 24, ReInstallPpi 28, LocatePpi 32, NotifyPpi 36, **GetBootMode 40**, SetBootMode 44, GetHobList 48, CreateHob 52.
+
+* **`GetBootMode() != 17` (`0x11`, BOOT_ON_S3_RESUME)** — normal boot: `CreateHob(PeiServices, 4, 28, &Hob)`, then fill the 28-byte HOB with GUID `{78A83CD3-47D0-8FDE-9E47-4D81B1A09E88}` and a pointer to an `EFI_PEI_PPI_DESCRIPTOR { Flags = 0x80000020, Guid = &{A9338F26-CCCD-48BE-8817-86053AC32ED6}, Ppi = sub_…18DE }` (three more GUID constants sit next to it in `.text`). This re-creates the bookkeeping the real PchS3Peim would have produced.
+* **`== 17`** — S3 resume: GetHobList (+48) and walk the HOB list (`sub_FFDB1AEB`: scan for type 4, step by the u16 length at +2, terminator `0xFFFF`), then a GUID-match loop over matches (full body not chased — replacement minutiae only).
+
+None of this tail is needed when the module ships under its **own GUID** (insert into the PEI FV) instead of impersonating PchS3Peim — the platform keeps its real PCH S3 PEIM and its bookkeeping.
+
+### 10.5 The 62-byte diff: stock vs the 华南 `60_` copy
+
+Every delta is an S3TurboTool-style patch (§6 model) inside the entry stub — proving the payload encodings are identical to the DXE driver's:
+
+| offset | stock v1.53 | `60_` repatch | meaning |
+|--------|-------------|---------------|---------|
+| 0x1CE3/0x1CE8 | `90 90` + `b8 00000000` | `0F 30` + `b8 00 00 40 F8` | cache-offset write enabled, payload `0xF8400000` (≈ −30 mV) |
+| 0x1D2C | `1D 1D` + beep code | `1E 1E` + 44×NOP | uncore max 29→30, beep silenced |
+| 0x1D64 | `73 07 00 00` + `90 90` | `3F 07 00 80` + `0F 30` | VCCIN 1850 mV → **1800 mV + FIVR-bug bit31 (`0x8000073F`)** — byte-identical to `vccin_payload(1800, svid_disable=true)` |
+
+### 10.6 Rewrite deltas (deliberate)
+
+| ser8989 PEI module | `turboedge-pei` |
+|--------------------|-----------------|
+| FFS GUID = PchS3Peim (replace-only) | own GUID — insert into the PEI FV; PchS3Peim stays intact |
+| knobs patched as opcode bytes per machine | `TECF` parameter block in `.tepara`, rewritten by `bake`/`tune` |
+| no CPUID/microcode/OC-lock checks | full §7 precondition set |
+| socket 0 only — by necessity, not choice: the boards' PEI exposes no MP-services interface he could have used | dual path: full per-package programming (DXE parity) on boards exposing the PI-spec MP-services PPI `{EE16160A-…}`; BSP-only socket-0 pass where only the `{01F34D25-…}` anchor exists (§10.1 — that PPI is not MP services) |
+| DEPEX on the `{01F34D25-…}` PPI alone | `PUSH {EE16160A-…} OR PUSH {01F34D25-…} END` — dispatch on whichever of the two the board installs |
+| every-boot + PchS3Peim impersonation tail | every-boot, no impersonation (own GUID) |
+
+## 11. `RAWTurboHack` — the 16-bit RAW blob
+
+Full linear decode of `S3TurboTool/RAWTurboHack/ser8989_RAWTurboHack.bin` (**118 bytes**, v1.53). This is the third delivery route (§8): a raw 16-bit blob S3TurboTool injects directly into the BIOS image when there is no free FFS slot in either volume — hooked into a 16-bit execution path (bootblock/legacy), which is also why it covers S3 resume: every S3 restart passes the reset vector in 16-bit mode.
+
+### 11.1 The whole blob, disassembled
+
+16-bit real-mode-compatible, position-independent, **register-only**: `66`-prefixed 32-bit operand forms + `rdmsr`/`wrmsr`, no memory, no stack, no segment setup — callable anywhere a 16-bit hook can reach it. The same opcode-patching model as §6: five `90 90` sites stand in for the `wrmsr` of each disabled knob; S3TurboTool enables a knob by writing `0F 30` over the NOPs and rewriting the payload immediates.
+
+| offset | sequence | knob | stock |
+|--------|----------|------|-------|
+| 0x00 | `mov ecx,0x150; mov eax,0xFAE00000; mov edx,0x80000211; 90 90` | cache offset −40 mV (quanta `0xFAE0`) | **disabled** |
+| 0x14 | `mov eax,0xFAE00000; mov edx,0x80000011; 90 90` | core offset −40 mV | **disabled** |
+| 0x22 | `mov eax,0xFF400000; mov edx,0x80000311; 90 90` | SA offset −5 mV (quanta `0xFF40`) | **disabled** |
+| 0x30 | `mov eax,0x773; mov edx,0x80000013; 90 90` | VCCIN 1850 mV, no FIVR-bug bit — same stock value as the PEI module (§10.3) | **disabled** |
+| 0x3E | `mov ecx,0x620; rdmsr; mov eax,0x121E; 90 90` | uncore 12..30 (`max\|(min<<8)` = `0x121E`, high dword preserved by the leftover `edx` from `rdmsr` — exactly our `Step::MsrWriteLowPreserveHigh`) | **disabled** |
+| 0x4E | `mov eax,0xFFFFFFFF; mov edx,eax; mov ecx,0x1AD; wrmsr; inc ecx; wrmsr; inc ecx; wrmsr` | turbo unlock: ratio `0xFF` in every lane of 0x1AD/0x1AE/0x1AF (bit 63 of 0x1AF set = activation) | **active** |
+| 0x6A | `mov ecx,0x194; rdmsr; bts eax,0x14; wrmsr` | OC lock (bit 20) after the unlock | **active** |
+
+Total 118 bytes, fully accounted for; five patch sites at `0x12 / 0x20 / 0x2E / 0x3C / 0x4C`. Every payload matches the family encodings elsewhere in this document: `0xFAE00000` = −40 mV (§5.1 quanta table), `0x773` = 1850 mV (§5.2), `0x121E` = max 30 / min 18, `0xFF`-filled ratio lanes, `BIT20` lock.
+
+### 11.2 What it does not have
+
+No CPUID gate, no microcode/OC-lock precondition, no mailbox status read-back, no beep, no ConOut, no MP/BSP switching (single package, BSP only — like the PEI module, §10.3). It is the same unlock sequence in its smallest possible carrier: whoever injects it chooses the hook point, and whoever patches it chooses the knobs.
+
+### 11.3 Applicability to this project
+
+None for Dell: 13G images are UEFI-only flows with Dell-proprietary boot code — there is no 16-bit hook a third party can reach, and no S3 to cover. The RAW route is the X99 modding scene's last resort for boards whose PEI *and* DXE volumes are full. Our delivery matrix already spans the two FFS routes (`turboedge-dxe` + `turboedge-pei`); the RAW blob needs no rewrite and is documented here only to complete the ser8989 family picture.
+
+### 11.4 Reconstructed source
+
+The blob is small enough to reconstruct exactly: [docs/rawturbohack-recon.asm](rawturbohack-recon.asm) is an annotated NASM listing (BITS 16, one `MWR_OR_NOP` macro per knob = the two-NOP patch site) that assembles **byte-identical** to the original 118-byte image (verified). C equivalent:
+
+```c
+// 16-bit stub; every write is fire-and-forget — no status read-back anywhere.
+// Stock: the four mailbox/uncore writes are NOPped out (patch sites), the
+// ratio/lock writes are live.
+void rawturbohack(void)
+{
+    wrmsr(0x150, 0xFAE00000, 0x80000211);            // cache offset -40 mV   [disabled]
+    wrmsr(0x150, 0xFAE00000, 0x80000011);            // core  offset -40 mV   [disabled]
+    wrmsr(0x150, 0xFF400000, 0x80000311);            // SA    offset  -5 mV   [disabled]
+    wrmsr(0x150, 0x00000773, 0x80000013);            // VCCIN 1850 mV         [disabled]
+    wrmsr(0x620, (rdmsr(0x620) & 0xFFFFFFFF00000000) | 0x121E);   // min18/max30 [disabled]
+    wrmsr(0x1AD, 0xFFFFFFFFFFFFFFFF);                // every ratio lane = 0xFF
+    wrmsr(0x1AE, 0xFFFFFFFFFFFFFFFF);
+    wrmsr(0x1AF, 0xFFFFFFFFFFFFFFFF);                // bit 63 arms the table
+    wrmsr(0x194, rdmsr(0x194) | BIT20);              // OC lock, sticky
+    // no return: 118 bytes end here
+}
+```
+
+Prerequisites and session semantics (zero internal checks; the conditions are external): the blob only runs if the injector placed it on a 16-bit execution path of the boot socket's BSP — and it only *takes effect* where the 306F2 microcode has been removed (otherwise the mailbox silently refuses the writes it never checks). OC lock makes it a once-per-power-session carrier: after the first run, ratio/offset re-writes inside the same session are silently blocked, while S3 resume (which clears all MSR state) replays cleanly.
+
+## 12. Credits
 
 * **ser8989 (Sergey Bakaev)** — original S3TurboHack/DXETurboHack/RAWTurboHack driver and S3TurboTool v1.53, released and supported on the [4PDA forum](https://4pda.to/forum/index.php?showtopic=1015953) (Russian, February 2021). This document describes how the closed-source binary behaves; no original code or binaries are distributed in this repo.
 * [`freecableguy/v3x4`](https://github.com/freecableguy/v3x4) (GPL-3.0) — independent open-source Haswell-EP implementation whose public documentation of the same OC mailbox commands corroborates this analysis (consulted for documentation only).

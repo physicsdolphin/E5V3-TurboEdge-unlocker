@@ -75,5 +75,6 @@ Dell 12G（Rx20，8 MiB 镜像）和 11G（Rx10，4 MiB 镜像）PowerEdge 的 B
 * 降压过多导致死机的应急方案：换上一颗 E5 **v4** CPU 即可正常亮机——所有鸡血补丁都不影响 v4：被擦除的只是 Haswell-EP 家族（306F2/F3/F4）微码，v4 的 406F1 微码原样保留，注入的驱动检查 CPUID 后在 v4 上直接空操作。亮机之后刷回官方镜像，或改低降压参数重刷。
 * FIVR 偏移是易失的（重启即清零）；OC lock 在复位前保持。锁置位后，运行时调参器无法再编程倍频——重启重试。
 * FIVR "bug"（SVID 遥测屏蔽）只在 VCCIN 1800 mV 时生效；其他 VCCIN 值需要**完全断电**后生效，热重启不行。
-* Dell PowerEdge 不支持 S3 待机，因此故意不包含 ser8989 的 S3-resume DEPEX 路径。
+* Dell PowerEdge 不支持 S3 待机（R730 实测：Windows `powercfg /a` 报告 S1/S2/S3/休眠/S0 低电量待机全部"系统固件不支持此待机状态"），因此 Dell 镜像管线故意不包含 ser8989 的 S3-resume DEPEX 路径，也不注入 PEI 模块——`turboedge-pei` 是给支持 S3 的非 Dell 主板准备的（见下一条）。
+* **`turboedge-pei`（PEI 模块）**：DXE 驱动只在正常启动被 dispatch，S3 resume 路径不会重新跑 DXE——睡眠唤醒后解锁丢失。这是 [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) 的痛点，上游与 ser8989 的解法都是在 PEI 阶段再放一个模块（`S3TurboHack`，逆向见 [docs/ser8989-re.md](docs/ser8989-re.md) §10）。我们的 PEIM 与 DXE 驱动共用同一参数块和同一套前条件，每次启动（含 resume）重新应用；注入方法、单路/多路行为与注意事项见 README「非 Dell 主板（PEI 模块）」。注意它是 IA32 模块——X99 时代 AMI 固件是 32 位 PEI core，64 位 PEI 固件会静默跳过它。
 * 仅支持 E5 **v3** CPU（CPUID 306F2/F3/F4：量产与 ES/QS 步进都放行，门槛与 freecableguy/v3x4 一致）。v4（Broadwell，406F1）不受底层硬件漏洞支持——驱动检查 CPUID 后会礼貌拒绝（这正是上一条 v4 应急亮机能工作的原因）。

@@ -16,7 +16,7 @@
 
 * **真机验证**：R730（双 E5-2643 v3，BIOS 2.19.0）——ser8989 血统补丁驱动与本项目的 `turboedge-dxe` 驱动先后在同一台机器上验证；Rust 驱动的逐核心数倍频档位（CPU1 37/37/36/36/35/35，CPU2 34/34/33/33/32/32）、单路 SVID 屏蔽 + 单路固定 VCCIN、双路独立 uncore 窗口、核心电压偏置全部在 OS 内确认生效。R720（12G）的 NVMe 插入镜像已实机刷写运行。
 * **结构验证**：13G 全系 **167 / 167** 版本、12G/11G 全系 **200 / 200** 版本通过完整管线（金标准镜像逐字节核对）。
-* **未验证**：除上述机器之外的硬件；4 路/8 路机的多路枚举（参数块 v7 已结构级测试，2 路机行为与旧版完全一致）；与验证镜像存在静态差异的版本清单见 [docs/faq.md](docs/faq.md)。
+* **未验证**：除上述机器之外的硬件；4 路/8 路机的多路枚举（参数块 v7 已结构级测试，2 路机行为与旧版完全一致）；`turboedge-pei` PEIM（构建、FFS 容器与参数管线已验证，真机 S3 唤醒验证等有 X99/非 Dell 板的用户回报）；与验证镜像存在静态差异的版本清单见 [docs/faq.md](docs/faq.md)。
 
 ## 组成
 
@@ -24,24 +24,28 @@
 |---|---|
 | `src/turboedge-core` | `no_std` 协议库：OC mailbox 命令、电压/SVID 编码、MSR 计划、前条件检查、`TECF` 参数块格式——24 个单元测试对齐真机验证过的载荷 |
 | `src/turboedge-dxe` | UEFI boot-service 驱动，BIOS 注入用的 FFS 载荷。最多 8 路独立参数、**设计上不碰 ConOut**、DEPEX 仅依赖 MP Services |
+| `src/turboedge-pei` | UEFI PEI 模块（**IA32** PEIM，面向 32 位 PEI core 的非 Dell 主板）：每次启动（含 S3 resume）重新应用参数，补上 DXE 驱动在睡眠唤醒后不被 dispatch 的缺口（[v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) 的解法；ser8989 `S3TurboHack` 的净室重写，逆向见 [docs/ser8989-re.md](docs/ser8989-re.md) §10） |
 | `src/turboedge-efi` | UEFI Shell 应用：从 U 盘做运行时调参与逐路诊断 |
-| `tools/dellimg` | 跨平台 Rust 镜像管线，单一二进制：读官方升级包、提取镜像、插入 `NvmExpressDxe` / 驱动 FFS、擦除 306F2 微码并修复 FIT、`bake`/`tune`/`verify`——27 个单元测试 |
+| `tools/dellimg` | 跨平台 Rust 镜像管线，单一二进制：读官方升级包、提取镜像、插入 `NvmExpressDxe` / 驱动 FFS、擦除 306F2 微码并修复 FIT、`bake`（含 `--pei`）/`tune`/`verify`——30 个单元测试 |
 | `tools/nvmexpressdxe` | 供 `dellimg --nvme` 选择的 `NvmExpressDxe` 驱动变体（[出处说明](tools/nvmexpressdxe/README.md)） |
 
 ## 快速开始
 
 ```bash
-# 宿主机单元测试：turboedge-core 24 个，dellimg 27 个
+# 宿主机单元测试：turboedge-core 24 个，dellimg 30 个
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
 # 构建 UEFI 前端（.cargo/config.toml 里的别名）；构建可复现
 cargo uefi          # target/x86_64-unknown-uefi/release/turboedge-dxe.efi + turboedge-efi.efi
+rustup target add i686-unknown-uefi
+cargo pei           # target/i686-unknown-uefi/release/turboedge-pei.efi（IA32 PEIM，见「非 Dell 主板」）
 # 构建镜像工具；一条命令即可带参编译驱动并打包
 cargo build --release --manifest-path tools/dellimg/Cargo.toml
 d=tools/dellimg/target/release/dellimg            # Windows 加 .exe
 $d bake dist/turboedge-dxe.ffs                    # 默认 = 真机验证过的 R630 预设
 $d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33 beep low
+$d bake --pei dist/turboedge-pei.ffs              # PEIM 同一套参数；供 UEFITool 注入非 Dell 主板
 
 # 官方 Dell 包 -> 补丁镜像 -> 校验（固件永远不出你的机器）
 $d BIOS_KM6P8_WN64_2.19.0.EXE --ffs dist/turboedge-dxe.ffs --out r630.bin                   # R630 / R730 / R730xd
@@ -56,6 +60,8 @@ $d verify r630.bin r430.bin
 | `turboedge-dxe.efi` | `17dc94f2551c58c22944ee6d1f25506a83c4d239e5a9e4ab0cc0ca06dab7b439` |
 | `turboedge-dxe.ffs` | `8958a3998be45ede4c17d111390a29e6743a480ac39ac6e31ac7756365f04814` |
 | `turboedge.efi` | `8ba6a6eb515ac2f959dfd15e7c994fe12ef29982bc7aa0e9cdc8eab6556c3e8a` |
+| `turboedge-pei.efi` | `e71d5fe3b0398a200ea5ace7280bd9af8d1581d7d648b37433d34d3c9fa95234` |
+| `turboedge-pei.ffs` | `ce13a37b9c86f87f13b5741905c24f8046f94715adb4e523551176c72befc384` |
 
 ### 驱动参数
 
@@ -97,7 +103,17 @@ $d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...       # �
 | `--brand` / `--no-brand` | POST 横幅型号行 `PowerEdge` → `TurboEdge`，等长原位、**默认开启**（见 [docs/faq.md](docs/faq.md)） |
 | `--hdr-out <path>` | 同时写 `$RBU` `.hdr` 包装（Dell 签名失效，请刷裸镜像） |
 | `--yes` | 脚本模式自动确认覆盖 |
-| `bake` / `tune` / `pack` / `params` / `info` / `verify` | 见上方说明与 `dellimg --help` |
+| `bake` / `tune` / `pack` / `pack-pei` / `params` / `info` / `verify` | 见上方说明与 `dellimg --help`；`--ffs` 会拒绝 PEIM（Dell 镜像不需要它） |
+
+### 非 Dell 主板（PEI 模块）
+
+`turboedge-pei.ffs` 与 Dell 镜像管线无关——它是给**手动改装的非 Dell 主板**（X99 工作站等）准备的第二个产物：DXE 驱动只在正常启动被 dispatch，S3 唤醒后整机回到锁死状态；PEIM 在 PEI 阶段跑，唤醒路径也逃不掉。这是 [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) 讨论并验证过的方案（上游用 S3TurboTool 的 PEI 模块 + UEFITool 注入），也是 miyconst 指南里单路用户「只注一个 PEI 模块」的用法。
+
+* **注入**：UEFITool 打开 BIOS，把 `turboedge-pei.ffs` 插入 PEI 卷（Insert after 任意 PEIM）；PEI 卷没有空位时也可以对现有 `PchS3Peim` 做 Replace as is（我们的模块用**自己的 GUID**，不依赖替换位；替换会让平台失去真正的 PCH S3 恢复模块，优先选插入）。与 `turboedge-dxe.ffs` 同装没有冲突：PEI 先跑，DXE 看到 OC lock 已置位会自动跳过。
+* **前置**：与 X99 鸡血改板一致——微码工具移除 306F2 微码，否则模块按前条件礼貌拒绝（安全空操作）。
+* **单路/多路**：装有 PI 规范 MP-services PPI（`EE16160A-…`）的板子按 package 逐路编程，与 DXE 驱动同能力；只装 AMI 变体 PPI 的板子按 BSP 只编程第一路——这正是 ser8989 PEI 模块的能力上限，其余各路由 DXE 驱动在正常启动补齐。
+* **Dell 不需要它**：Dell PowerEdge 无 S3（R730 实测 `powercfg /a` 全部睡眠状态固件不支持），`dellimg --ffs` 因此明确拒绝 PEIM。
+* **注意**：IA32 PEIM 在 64 位 PEI core 的固件上不会被 dispatch（X99 时代 AMI 固件几乎都是 32 位 PEI）；双产物同装时建议 PEI 版 `beep off`，免得一声变两声。真机 S3 验证待社区回报（见「状态」）。
 
 镜像已处理过可以再喂回来增量操作（顺序任意、分步与一次执行等价）；已生效的变换报告 `ALREADY DONE` 且不动镜像；镜像里永远不会出现两个 TurboEdge 驱动。原理、压缩流与可复现性说明见 [docs/faq.md](docs/faq.md)。
 
@@ -105,7 +121,7 @@ $d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...       # �
 
 * [docs/faq.md](docs/faq.md) —— 工作原理（微码与 OC mailbox）、验证机器与两轮真机验证、13G 167 版本 / 12G·11G 200 版本的结构验证细节、压缩流与可复现性、安全须知
 * [docs/dellimg.md](docs/dellimg.md) —— dellimg 全量参数说明：命令、镜像变换、驱动参数（bake/tune）、`TURBOEDGE_*` 环境变量与默认值、典型工作流
-* [docs/ser8989-re.md](docs/ser8989-re.md) —— ser8989 DXETurboHack 完整逆向报告（本项目实现的规范）
+* [docs/ser8989-re.md](docs/ser8989-re.md) —— ser8989 DXETurboHack 完整逆向报告，附 S3TurboHack PEI 模块分析（§10；本项目实现的规范）
 
 ## 致谢
 

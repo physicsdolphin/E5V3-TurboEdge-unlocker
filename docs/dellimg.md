@@ -10,9 +10,10 @@
 
 ```
 dellimg <package.exe|package.BIN|payload.hdr|image.bin> --out <out.bin> [transforms...]
-dellimg bake <out.ffs> [--repo <dir>] [--] <parameters...>
+dellimg bake [--pei] <out.ffs> [--repo <dir>] [--] <parameters...>
 dellimg tune <template.ffs> <out.ffs> [--] <parameters...>
 dellimg pack <in.efi> <out.ffs>
+dellimg pack-pei <in.efi> <out.ffs>
 dellimg params <file>...
 dellimg info [--tsv] <file>...
 dellimg verify <image.bin>...
@@ -21,10 +22,11 @@ dellimg verify <image.bin>...
 | 命令 | 作用 |
 |---|---|
 | `<输入> --out <输出>` | 提取镜像并应用变换。输入按**内容**识别（不按扩展名）：官方 `.exe` 安装包、`payload/*.hdr`、带 `$RBU` 包装的 `.BIN`、裸镜像均可。没有变换时输出 = 提取结果。已处理过的镜像可以喂回来继续增量操作（如从芯片读出构建、保留 NVRAM） |
-| `bake` | 带参数编译 TurboEdge DXE 并包进 FFS（需要仓库源码；用隔离的 `target/bake` 目录，不污染共享构建缓存）。产出 v7 参数块（8 路 slot）。`--repo` 指定源码仓库位置（默认上溯当前目录） |
-| `tune` | 不需要编译器：读模板 FFS，只重写 `TECF` 参数块及其校验和，其余与 `bake` 产出逐字节相同。v7 模板写回 v7（336 字节，8 路）；旧 v6 双路模板（96 字节节区装不下 336）写回 v6 并拒绝 `cpu3`..`cpu8`——8 路参数请 `bake` 新驱动 |
-| `pack` | 把一个 PE 驱动（`.efi`）包进 FFS 容器 |
-| `params` | 显示驱动（`.efi`/`.ffs`）、安装包或镜像内 TurboEdge DXE 携带的参数（无参数块则如实报告） |
+| `bake` | 带参数编译 TurboEdge DXE 并包进 FFS（需要仓库源码；用隔离的 `target/bake` 目录，不污染共享构建缓存）。产出 v7 参数块（8 路 slot）。`--repo` 指定源码仓库位置（默认上溯当前目录）。**`--pei`**（作为第一个参数）改为编译 `turboedge-pei`（`i686-unknown-uefi`，需要 `rustup target add i686-unknown-uefi`）并打包成 PEIM FFS（type `0x06`）：同一套参数、同一套默认值，供 UEFITool 注入非 Dell 主板的 PEI 卷（PEI depex = `PUSH {PI-spec MP-services PPI} OR PUSH {AMI 变体} END`）。参数块在 PEI 与 DXE 产物之间不通用——各自 `bake`/`tune` |
+| `tune` | 不需要编译器：读模板 FFS，只重写 `TECF` 参数块及其校验和，其余与 `bake` 产出逐字节相同。v7 模板写回 v7（336 字节，8 路）；旧 v6 双路模板（96 字节节区装不下 336）写回 v6 并拒绝 `cpu3`..`cpu8`——8 路参数请 `bake` 新驱动。对 PEIM 模板同样适用（类型无关，按 `TECF` 定位） |
+| `pack` | 把一个 PE 驱动（`.efi`）包进 DXE 驱动 FFS 容器（type `0x07`，DEPEX 仅 MP Services） |
+| `pack-pei` | 把一个 PE 模块（`.efi`）包进 PEIM FFS 容器（type `0x06`，PEI depex = 两个 MP-services PPI 的 OR） |
+| `params` | 显示驱动（`.efi`/`.ffs`）、安装包或镜像内 TurboEdge 携带的参数（DXE 与 PEIM 一视同仁；无参数块则如实报告） |
 | `info` | 报告镜像构成（架构、卷布局、已做的变换、驱动参数），不改任何东西；`--tsv` 输出制表符格式（表头 `INFO_TSV_HEADER`）便于脚本处理 |
 | `verify` | 重新解析成品镜像，逐项校验和检查，输出 PASS/FAIL。**每次刷写前务必跑** |
 
@@ -36,7 +38,7 @@ dellimg verify <image.bin>...
 |---|---|
 | `--nvme 5\|4\|small\|min` | 插入指定的 `NvmExpressDxe` 变体；镜像里已有的任何 `NvmExpressDxe` **先移除**再插入。变体差异与适用机型见 [tools/nvmexpressdxe/README.md](../tools/nvmexpressdxe/README.md) |
 | `--nvme-fv <N>` | 接收 `--nvme` 的卷（默认 1）。13G 镜像：1、2、… 是压缩 DXE 卷，0 是外层 FV；12G/11G EFIL 镜像：1、… 是内嵌 DXE 卷（通常只有卷 1） |
-| `--ffs <path>` | 把驱动 FFS 插入 `--ffs-fv`（放在已有文件之后的自由空间）。镜像里已有 TurboEdge DXE 时：先列出其参数，确认后替换（`--yes` 跳过询问）。13G 上隐含 `--fit-patch` |
+| `--ffs <path>` | 把驱动 FFS 插入 `--ffs-fv`（放在已有文件之后的自由空间）。镜像里已有 TurboEdge DXE 时：先列出其参数，确认后替换（`--yes` 跳过询问）。13G 上隐含 `--fit-patch`。**给 PEIM 会直接拒绝**——PEI 模块属于主板 PEI 卷，用 UEFITool 注入，Dell 镜像不需要它（Dell 无 S3） |
 | `--ffs-fv <N>` | 接收 `--ffs` 的卷（13G 默认 2，EFIL 默认 1） |
 | `--fit-patch` | 擦除 Haswell-EP 家族微码（306F2 量产步进 + 306F3/F4 ES/QS 步进）+ 修复 FIT 表（仅 13G；`--ffs` 隐含此步）。这是唯一的永久 flash 改动，刷回官方镜像即还原。406F1（Broadwell）补丁不动——那是 v4 应急亮机的机制 |
 | `--brand` / `--no-brand` | 平台表（`DpiPlatformIdPei`，POST 横幅行——与 BIOS 版本、iDRAC IP 同行显示——的字符串来源）里 `PowerEdge` → `TurboEdge`：等长原位覆写，**默认开启**；`--no-brand` 保持原样。其余任何模块的字符串一律不动（PK 证书里的 ASCII "Dell UEFI PK PowerEdge" 也不碰） |
@@ -143,6 +145,12 @@ $d BIOS_XXX_WN64_2.9.0.EXE --nvme 4 --out r720.bin && $d verify r720.bin
 # 诊断：镜像里是什么、驱动带了什么参数
 $d info r730.bin
 $d params r730.bin
+
+# 非 Dell 主板（X99 等）：PEI 模块，供 UEFITool 注入 PEI 卷（Dell 镜像不用它）
+rustup target add i686-unknown-uefi
+$d bake --pei dist/turboedge-pei.ffs -- core -50 uncore 12 33     # 默认预设省略参数即可
+$d tune dist/turboedge-pei.ffs pei.ffs -- core -50 uncore 12 33   # 无编译器改参，同样适用
+$d params dist/turboedge-pei.ffs
 ```
 
 硬件生效语义（哪些易失、哪些永久、OC lock 的粘性、VCCIN 1800 的特殊性）见 [faq.md](faq.md) 安全须知与工作原理章节；变砖恢复（SOP-16 编程器、iDRAC 带外救砖、v4 应急亮机）见安全须知。

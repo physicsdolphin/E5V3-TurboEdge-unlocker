@@ -16,7 +16,7 @@ A clean-room Rust rewrite of the closed-source `ser8989` DXETurboHack driver (S3
 
 * **Hardware-verified**: R730 (dual E5-2643 v3, BIOS 2.19.0) — the ser8989-lineage patched driver and this project's `turboedge-dxe` driver were validated on the same machine in sequence; the Rust driver's per-core-count turbo bins (CPU1 37/37/36/36/35/35, CPU2 34/34/33/33/32/32), per-socket SVID disable + fixed VCCIN, per-socket uncore windows and a core offset were all confirmed from the OS. R720 (12G): the NVMe insertion image was flashed and is running.
 * **Structurally verified**: the full pipeline passes on **167 / 167** 13G BIOS versions and **200 / 200** 12G/11G BIOS versions (byte-checked against golden images).
-* **Not verified**: hardware other than the machines above; the multi-socket enumeration of 4-/8-way boards (the v7 parameter block is structurally tested; 2-socket behavior is unchanged from the previous release); the list of versions that differ statically from the validated image is in [docs/faq.md](docs/faq.md).
+* **Not verified**: hardware other than the machines above; the multi-socket enumeration of 4-/8-way boards (the v7 parameter block is structurally tested; 2-socket behavior is unchanged from the previous release); the `turboedge-pei` PEIM (build, FFS container and parameter pipeline verified; real-machine S3-resume validation awaits reports from X99 / non-Dell owners); the list of versions that differ statically from the validated image is in [docs/faq.md](docs/faq.md).
 
 ## What is in the box
 
@@ -24,24 +24,28 @@ A clean-room Rust rewrite of the closed-source `ser8989` DXETurboHack driver (S3
 |---|---|
 | `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, the `TECF` parameter-block format — 24 unit tests aligned to hardware-validated builds |
 | `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Up to 8 independently parameterized sockets, **no ConOut by design**, MP-Services-only DEPEX |
+| `src/turboedge-pei` | UEFI PEI module (**IA32** PEIM, aimed at non-Dell boards with 32-bit PEI cores): re-applies the parameters on every boot, S3 resume included — the piece that closes the gap where a DXE driver is never dispatched after waking from sleep (the fix discussed in [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9); a clean-room rewrite of ser8989's `S3TurboHack`, analysis in [docs/ser8989-re.md](docs/ser8989-re.md) §10) |
 | `src/turboedge-efi` | UEFI Shell application: runtime tuning and per-socket diagnostics from a USB stick |
-| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official packages, insert `NvmExpressDxe` / driver FFS files, erase the 306F2 microcode and repair the FIT, `bake`/`tune`/`verify` — 27 unit tests |
+| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official packages, insert `NvmExpressDxe` / driver FFS files, erase the 306F2 microcode and repair the FIT, `bake` (with `--pei`)/`tune`/`verify` — 30 unit tests |
 | `tools/nvmexpressdxe` | `NvmExpressDxe` driver variants selectable through `dellimg --nvme` ([provenance](tools/nvmexpressdxe/README.md)) |
 
 ## Quick start
 
 ```bash
-# host-side unit tests: 24 in turboedge-core, 27 in dellimg
+# host-side unit tests: 24 in turboedge-core, 30 in dellimg
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
 # build the UEFI front-ends (aliases in .cargo/config.toml); reproducible builds
 cargo uefi          # target/x86_64-unknown-uefi/release/turboedge-dxe.efi + turboedge-efi.efi
+rustup target add i686-unknown-uefi
+cargo pei           # target/i686-unknown-uefi/release/turboedge-pei.efi (IA32 PEIM, see "Non-Dell boards")
 # build the image tool; one command compiles the driver with the given parameters and wraps it
 cargo build --release --manifest-path tools/dellimg/Cargo.toml
 d=tools/dellimg/target/release/dellimg            # add .exe on Windows
 $d bake dist/turboedge-dxe.ffs                    # defaults = the validated R630 preset
 $d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33 beep low
+$d bake --pei dist/turboedge-pei.ffs              # same parameters in the PEIM; for UEFITool on non-Dell boards
 
 # official Dell package -> patched image -> verify (the firmware never leaves your machine)
 $d BIOS_KM6P8_WN64_2.19.0.EXE --ffs dist/turboedge-dxe.ffs --out r630.bin                   # R630 / R730 / R730xd
@@ -56,6 +60,8 @@ The default build in `dist/` (identical sources give identical bytes; a driver b
 | `turboedge-dxe.efi` | `17dc94f2551c58c22944ee6d1f25506a83c4d239e5a9e4ab0cc0ca06dab7b439` |
 | `turboedge-dxe.ffs` | `8958a3998be45ede4c17d111390a29e6743a480ac39ac6e31ac7756365f04814` |
 | `turboedge.efi` | `8ba6a6eb515ac2f959dfd15e7c994fe12ef29982bc7aa0e9cdc8eab6556c3e8a` |
+| `turboedge-pei.efi` | `e71d5fe3b0398a200ea5ace7280bd9af8d1581d7d648b37433d34d3c9fa95234` |
+| `turboedge-pei.ffs` | `ce13a37b9c86f87f13b5741905c24f8046f94715adb4e523551176c72befc384` |
 
 ### Driver parameters
 
@@ -97,7 +103,17 @@ A knob without a socket number applies to socket 1, and every socket not address
 | `--brand` / `--no-brand` | the POST banner's model line changes `PowerEdge` to `TurboEdge` — same length, in place, **on by default** (see [docs/faq.md](docs/faq.md)) |
 | `--hdr-out <path>` | also write the `$RBU` `.hdr` wrapper (Dell's signature becomes invalid; flash the raw image) |
 | `--yes` | answer the overwrite prompt with yes (for scripts) |
-| `bake` / `tune` / `pack` / `params` / `info` / `verify` | see above and `dellimg --help` |
+| `bake` / `tune` / `pack` / `pack-pei` / `params` / `info` / `verify` | see above and `dellimg --help`; `--ffs` refuses a PEIM (Dell images need none) |
+
+### Non-Dell boards (the PEI module)
+
+`turboedge-pei.ffs` is independent of the Dell image pipeline — it is the second artifact, for **hand-modded non-Dell boards** (X99 workstations and the like): the DXE driver is dispatched on normal boots only, so after waking from S3 the machine is locked again; a PEIM runs in the PEI phase, which the resume path cannot skip. This is the approach discussed and validated in [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) (upstream shipped S3TurboTool's PEI module via UEFITool), and the single-socket "inject one PEI module only" flow of miyconst's guide.
+
+* **Injection**: open the BIOS with UEFITool, insert `turboedge-pei.ffs` into the PEI volume (Insert after any PEIM); if the PEI volume has no room, `PchS3Peim` can be replaced as is (our module carries **its own GUID** and does not depend on the replaced slot; replacing does remove the platform's real PCH S3 module, so prefer inserting). Coexists cleanly with `turboedge-dxe.ffs`: PEI runs first and the DXE driver skips itself once it sees the OC lock set.
+* **Prerequisite**: the same as any X99 unlock mod — remove the 306F2 microcode with mmtool; without it the module politely refuses (a safe no-op) via its precondition checks.
+* **Single/multi socket**: boards exposing the PI-spec MP-services PPI (`EE16160A-…`) get per-package programming with the same capability as the DXE driver; boards with only the AMI-variant PPI get a BSP-only pass on the first socket — exactly the ceiling of ser8989's own PEI module, and the DXE driver covers the rest on normal boots.
+* **Dell does not need it**: Dell PowerEdge has no S3 (on an R730, `powercfg /a` reports every sleep state unsupported by the firmware), and `dellimg --ffs` therefore refuses a PEIM outright.
+* **Notes**: an IA32 PEIM is silently skipped by a 64-bit PEI core (X99-era AMI firmwares are almost all 32-bit PEI); with both artifacts injected, bake the PEI one with `beep off` so one beep does not become two. Real-machine S3 validation awaits community reports (see Status).
 
 An image that already went through `dellimg` can be fed back in for the next step, in any order; steps done one at a time give the same image as one run. A transform already in effect is reported (`ALREADY DONE`) and leaves the image alone, and an image never ends up with two TurboEdge drivers. Principles, compression streams and reproducibility: [docs/faq.md](docs/faq.md).
 
@@ -105,7 +121,7 @@ An image that already went through `dellimg` can be fed back in for the next ste
 
 * [docs/faq.md](docs/faq.md) — working principles (microcode patches and the OC mailbox), the validation machines and both hardware campaigns, the 13G (167 versions) and 12G/11G (200 versions) structural-validation details, compression streams and reproducibility, safety notes
 * [docs/dellimg.md](docs/dellimg.md) — the complete dellimg reference: commands, image transforms, driver parameters (bake/tune), `TURBOEDGE_*` environment variables, defaults and typical workflows (Chinese)
-* [docs/ser8989-re.md](docs/ser8989-re.md) — the complete reverse-engineering report of the ser8989 DXETurboHack driver (the specification this project implements)
+* [docs/ser8989-re.md](docs/ser8989-re.md) — the complete reverse-engineering report of the ser8989 DXETurboHack driver and its S3TurboHack PEI module (§10; the specification this project implements)
 
 ## Credits
 
