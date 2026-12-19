@@ -306,10 +306,23 @@ pub fn bin_table(bins: Option<[u8; TURBO_BINS]>, default: u8) -> [u8; TURBO_BINS
     }
 }
 
-/// MSR 0x1AD (bins 1C..8C) as two dwords: lanes 4..8 high, 0..4 low.
-pub fn bins_dwords(t: &[u8; TURBO_BINS]) -> (u32, u32) {
+/// The three turbo MSR values for a full 18-channel bin table, per the
+/// documented layout (architecture.md §6.3): 0x1AD carries channels 0..7
+/// (1C..8C; low dword = 0..3, high = 4..7), 0x1AE carries channels 8..15
+/// (9C..16C), and 0x1AF carries channels 16..17 (17C/18C) in its low dword
+/// with bit63 as the activation semaphore. Every lane the layout does not
+/// define (0x1AF bytes 2..7) replicates the last channel, so a flat table
+/// (every lane equal) yields the exact ser8989 register content —
+/// `replicated | BIT63` in 0x1AF's high dword included — bit for bit.
+pub fn bins_msr_values(t: &[u8; TURBO_BINS]) -> (u64, u64, u64) {
     let pack = |b: [u8; 4]| u32::from_le_bytes(b);
-    (pack([t[4], t[5], t[6], t[7]]), pack([t[0], t[1], t[2], t[3]]))
+    let ad = u64::from(pack([t[4], t[5], t[6], t[7]])) << 32
+        | u64::from(pack([t[0], t[1], t[2], t[3]]));
+    let ae = u64::from(pack([t[12], t[13], t[14], t[15]])) << 32
+        | u64::from(pack([t[8], t[9], t[10], t[11]]));
+    let af = u64::from(pack([t[17], t[17], t[17], t[17]]) | 0x8000_0000) << 32
+        | u64::from(pack([t[16], t[17], t[17], t[17]]));
+    (ad, ae, af)
 }
 
 // ---------------------------------------------------------------------------
@@ -404,13 +417,10 @@ pub fn program_steps<'a>(
         // that is the all-core unlock. A per-bin table replaces the flat
         // replication lane by lane.
         let t = bin_table(cfg.bins, cfg.core_ratio.unwrap_or(caps.core_max_ratio));
-        let (hi, lo) = bins_dwords(&t);
-        s.push(Step::MsrWrite { msr: MSR_TURBO_RATIO_LIMIT, value: u64::from(hi) << 32 | u64::from(lo) });
-        s.push(Step::MsrWrite { msr: MSR_TURBO_RATIO_LIMIT_SECONDARY, value: u64::from(hi) << 32 | u64::from(lo) });
-        s.push(Step::MsrWrite {
-            msr: MSR_TURBO_RATIO_ACTIVATION,
-            value: (u64::from(hi) | 0x8000_0000) << 32 | u64::from(lo), // bit 63 = OC semaphore
-        });
+        let (ad, ae, af) = bins_msr_values(&t);
+        s.push(Step::MsrWrite { msr: MSR_TURBO_RATIO_LIMIT, value: ad });
+        s.push(Step::MsrWrite { msr: MSR_TURBO_RATIO_LIMIT_SECONDARY, value: ae });
+        s.push(Step::MsrWrite { msr: MSR_TURBO_RATIO_ACTIVATION, value: af }); // bit 63 = OC semaphore
     }
     if oc_lock {
         s.push(Step::MsrOrBits { msr: MSR_FLEX_RATIO, bits: OC_LOCK_BIT });
@@ -540,6 +550,62 @@ mod tests {
     fn replicate_ratio_matches() {
         assert_eq!(replicate_ratio(33), 0x2121_2121);
         assert_eq!(replicate_ratio(0x1D), 0x1D1D_1D1D);
+    }
+
+    #[test]
+    fn bins_msr_values_split_the_18_channels_across_three_msrs() {
+        // Lanes 1..=18; every channel must land in its own register per the
+        // documented layout (1C–8C → 0x1AD, 9C–16C → 0x1AE, 17C/18C → 0x1AF).
+        let mut t = [0u8; TURBO_BINS];
+        for (i, b) in t.iter_mut().enumerate() {
+            *b = (i + 1) as u8;
+        }
+        let (ad, ae, af) = bins_msr_values(&t);
+        // Lane order inside each dword is little-endian: channel 0 = bits 7:0.
+        assert_eq!(ad, u64::from(0x0807_0605u32) << 32 | u64::from(0x0403_0201u32));
+        assert_eq!(ae, u64::from(0x100F_0E0Du32) << 32 | u64::from(0x0C0B_0A09u32));
+        // 17C/18C in the low dword, undefined lanes replicate the last
+        // channel, bit 63 arms the table.
+        assert_eq!(af, u64::from(0x9212_1212u32) << 32 | u64::from(0x1212_1211u32));
+    }
+
+    #[test]
+    fn flat_bins_reproduce_the_ser8989_replication_bit_for_bit() {
+        // A flat table must produce exactly the register content ser8989 (and
+        // the R730-validated builds) wrote: replicated ratio in every lane of
+        // all three MSRs, 0x1AF with the activation bit set.
+        let (ad, ae, af) = bins_msr_values(&[0x21; TURBO_BINS]);
+        assert_eq!(ad, 0x2121_2121_2121_2121);
+        assert_eq!(ae, 0x2121_2121_2121_2121);
+        assert_eq!(af, 0xA121_2121_2121_2121);
+    }
+
+    #[test]
+    fn per_bin_table_reaches_the_9c_18c_msrs() {
+        // program_steps with an explicit table: 9C..18C lanes must go to
+        // 0x1AE/0x1AF instead of re-sending the 1C..8C packing there.
+        let mut bins = [0u8; TURBO_BINS];
+        for (i, b) in bins.iter_mut().enumerate() {
+            *b = (0x30 + i) as u8;
+        }
+        let cfg = CpuConfig {
+            core_mv: 0,
+            cache_mv: 0,
+            sa_mv: 0,
+            vccin_mv: None,
+            svid_disable: false,
+            uncore: None,
+            core_ratio: None,
+            ring_ratio: None,
+            bins: Some(bins),
+        };
+        let caps = Caps { core_max_ratio: 33, cache_max_ratio: 33 };
+        let mut buf = [STEP_PLACEHOLDER; MAX_STEPS];
+        let steps = program_steps(&cfg, &caps, true, false, &mut buf);
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0], Step::MsrWrite { msr: 0x1AD, value: u64::from(0x37363534u32) << 32 | u64::from(0x33323130u32) });
+        assert_eq!(steps[1], Step::MsrWrite { msr: 0x1AE, value: u64::from(0x3F3E3D3Cu32) << 32 | u64::from(0x3B3A3938u32) });
+        assert_eq!(steps[2], Step::MsrWrite { msr: 0x1AF, value: u64::from(0xC1414141u32) << 32 | u64::from(0x41414140u32) });
     }
 
     #[test]
