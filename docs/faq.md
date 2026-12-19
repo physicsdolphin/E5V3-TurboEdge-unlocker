@@ -1,6 +1,6 @@
 # 常见问题（FAQ）
 
-[中文](../README.md) | [English](../README.en.md)
+[中文](faq.md) | [English](faq.en.md) | [README](../README.md) | [README (EN)](../README.en.md)
 
 本页以问答形式回答使用与理解本项目时最常见的问题。每个回答先给出直接结论，再给必要的技术细节；更深入的机制见 [architecture.md](architecture.md)，完整验证数据见 [validation.md](validation.md)，操作步骤见 [getting-started.md](getting-started.md)，命令行参考见 [dellimg.md](dellimg.md)，逆向报告见 [ser8989-re.md](ser8989-re.md)。
 

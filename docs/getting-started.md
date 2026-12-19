@@ -1,6 +1,6 @@
 # 快速入门：从识别硬件到刷写与恢复
 
-[中文](../README.md) | [English](../README.en.md)
+[中文](getting-started.md) | [English](getting-started.en.md) | [README](../README.md) | [README (EN)](../README.en.md)
 
 本指南面向想实际使用本项目的读者，按顺序覆盖：识别机型 / CPU / BIOS、理解修改与恢复路径、备份原始固件、构建或获取驱动产物、修改 BIOS 镜像、运行 `dellimg verify`、刷写、首次启动与 OS 侧验证、以及排障与恢复。
 

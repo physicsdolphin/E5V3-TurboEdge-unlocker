@@ -1,6 +1,6 @@
 # 验证与实验证据
 
-[中文](../README.md) | [English](../README.en.md)
+[中文](validation.md) | [English](validation.en.md) | [README](../README.md) | [README (EN)](../README.en.md)
 
 本文记录项目的验证证据，并严格区分证据层级：**真机硬件验证**、**固件管线验证**、**单元与结构验证**，以及**静态固件引用分析**。不要把其中的任何一层当作另一层的证明。
 

@@ -1,6 +1,6 @@
 # 技术架构
 
-[中文](../README.md) | [English](../README.en.md)
+[中文](architecture.md) | [English](architecture.en.md) | [README](../README.md) | [README (EN)](../README.en.md)
 
 本文解释 TurboEdge 的硬件机制、UEFI 固件实现与寄存器级细节。组织方式是分层的：
 

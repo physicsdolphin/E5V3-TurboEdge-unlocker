@@ -1,6 +1,6 @@
 # dellimg 全量参数说明
 
-[中文](../README.md) | [English](../README.en.md)
+[中文](dellimg.md) | [English](dellimg.en.md) | [README](../README.md) | [README (EN)](../README.en.md)
 
 `dellimg` 是一个单一二进制的镜像管线：读官方 Dell 升级包（或裸镜像 / 芯片读出），提取 4/8/16 MiB BIOS 镜像，按需做变换（NVMe 驱动插入、TurboEdge 驱动注入 + 306F2/F3/F4 微码擦除 + FIT 修复、POST 横幅改名），写出校验完好的镜像。本文是它的完整参数参考；工作原理见 [architecture.md](architecture.md)，验证数据见 [validation.md](validation.md)，按步骤操作见 [getting-started.md](getting-started.md)，常见问题见 [faq.md](faq.md)。
 

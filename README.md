@@ -88,16 +88,16 @@
 
 | 文档 | 内容 |
 |---|---|
-| [docs/getting-started.md](docs/getting-started.md) | 终端用户顺序指南：识别机型/CPU/BIOS、修改与恢复路径、备份、构建或获取驱动产物、修改镜像、`dellimg verify`、刷写、首次启动与 OS 侧验证、排障与恢复；覆盖默认配置、自定义构建、仅 NVMe、非 Dell X99（DXE/PEI）等用户路径 |
-| [docs/architecture.md](docs/architecture.md) | 技术架构（由概念到实现到寄存器细节）：Haswell-EP Turbo Unlock 背景、微码与 FIT、OC Mailbox、FIVR 电压控制、VCCIN/SVID、Turbo Ratio、Uncore、OC_LOCK、UEFI 启动流程、DXE 驱动、PEI 模块、多路编程、参数块设计、运行时与复位语义 |
-| [docs/validation.md](docs/validation.md) | 验证与实验证据：证据分级、真机验证机器、R730 实验、ser8989 血统对比、Rust 驱动验证、13G 167 版本 / 12G·11G 200 版本结构验证、静态固件引用分析、金标准 SHA-256、幂等与可复现性、压缩算法与固件布局、未验证项与限制 |
-| [docs/faq.md](docs/faq.md) | 问答式常见问题：机制、兼容性、恢复、v4 应急启动、iDRAC 恢复、DXE/PEI 区别、VCCIN/SVID、OC lock 等 |
-| [docs/dellimg.md](docs/dellimg.md) | `dellimg` 完整参数参考：命令、镜像变换、卷放置与回填规则、驱动参数（`bake`/`tune`）、`TURBOEDGE_*` 环境变量与默认值、参数块版本、典型工作流 |
-| [docs/ser8989-re.md](docs/ser8989-re.md) | ser8989 DXETurboHack 完整逆向报告（本项目实现的规范），附 S3TurboHack PEI 模块分析（§10）与 RAWTurboHack 16-bit RAW blob 分析（§11） |
+| [docs/getting-started.md](docs/getting-started.md)（[English](docs/getting-started.en.md)） | 终端用户顺序指南：识别机型/CPU/BIOS、修改与恢复路径、备份、构建或获取驱动产物、修改镜像、`dellimg verify`、刷写、首次启动与 OS 侧验证、排障与恢复；覆盖默认配置、自定义构建、仅 NVMe、非 Dell X99（DXE/PEI）等用户路径 |
+| [docs/architecture.md](docs/architecture.md)（[English](docs/architecture.en.md)） | 技术架构（由概念到实现到寄存器细节）：Haswell-EP Turbo Unlock 背景、微码与 FIT、OC Mailbox、FIVR 电压控制、VCCIN/SVID、Turbo Ratio、Uncore、OC_LOCK、UEFI 启动流程、DXE 驱动、PEI 模块、多路编程、参数块设计、运行时与复位语义 |
+| [docs/validation.md](docs/validation.md)（[English](docs/validation.en.md)） | 验证与实验证据：证据分级、真机验证机器、R730 实验、ser8989 血统对比、Rust 驱动验证、13G 167 版本 / 12G·11G 200 版本结构验证、静态固件引用分析、金标准 SHA-256、幂等与可复现性、压缩算法与固件布局、未验证项与限制 |
+| [docs/faq.md](docs/faq.md)（[English](docs/faq.en.md)） | 问答式常见问题：机制、兼容性、恢复、v4 应急启动、iDRAC 恢复、DXE/PEI 区别、VCCIN/SVID、OC lock 等 |
+| [docs/dellimg.md](docs/dellimg.md)（[English](docs/dellimg.en.md)） | `dellimg` 完整参数参考：命令、镜像变换、卷放置与回填规则、驱动参数（`bake`/`tune`）、`TURBOEDGE_*` 环境变量与默认值、参数块版本、典型工作流 |
+| [docs/ser8989-re.md](docs/ser8989-re.md) | ser8989 DXETurboHack 完整逆向报告（英文，本项目实现的规范），附 S3TurboHack PEI 模块分析（§10）与 RAWTurboHack 16-bit RAW blob 分析（§11） |
 | [docs/rawturbohack-recon.asm](docs/rawturbohack-recon.asm) | RAWTurboHack 118 字节 16-bit blob 的带注释重建汇编清单（与原始镜像逐字节一致） |
 | [tools/nvmexpressdxe/README.md](tools/nvmexpressdxe/README.md) | `NvmExpressDxe` 变体文件、大小、适用场景、SHA-256 与出处说明 |
 
-主文档语言为中文；`docs/ser8989-re.md` 为英文逆向报告；`README.en.md` 与中文 README 保持结构对齐。
+主文档语言为中文；`docs/architecture.en.md`、`docs/getting-started.en.md`、`docs/faq.en.md`、`docs/validation.en.md`、`docs/dellimg.en.md` 为对应英文版本；`docs/ser8989-re.md` 为英文逆向报告；`README.en.md` 与中文 README 保持结构对齐。
 
 ## 开发概览
 
