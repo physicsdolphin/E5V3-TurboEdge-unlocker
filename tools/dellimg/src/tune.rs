@@ -528,31 +528,50 @@ fn find_repo(explicit: Option<&str>) -> PathBuf {
     roots.into_iter().find(|d| is_repo(d)).unwrap_or_else(|| die("cannot find the repository (no --repo, and no workspace above the current directory or the tool)"))
 }
 
-/// `dellimg bake <out.ffs> [--repo <dir>] [--] <params...>`
-pub fn cmd_bake(av: &[String], pack: impl Fn(&Path, &Path)) -> i32 {
-    let Split { paths: pos, repo, toks } = split(av, 1).unwrap_or_else(|e| die(format!("bake: {e}")));
+/// What `bake` builds: the DXE driver (default) or the PEI module (`--pei`).
+/// Both read the same parameter block; only the crate, the target triple and
+/// the FFS container differ.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BakeTarget {
+    Dxe,
+    Pei,
+}
+
+/// `dellimg bake [--pei] <out.ffs> [--repo <dir>] [--] <params...>`
+pub fn cmd_bake(av: &[String], pack: impl Fn(BakeTarget, &Path, &Path)) -> i32 {
+    // `--pei` switches the build target; accepted as the first argument.
+    let (target, rest): (BakeTarget, &[String]) = match av.first().map(String::as_str) {
+        Some("--pei") => (BakeTarget::Pei, &av[1..]),
+        _ => (BakeTarget::Dxe, av),
+    };
+    let Split { paths: pos, repo, toks } = split(rest, 1).unwrap_or_else(|e| die(format!("bake: {e}")));
     let mut t = Tune::build_defaults();
     t.apply(&toks).unwrap_or_else(|e| die(format!("bake: {e}")));
     let want = match t.block().unwrap_or_else(|e| die(format!("bake: {e}"))) {
         Block::V7(b) => b,
         Block::V6(_) => unreachable!("bake speaks v7"),
     };
+    let (pkg, triple, pe_name, what) = match target {
+        BakeTarget::Dxe => ("turboedge-dxe", "x86_64-unknown-uefi", "turboedge-dxe.efi", "turboedge-dxe"),
+        // IA32 on purpose: X99-era AMI PEI cores are 32-bit (docs/ser8989-re.md §10.2)
+        BakeTarget::Pei => ("turboedge-pei", "i686-unknown-uefi", "turboedge-pei.efi", "turboedge-pei"),
+    };
     let repo = find_repo(repo);
     let vars = t.env();
     let env: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    println!("building turboedge-dxe in {}", repo.display());
+    println!("building {what} in {}", repo.display());
     let status = Command::new("cargo")
         .current_dir(&repo)
-        .args(["build", "--release", "-p", "turboedge-dxe", "--target", "x86_64-unknown-uefi", "--target-dir", "target/bake"])
+        .args(["build", "--release", "-p", pkg, "--target", triple, "--target-dir", "target/bake"])
         .envs(env)
         .status()
         .unwrap_or_else(|e| die(format!("bake: cannot run cargo: {e}")));
     if !status.success() {
         die("bake: the build failed");
     }
-    let pe = repo.join("target/bake/x86_64-unknown-uefi/release/turboedge-dxe.efi");
+    let pe = repo.join("target/bake").join(triple).join("release").join(pe_name);
     let out = Path::new(pos[0]);
-    pack(&pe, out);
+    pack(target, &pe, out);
     let ffs = crate::fw::read(out);
     let got = tecf_in_ffs(&ffs)
         .unwrap_or_else(|e| die(format!("bake: {e}")))

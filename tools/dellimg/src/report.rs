@@ -63,6 +63,10 @@ pub struct VolFacts {
 pub struct TeInfo {
     pub fv: usize,
     pub off: usize,
+    /// `true` for the PEI module (FFS type 0x06), `false` for the DXE driver.
+    /// Dell images only ever carry the DXE driver; a PEIM shows up only if it
+    /// was injected outside this tool.
+    pub pei: bool,
     pub params: Result<ParamBlock, String>,
     pub sha12: String,
 }
@@ -150,7 +154,8 @@ fn classify(fv: usize, m: &Module, f: &mut Facts, nvme: Option<&NvmeSet>) {
         if is_cpu_module(&label) || uses_mp || !msrs.is_empty() {
             f.cpu_modules.push((fv, label.clone(), sha256_hex(&m.ffs)[..12].to_string(), msrs));
         }
-        if m.guid == TURBOEDGE_DXE_GUID {
+        if m.guid == TURBOEDGE_DXE_GUID || m.guid == TURBOEDGE_PEI_GUID {
+            let pei = m.guid == TURBOEDGE_PEI_GUID;
             let blocks = tecf_blocks(pe);
             let params = match blocks.as_slice() {
                 [( _, b)] => Ok(*b),
@@ -160,7 +165,7 @@ fn classify(fv: usize, m: &Module, f: &mut Facts, nvme: Option<&NvmeSet>) {
                 [] => Err("no readable TECF parameter block (not a TurboEdge build of this project?)".into()),
                 _ => Err("several TECF parameter blocks".into()),
             };
-            f.turboedge.push(TeInfo { fv, off: m.off, params, sha12: sha256_hex(&m.ffs)[..12].to_string() });
+            f.turboedge.push(TeInfo { fv, off: m.off, pei, params, sha12: sha256_hex(&m.ffs)[..12].to_string() });
         }
     }
     if m.guid == NVME_GUID {
@@ -464,9 +469,15 @@ fn info_efildr_human(path: &Path, source: &str, f: &Facts) {
         println!("NvmExpressDxe in EFI volume {fv} @ {off:#x}: {what}");
     }
     if !f.turboedge.is_empty() {
-        println!("TurboEdge DXE: {} found", f.turboedge.len());
+        println!("TurboEdge: {} found", f.turboedge.len());
         for te in &f.turboedge {
-            println!("  EFI volume {} @ {:#x} (FFS sha256[..12] {}):", te.fv, te.off, te.sha12);
+            println!(
+                "  {} in EFI volume {} @ {:#x} (FFS sha256[..12] {}):",
+                if te.pei { "PEI module" } else { "DXE driver" },
+                te.fv,
+                te.off,
+                te.sha12
+            );
             for line in params_text(&te.params).lines() {
                 println!("    {line}");
             }
@@ -552,11 +563,17 @@ pub fn info_human(path: &Path, source: &str, f: &Facts) {
         println!("NvmExpressDxe in {} @ {off:#x}: {what}", by_fv(*fv));
     }
     if f.turboedge.is_empty() {
-        println!("TurboEdge DXE: none");
+        println!("TurboEdge: none");
     } else {
-        println!("TurboEdge DXE: {} found", f.turboedge.len());
+        println!("TurboEdge: {} found", f.turboedge.len());
         for te in &f.turboedge {
-            println!("  {} @ {:#x} (FFS sha256[..12] {}):", by_fv(te.fv), te.off, te.sha12);
+            println!(
+                "  {} in {} @ {:#x} (FFS sha256[..12] {}):",
+                if te.pei { "PEI module" } else { "DXE driver" },
+                by_fv(te.fv),
+                te.off,
+                te.sha12
+            );
             for line in params_text(&te.params).lines() {
                 println!("    {line}");
             }
@@ -737,7 +754,7 @@ fn verify_efildr(path: &Path, b: &[u8], nvme: Option<&NvmeSet>) -> bool {
     if f.nvme.len() > 1 {
         bad.push(format!("{} NvmExpressDxe drivers (must never be more than one)", f.nvme.len()));
     }
-    if f.turboedge.len() > 1 {
+    if f.turboedge.iter().filter(|t| !t.pei).count() > 1 {
         bad.push(format!("{} TurboEdge DXE drivers (must never be more than one)", f.turboedge.len()));
     }
     // Re-check that every descriptor still decodes to its declared payload.
@@ -820,12 +837,18 @@ pub fn verify_one(path: &Path, nvme: Option<&NvmeSet>) -> bool {
         println!("NvmExpressDxe in {} @ {off:#x} ({what})", vol_name(*fv));
     }
     for te in &f.turboedge {
-        println!("TurboEdge DXE in {} @ {:#x} (FFS sha256[..12] {}):", vol_name(te.fv), te.off, te.sha12);
+        println!(
+            "TurboEdge {} in {} @ {:#x} (FFS sha256[..12] {}):",
+            if te.pei { "PEI module" } else { "DXE driver" },
+            vol_name(te.fv),
+            te.off,
+            te.sha12
+        );
         for line in params_text(&te.params).lines() {
             println!("  {line}");
         }
         if te.params.is_err() {
-            bad.push(format!("{}: TurboEdge DXE with an unreadable parameter block", vol_name(te.fv)));
+            bad.push(format!("{}: TurboEdge with an unreadable parameter block", vol_name(te.fv)));
         }
     }
     for m in &f.microcodes {
@@ -856,7 +879,7 @@ pub fn verify_one(path: &Path, nvme: Option<&NvmeSet>) -> bool {
             bad.push("FIT table not found".into());
         }
     }
-    if f.turboedge.len() > 1 {
+    if f.turboedge.iter().filter(|t| !t.pei).count() > 1 {
         bad.push(format!("{} TurboEdge DXE drivers (must never be more than one)", f.turboedge.len()));
     }
     if f.nvme.len() > 1 {

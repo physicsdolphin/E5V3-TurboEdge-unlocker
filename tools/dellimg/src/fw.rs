@@ -42,9 +42,22 @@ pub const LZMA_GUID: [u8; 16] = hex16("98584EEE143959429D6EDC7BD79403CF");
 pub const NVME_GUID: [u8; 16] = hex16("F4BDE35BCF53A346A6A973C34A6E5EE3");
 pub const MP_SERVICES_GUID: [u8; 16] = hex16("05A6DD3F6EA7464FAD2912F4531B3D08");
 pub const TURBOEDGE_DXE_GUID: [u8; 16] = hex16("DA1F5A6BBE529E4FB0D37EC8A1F4D265");
+/// The TurboEdge PEI module (`.tepara` carries its own TECF block like the
+/// DXE driver; `bake --pei` / `pack-pei` produce it).
+pub const TURBOEDGE_PEI_GUID: [u8; 16] = hex16("D85D9A6BF61D024BB7CA00206DD570F2");
+/// gEfiPeiMpServicesPpiGuid EE16160A-E8BE-47A6-820A-C6900DB0250A — the
+/// PI-spec PEI MP-services PPI the PEIM calls through.
+pub const MP_SERVICES_PPI_GUID: [u8; 16] = hex16("0A1616EEBEE8A647820AC6900DB0250A");
+/// The `{01F34D25-4DE2-23AD-3FF3-36353FF323F1}` PPI ser8989's PEI module
+/// DEPEXes on (byte-for-byte from his FFS DEPEX, docs/ser8989-re.md §10.1).
+/// NOT an MP-services PPI — on the flashed R730 image it installs a
+/// 23-function get/set-style config/access interface; it serves purely as
+/// the second dispatch anchor of the OR depex.
+pub const MP_SERVICES_PPI_GUID_AMI: [u8; 16] = hex16("014DF325E24DAD233FF336353FF323F1");
 
 // FFS file types
 pub const FFS_TYPE_DRIVER: u8 = 0x07;
+pub const FFS_TYPE_PEIM: u8 = 0x06;
 pub const FFS_TYPE_FFS_PAD: u8 = 0xF0;
 // Section types
 pub const SEC_TYPE_COMPRESSION: u8 = 0x01;
@@ -53,6 +66,8 @@ pub const SEC_TYPE_FV_IMAGE: u8 = 0x03;
 pub const SEC_TYPE_PE32: u8 = 0x10;
 pub const SEC_TYPE_PIC: u8 = 0x11;
 pub const SEC_TYPE_DEPEX: u8 = 0x13;
+/// PEI DEPEX (same opcode grammar as `SEC_TYPE_DEPEX`, before/after allowed).
+pub const SEC_TYPE_PEI_DEPEX: u8 = 0x1B;
 pub const SEC_TYPE_UI: u8 = 0x15;
 
 pub const FIT_TYPE_MICROCODE: u8 = 0x01;
@@ -683,11 +698,20 @@ pub fn is_turboedge(ffs: &[u8]) -> bool {
     if ffs.len() < 24 || ffs_size(ffs) != ffs.len() {
         return false;
     }
-    if ffs[..16] == TURBOEDGE_DXE_GUID {
+    if ffs[..16] == TURBOEDGE_DXE_GUID || ffs[..16] == TURBOEDGE_PEI_GUID {
         return true;
     }
     let m = module_of_ffs(0, ffs.to_vec());
     m.pe.is_some_and(|pe| !tecf_blocks(&pe).is_empty())
+}
+
+/// A TurboEdge **DXE** driver — the only kind `dellimg --ffs` inserts and the
+/// only kind the one-per-image guard counts. A TurboEdge PEIM carries the
+/// same TECF block but is type `0x06`; it must neither be deduplicated against
+/// the DXE driver nor trip the guard (a PEIM lives in a board's PEI volume,
+/// which this tool does not manage — Dell has no S3, so Dell images need none).
+pub fn is_turboedge_dxe(ffs: &[u8]) -> bool {
+    ffs.len() >= 24 && ffs[18] == FFS_TYPE_DRIVER && is_turboedge(ffs)
 }
 
 /// First occurrence of `n` in `h`.

@@ -44,7 +44,7 @@ use fw::*;
 use turboedge_core::params::PARAM_SIZE;
 use image::{fit_patch, is_image_container, load_input, AnyImage, FitOutcome, Found, NvmeSet, Placed};
 use report::{gather, info_human, info_tsv, verify_one, INFO_TSV_HEADER};
-use tune::{cmd_bake, cmd_tune, PARAMS_HELP};
+use tune::{cmd_bake, cmd_tune, BakeTarget, PARAMS_HELP};
 
 const USAGE: &str = "dellimg - Dell PowerEdge 13G/12G/11G BIOS image pipeline
 
@@ -52,13 +52,16 @@ usage:
   dellimg <package.exe|package.BIN|payload.hdr|image.bin> --out <out.bin> [transforms...]
         extract the 4/8/16 MB BIOS image and apply transforms; an image that
         already went through dellimg may be fed back in for further transforms
-  dellimg bake <out.ffs> [--repo <dir>] [--] <parameters...>
-                                     compile the TurboEdge DXE with these
+  dellimg bake [--pei] <out.ffs> [--repo <dir>] [--] <parameters...>
+                                     compile the TurboEdge DXE driver (with
+                                     --pei: the PEI module) with these
                                      parameters and wrap it (needs the sources)
   dellimg tune <template.ffs> <out.ffs> [--] <parameters...>
                                      the same, without a compiler: rewrite
                                      the parameter block of a built driver
   dellimg pack <in.efi> <out.ffs>    wrap a PE driver in its FFS container
+  dellimg pack-pei <in.efi> <out.ffs> wrap a PE module in its PEIM FFS container
+                                     (PEI depex: PI-spec OR AMI MP-services PPI)
   dellimg params <file>...           show the TurboEdge DXE parameters inside a
                                      driver (.efi/.ffs), package or image
   dellimg info [--tsv] <file>...     what an image is made of (changes nothing)
@@ -394,10 +397,22 @@ fn cmd_image(a: &Args) -> i32 {
         if !ffs_looks_complete(&new) {
             die(format!("--ffs: {} is not a complete FFS file (header/data checksum or size)", ffs_path.display()));
         }
-        // A TurboEdge driver is recognised by its GUID or its parameter block,
-        // any other file by its GUID alone: an image never holds a driver twice.
+        if new.len() >= 24 && new[18] == FFS_TYPE_PEIM {
+            die(
+                "--ffs: this is a PEIM (the TurboEdge PEI module) - it belongs in a board's PEI volume, \
+                 not a Dell DXE volume: inject it with UEFITool/mmtool instead (Dell has no S3, so Dell \
+                 images need no PEIM at all)",
+            );
+        }
+        // A TurboEdge DXE driver is recognised by its GUID or its parameter
+        // block, any other file by its GUID alone: an image never holds a
+        // driver twice. The FFS type is part of the identity — a TurboEdge
+        // PEIM (type 0x06) must never be deduplicated against the DXE driver.
         let is_te = is_turboedge(&new);
-        let same_driver = |f: &[u8]| (f.len() >= 16 && f[..16] == new[..16]) || (is_te && is_turboedge(f));
+        let same_driver = |f: &[u8]| {
+            f.len() >= 24 && f[18] == new[18]
+                && ((f[..16] == new[..16]) || (is_te && is_turboedge(f)))
+        };
         let existing = image.find_all(same_driver);
         let same = carried(&existing, &new, ffs_fv, a.ffs_fv_given);
         if existing.is_empty() {
@@ -485,8 +500,9 @@ fn cmd_image(a: &Args) -> i32 {
         }
     }
 
-    // Never two drivers in one image.
-    let left = image.find_all(is_turboedge);
+    // Never two TurboEdge DXE drivers in one image (a TurboEdge PEIM, type
+    // 0x06, lives in a PEI volume this tool does not manage and does not count).
+    let left = image.find_all(is_turboedge_dxe);
     if left.len() > 1 {
         die(format!("refusing to write: the image would hold {} TurboEdge DXE drivers", left.len()));
     }
@@ -646,17 +662,45 @@ fn utf16z(s: &str) -> Vec<u8> {
     s.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect()
 }
 
-fn cmd_pack(pe_path: &Path, out_path: &Path) {
-    let pe = read(pe_path);
-    if &pe[..2] != b"MZ" {
-        die(format!("pack: {} is not a PE image", pe_path.display()));
-    }
+/// The FFS bytes for a TurboEdge driver or PEIM. Same shape for both —
+/// DEPEX + PE32 + UI + VERSION, attributes 0 (fixed `0xAA` data checksum) —
+/// with exactly three differences: the file GUID, the FFS type (0x07 vs
+/// 0x06) and the dependency expression. The DXE driver waits for the MP
+/// Services protocol; the PEI module waits for *either* MP-services PPI —
+/// the PI-spec GUID it actually calls through, or the AMI variant
+/// ser8989's module anchors on (docs/ser8989-re.md §10.1) — so it dispatches
+/// on whichever one the board installs.
+fn build_ffs(pe: &[u8], target: BakeTarget) -> (Vec<u8>, Vec<(usize, ParamBlock)>) {
+    let (guid, ffs_type, depex_type, depex, ui) = match target {
+        BakeTarget::Dxe => (
+            TURBOEDGE_DXE_GUID,
+            FFS_TYPE_DRIVER,
+            SEC_TYPE_DEPEX,
+            vec![vec![0x02], MP_SERVICES_GUID.to_vec(), vec![0x08]].concat(),
+            "TurboEdgeDxe",
+        ),
+        BakeTarget::Pei => (
+            TURBOEDGE_PEI_GUID,
+            FFS_TYPE_PEIM,
+            SEC_TYPE_PEI_DEPEX,
+            vec![
+                vec![0x02],
+                MP_SERVICES_PPI_GUID.to_vec(),
+                vec![0x04], // OR
+                vec![0x02],
+                MP_SERVICES_PPI_GUID_AMI.to_vec(),
+                vec![0x08], // END
+            ]
+            .concat(),
+            "TurboEdgePei",
+        ),
+    };
 
-    let blocks = tecf_blocks(&pe);
-    let mut body = make_section(0x13, &[vec![0x02], MP_SERVICES_GUID.to_vec(), vec![0x08]].concat());
+    let blocks = tecf_blocks(pe);
+    let mut body = make_section(depex_type, &depex);
     for (typ, content) in [
-        (0x10u8, pe),                                   // PE32
-        (0x15, utf16z("TurboEdgeDxe")),                 // UI
+        (0x10u8, pe.to_vec()),                          // PE32
+        (0x15, utf16z(ui)),                             // UI
         (0x14, [vec![0u8, 0], utf16z("0.1")].concat()), // VERSION
     ] {
         body.resize(align(body.len(), 4), 0);
@@ -665,22 +709,35 @@ fn cmd_pack(pe_path: &Path, out_path: &Path) {
 
     let total = 24 + body.len();
     let mut hdr = [0u8; 24];
-    hdr[..16].copy_from_slice(&TURBOEDGE_DXE_GUID);
+    hdr[..16].copy_from_slice(&guid);
     hdr[17] = 0xAA; // fixed data checksum (Attributes bit 6 clear)
-    hdr[18] = FFS_TYPE_DRIVER;
+    hdr[18] = ffs_type;
     wr24(&mut hdr[20..23], total);
     hdr[23] = 0xF8; // file state (erase polarity 1)
     fix_ffs_header_checksum(&mut hdr);
     let mut ffs = Vec::with_capacity(total);
     ffs.extend_from_slice(&hdr);
     ffs.extend_from_slice(&body);
+    (ffs, blocks)
+}
+
+fn pack_ffs(pe_path: &Path, out_path: &Path, target: BakeTarget) {
+    let pe = read(pe_path);
+    if &pe[..2] != b"MZ" {
+        die(format!("pack: {} is not a PE image", pe_path.display()));
+    }
+    let (ffs, blocks) = build_ffs(&pe, target);
     if let Some(p) = out_path.parent() {
         if !p.as_os_str().is_empty() {
             std::fs::create_dir_all(p).ok();
         }
     }
     std::fs::write(out_path, &ffs).unwrap_or_else(|e| die(format!("cannot write {}: {e}", out_path.display())));
-    println!("packed {} ({} bytes), sha256 {}", out_path.display(), ffs.len(), sha256_hex(&ffs));
+    let kind = match target {
+        BakeTarget::Dxe => "packed",
+        BakeTarget::Pei => "packed PEIM",
+    };
+    println!("{} {} ({} bytes), sha256 {}", kind, out_path.display(), ffs.len(), sha256_hex(&ffs));
     for (_, b) in &blocks {
         println!("driver parameters:");
         for line in b.to_string().lines() {
@@ -689,12 +746,24 @@ fn cmd_pack(pe_path: &Path, out_path: &Path) {
     }
 }
 
+fn cmd_pack(pe_path: &Path, out_path: &Path) {
+    pack_ffs(pe_path, out_path, BakeTarget::Dxe)
+}
+
+fn cmd_pack_pei(pe_path: &Path, out_path: &Path) {
+    pack_ffs(pe_path, out_path, BakeTarget::Pei)
+}
+
 fn main() {
     let av: Vec<String> = env::args().skip(1).collect();
     let code = match av.first().map(String::as_str) {
         None => usage(),
         Some("pack") if av.len() == 3 => {
             cmd_pack(Path::new(&av[1]), Path::new(&av[2]));
+            0
+        }
+        Some("pack-pei") if av.len() == 3 => {
+            cmd_pack_pei(Path::new(&av[1]), Path::new(&av[2]));
             0
         }
         Some("params") if av.len() >= 2 => {
@@ -715,14 +784,113 @@ fn main() {
             let ok = av[1..].iter().map(|p| verify_one(Path::new(p), nvme.as_ref())).fold(true, |a, b| a & b);
             if ok { 0 } else { 1 }
         }
-        Some("bake") if av.len() >= 2 => cmd_bake(&av[1..], cmd_pack),
+        Some("bake") if av.len() >= 2 => cmd_bake(&av[1..], |t, pe, out| match t {
+            BakeTarget::Dxe => cmd_pack(pe, out),
+            BakeTarget::Pei => cmd_pack_pei(pe, out),
+        }),
         Some("tune") if av.len() >= 3 => cmd_tune(&av[1..]),
         Some("help") | Some("--help") | Some("-h") => {
             println!("{}", usage_text());
             0
         }
-        Some("pack" | "params" | "verify" | "bake" | "tune") => usage(),
+        Some("pack" | "pack-pei" | "params" | "verify" | "bake" | "tune") => usage(),
         _ => cmd_image(&parse_image_args(&av)),
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal fake PE image ("MZ" + padding) carrying one valid parameter
+    /// block — enough for the packer and the identity guards.
+    fn fake_pe() -> Vec<u8> {
+        let cpu1 = turboedge_core::CpuConfig {
+            core_mv: -25,
+            cache_mv: 0,
+            sa_mv: 0,
+            vccin_mv: Some(1800),
+            svid_disable: true,
+            uncore: None,
+            core_ratio: None,
+            ring_ratio: None,
+            bins: None,
+        };
+        let cfg = turboedge_core::Config {
+            cpus: std::array::from_fn(|k| if k == 0 { cpu1 } else { turboedge_core::CpuConfig::IDENTITY }),
+            turbo: std::array::from_fn(|k| k == 0),
+            lock: std::array::from_fn(|k| k == 0),
+            beep: None,
+        };
+        let block = turboedge_core::params::ParamBlock::encode(&cfg);
+        let mut pe = vec![0x4Du8, 0x5A];
+        pe.resize(0x40, 0);
+        pe.extend_from_slice(unsafe {
+            core::slice::from_raw_parts(&block as *const _ as *const u8, PARAM_SIZE)
+        });
+        pe
+    }
+
+    fn depex_content(ffs: &[u8], typ: u8) -> Vec<u8> {
+        let s = sections(ffs).into_iter().find(|s| s.typ == typ).expect("no such section");
+        ffs[s.off..s.off + s.len].to_vec()
+    }
+
+    fn section_types(ffs: &[u8]) -> Vec<u8> {
+        sections(ffs).iter().map(|s| s.typ).collect()
+    }
+
+    #[test]
+    fn the_dxe_container_keeps_its_validated_shape() {
+        let (ffs, blocks) = build_ffs(&fake_pe(), BakeTarget::Dxe);
+        assert!(ffs_looks_complete(&ffs));
+        assert_eq!(ffs[18], FFS_TYPE_DRIVER);
+        assert_eq!(&ffs[..16], &TURBOEDGE_DXE_GUID);
+        assert_eq!(blocks.len(), 1);
+        // DEPEX first: PUSH MP Services END, section type 0x13
+        let mut want = vec![0x02u8];
+        want.extend_from_slice(&MP_SERVICES_GUID);
+        want.push(0x08);
+        assert_eq!(depex_content(&ffs, SEC_TYPE_DEPEX), want);
+        assert_eq!(section_types(&ffs), [SEC_TYPE_DEPEX, SEC_TYPE_PE32, SEC_TYPE_UI, 0x14]);
+        assert!(is_turboedge_dxe(&ffs));
+    }
+
+    #[test]
+    fn the_peim_container_depexes_on_either_mp_services_ppi() {
+        let (ffs, blocks) = build_ffs(&fake_pe(), BakeTarget::Pei);
+        assert!(ffs_looks_complete(&ffs));
+        assert_eq!(ffs[18], FFS_TYPE_PEIM);
+        assert_eq!(&ffs[..16], &TURBOEDGE_PEI_GUID);
+        assert_eq!(blocks.len(), 1);
+        // PEI depex (section type 0x1B): PUSH {PI-spec} OR PUSH {AMI} END
+        let mut want = vec![0x02u8];
+        want.extend_from_slice(&MP_SERVICES_PPI_GUID);
+        want.push(0x04);
+        want.push(0x02);
+        want.extend_from_slice(&MP_SERVICES_PPI_GUID_AMI);
+        want.push(0x08);
+        assert_eq!(depex_content(&ffs, SEC_TYPE_PEI_DEPEX), want);
+        assert_eq!(section_types(&ffs), [SEC_TYPE_PEI_DEPEX, SEC_TYPE_PE32, SEC_TYPE_UI, 0x14]);
+        let ui = utf16z("TurboEdgePei");
+        assert!(ffs.windows(ui.len()).any(|w| w == ui.as_slice()));
+    }
+
+    #[test]
+    fn a_peim_is_never_deduplicated_or_counted_as_a_dxe_driver() {
+        let (dxe, _) = build_ffs(&fake_pe(), BakeTarget::Dxe);
+        let (pei, _) = build_ffs(&fake_pe(), BakeTarget::Pei);
+        // both are TurboEdge (their GUIDs say so), but only the DXE one is a
+        // DXE driver — the `--ffs` dedupe and the one-per-image guard key on
+        // the FFS type, so a PEIM in the image never trips them
+        assert!(is_turboedge(&dxe) && is_turboedge(&pei));
+        assert!(is_turboedge_dxe(&dxe));
+        assert!(!is_turboedge_dxe(&pei));
+        let image = [&dxe[..], &pei[..]];
+        assert_eq!(image.iter().copied().filter(|f| is_turboedge_dxe(f)).count(), 1);
+        // and the params view treats the PEIM as first-class
+        let m = module_of_ffs(0, pei.clone());
+        assert_eq!(tecf_blocks(m.pe.as_deref().unwrap()).len(), 1);
+    }
 }
