@@ -4,7 +4,7 @@
 
 **First publicly available Turbo Unlock solution for Dell PowerEdge servers running Intel Xeon E5 v3 processors** — all-core turbo unlock, FIVR/SVID undervolt and uncore tuning for Intel Xeon E5 v3 (Haswell-EP, CPUID 306F2/F3/F4 — production plus ES/QS steppings) on Dell PowerEdge 13G servers. No publicly available Dell PowerEdge Xeon E5 v3 Turbo Unlock implementation existed before.
 
-Supported systems: R430 / R530 / T430, R630 / R730 / R730xd, T630, M630 / FC630, FC430, C4130, C6320 and their 13G siblings. **The unlock/undervolt is 13G + E5 v3 only**; Xeon E5 v4 (Broadwell-EP, CPUID 406F1) is not supported (the driver checks CPUID and refuses to execute). The 12G (Rx20) and 11G (Rx10) images do not get the unlock — `dellimg` only inserts `NvmExpressDxe` into them (legacy BIOS with the EFIL UEFI compatibility layer, nothing overclocking-related). Compatible non-Dell X99 platforms can use the same DXE driver (`turboedge-dxe.ffs`, injected manually into the DXE volume) and/or the separate PEI module (`turboedge-pei.ffs`, IA32, targeting 32-bit PEI cores, for S3-resume coverage).
+Supported systems: R430 / R530 / T430, R630 / R730 / R730xd, T630, M630 / FC630, FC430, C4130, C6320 and their 13G siblings. **The unlock/undervolt is 13G + E5 v3 only**; Xeon E5 v4 (Broadwell-EP, CPUID 406F1) is not supported (the driver checks CPUID and refuses to execute). Dell PowerEdge 13G + E5 v3 also supports inserting the NVMe driver via `dellimg --nvme` (the stock BIOS does not support booting from arbitrary NVMe drives); this can be combined with the unlock. The 12G (Rx20) and 11G (Rx10) images do not get the unlock — `dellimg` only inserts `NvmExpressDxe` into them (legacy BIOS with the EFIL UEFI compatibility layer, nothing overclocking-related). Compatible non-Dell X99 platforms can use the same DXE driver (`turboedge-dxe.ffs`, injected manually into the DXE volume) and/or the separate PEI module (`turboedge-pei.ffs`, IA32, targeting 32-bit PEI cores, for S3-resume coverage).
 
 A clean-room Rust rewrite of the closed-source `ser8989` DXETurboHack driver (S3TurboTool) — extended with new features and compatibility handling for the entire Dell PowerEdge line-up: the same hardware sequence (every mailbox payload matched against hardware-validated builds), **up to 8 independently parameterized sockets** (one driver for 2-way / 4-way / 8-way boards — it enumerates the packages present at boot), per-core-count turbo ratios, plus a pure-Rust image pipeline covering every 13G/12G/11G BIOS. For non-Dell boards there is also `turboedge-pei` (a clean-room rewrite of ser8989's `S3TurboHack`) that re-applies the parameters on every boot, S3 resume included; non-Dell X99 boards can also use `turboedge-dxe` directly. Mechanisms (with a glossary of UEFI, DXE, PEI, FIT, FIVR, SVID, OC mailbox, MSR and the other acronyms): [docs/architecture.md](docs/architecture.md); experimental evidence: [docs/validation.md](docs/validation.md); full reverse-engineering report: [docs/ser8989-re.md](docs/ser8989-re.md).
 
@@ -18,7 +18,7 @@ A clean-room Rust rewrite of the closed-source `ser8989` DXETurboHack driver (S3
 * **Multi-socket support**: one driver/core library for up to 8 sockets (2-way / 4-way / 8-way boards); the `TECF` v7 parameter block has 8 socket slots, programmed per package present at boot.
 * **Runtime tooling**: the `turboedge.efi` UEFI Shell application for runtime tuning and per-socket diagnostics from a USB stick.
 * **Pure-Rust BIOS image pipeline `dellimg`**: read official packages / `.hdr` / raw images, insert `NvmExpressDxe` / driver FFS files, erase the Haswell-EP-family microcode and repair the FIT, optionally rename the POST banner `PowerEdge` → `TurboEdge`, and run `bake`/`tune`/`pack`/`pack-pei`/`params`/`info`/`verify`.
-* **12G/11G NVMe boot**: insert `NvmExpressDxe` into the EFIL UEFI compatibility layer of these legacy BIOSes to boot natively from PCIe NVMe drives.
+* **NVMe boot support (13G / 12G / 11G)**: the stock BIOS does not support booting from arbitrary NVMe drives; `dellimg --nvme` inserts `NvmExpressDxe` into 13G images or into the EFIL UEFI compatibility layer of 12G/11G legacy BIOSes to boot natively from PCIe NVMe drives (on 13G it can be combined with the unlock driver; 12G/11G do not get the unlock/undervolt).
 * **Non-Dell X99 platforms**: the same `turboedge-dxe.ffs` driver works on X99 (injected manually into the DXE volume; normal-boot unlock); the separately delivered `turboedge-pei.ffs` (IA32 PEIM, injected into the PEI volume) re-applies the parameters in the PEI phase on every boot, S3 resume included, and can be used to cover S3 resume (or on its own); both are outside the Dell image pipeline.
 * **Reproducible builds**: identical sources give identical bytes; SHA-256 of the default builds in [docs/getting-started.md](docs/getting-started.md).
 
@@ -26,7 +26,7 @@ A clean-room Rust rewrite of the closed-source `ser8989` DXETurboHack driver (S3
 
 | Platform | Function |
 |---|---|
-| Dell PowerEdge 13G + Xeon E5 v3 | Turbo Unlock, FIVR/SVID voltage control, uncore tuning (NVMe driver insertion via `dellimg --nvme` is also available) |
+| Dell PowerEdge 13G + Xeon E5 v3 | Turbo Unlock, FIVR/SVID voltage control, uncore tuning; NVMe driver insertion (`dellimg --nvme`; the stock BIOS does not support booting from arbitrary NVMe drives) |
 | Dell PowerEdge 12G | NVMe boot support only |
 | Dell PowerEdge 11G | NVMe boot support only |
 | Compatible non-Dell X99 platforms | DXE driver (`turboedge-dxe.ffs`, injected into the DXE volume) and/or PEI module (`turboedge-pei.ffs`, IA32, for 32-bit PEI cores; S3-resume coverage) |
@@ -35,7 +35,7 @@ A clean-room Rust rewrite of the closed-source `ser8989` DXETurboHack driver (S3
 Scope notes:
 
 * 13G models include R430 / R530 / T430, R630 / R730 / R730xd, T630, M630 / FC630, FC430, C4130, C6320 and siblings; the unlock/undervolt is 13G + E5 v3 only (CPUID 306F2/F3/F4).
-* The 12G/11G NVMe functionality is unrelated to the Turbo Unlock mechanism; **it does not mean Turbo Unlock works on those machines**.
+* On 13G + E5 v3, NVMe driver insertion (`dellimg --nvme`) exists because the stock BIOS does not support booting from arbitrary NVMe drives, and it can be combined with the unlock/undervolt; the 12G/11G NVMe functionality is unrelated to the Turbo Unlock mechanism, **and it does not mean Turbo Unlock works on those machines**.
 * Non-Dell X99 boards can use the DXE driver (normal boot) and/or the PEI module (S3-resume coverage); the PEI module is a separate delivery path, IA32, targeting compatible 32-bit PEI cores; real-machine S3-resume validation remains outstanding.
 * Xeon E5 v4 is not supported for Turbo Unlock; it can be used for emergency boot recovery on 13G (see [Important safety information](#important-safety-information)).
 
@@ -46,7 +46,7 @@ The evidence levels are strictly distinct and must not be conflated:
 | Evidence type | Scope | Result / what was verified | What it does not mean |
 |---|---|---|---|
 | Real hardware validation | Dell R730 (dual E5-2643 v3, BIOS 2.19.0); Dell R720 (12G) | Two driver campaigns; per-core-count turbo bins, per-socket SVID disable + fixed VCCIN, independent per-socket uncore windows and a core voltage offset were all confirmed from the OS; the R720 NVMe insertion image was flashed and is running | Other models and BIOS versions are not hardware-verified by this |
-| 13G firmware pipeline validation | 167 BIOS versions across the 13G product lines | Static firmware analysis, image transformation, integrity verification and golden-image byte checks, **167 / 167** passed | **Does not mean 167 physical machines were tested** |
+| 13G firmware pipeline validation | 167 BIOS versions across the 13G product lines | Static firmware analysis, image transformation, integrity verification and golden-image byte checks (including the full `--nvme 5 --ffs` pipeline), **167 / 167** passed | **Does not mean 167 physical machines were tested** |
 | 11G/12G firmware pipeline validation | 200 BIOS packages / 123 unique images across the 11G/12G product lines | NVMe driver insertion and structural integrity verification, **200 / 200** passed | **Does not mean Turbo Unlock works on these machines** |
 | Unit and structural verification | 27 `turboedge-core` unit tests, 30 `dellimg` unit tests, `TECF` v7 structural tests, PEI build / FFS / parameter pipeline | Static and unit-level checks, recorded separately from hardware validation | Does not establish real-machine behavior or S3 resume |
 
@@ -78,7 +78,7 @@ Choose your entry point:
 
 * **Dell 13G user (default validated preset)**: start with [docs/getting-started.md](docs/getting-started.md) and follow the sequence: identify model/CPU/BIOS, back up, modify the image, run `dellimg verify`, flash and verify.
 * **Custom driver parameters / building from source**: see the "build or obtain the driver artifact" chapter of [docs/getting-started.md](docs/getting-started.md) and the complete [docs/dellimg.md](docs/dellimg.md) parameter reference (Chinese).
-* **NVMe boot only (12G/11G, or 13G with only the NVMe driver inserted)**: see the NVMe flow in [docs/getting-started.md](docs/getting-started.md); no unlock/undervolt is involved.
+* **NVMe boot only (13G / 12G / 11G; the stock 13G BIOS does not support booting from arbitrary NVMe drives)**: see the NVMe flow in [docs/getting-started.md](docs/getting-started.md); inserting only the NVMe driver on 13G involves no unlock/undervolt, and it can also be combined with the unlock/undervolt.
 * **Non-Dell X99 user**: the same DXE driver as 13G can be used (see the non-Dell board flow in [docs/getting-started.md](docs/getting-started.md)); add/use the PEI module (`turboedge-pei.ffs`, IA32) if S3-resume coverage is needed; see the PEI module architecture in [docs/architecture.md](docs/architecture.md) §11.
 * **Want the mechanisms, validation evidence or full reverse engineering**: see [docs/architecture.md](docs/architecture.md), [docs/validation.md](docs/validation.md) and [docs/ser8989-re.md](docs/ser8989-re.md) respectively.
 

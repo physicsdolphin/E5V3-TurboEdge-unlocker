@@ -63,10 +63,12 @@ Intel Xeon E5 v3（Haswell-EP，量产 CPUID 306F2，ES/QS 步进 306F3/F4）在
 
 | 路径 | 目标 | 机制 |
 |---|---|---|
-| Dell PowerEdge 13G + E5 v3 | 本项目的核心目标 | 官方 BIOS 镜像 → `dellimg` 擦微码/修 FIT/插驱动 → SPI 刷写；`turboedge-dxe` 在 DXE 阶段按 `TECF` 参数块编程；可选 UEFI Shell `turboedge.efi` 运行时调参 |
+| Dell PowerEdge 13G + E5 v3 | 本项目的核心目标：Turbo Unlock、FIVR/SVID、uncore，以及 NVMe 启动支持 | 官方 BIOS 镜像 → `dellimg` 擦微码/修 FIT/插驱动，可按需 `--nvme` 插入 `NvmExpressDxe`（原厂 BIOS 不支持从任意 NVMe 启动，可与解锁同时执行）→ SPI 刷写；`turboedge-dxe` 在 DXE 阶段按 `TECF` 参数块编程；可选 UEFI Shell `turboedge.efi` 运行时调参 |
 | Dell PowerEdge 12G / 11G | 仅 NVMe 启动 | `dellimg --nvme` 向 EFIL UEFI 兼容层的 `DXEMain` DXE 卷插入 `NvmExpressDxe`；**不参与解锁/降压** |
 | 兼容的非 Dell X99 平台 | DXE 驱动 + 可选 PEI 模块 | `turboedge-dxe.ffs`（与 13G 同一套驱动）手动注入 DXE 卷，正常启动编程；`turboedge-pei.ffs`（IA32 PEIM）注入 PEI 卷，覆盖 S3 resume / 每次启动编程；均需手动 UEFITool 注入并移除 306F2 微码，不属于 Dell 镜像管线 |
 | Xeon E5 v4（Broadwell-EP，406F1） | 不支持 Turbo Unlock | 驱动 CPUID 前条件拒绝执行；其微码 406F1 保留，可作为 13G 应急启动恢复 CPU（见第 14 节与 [getting-started.md](getting-started.md)） |
+
+**NVMe 插入的范围说明：** 13G + E5 v3 原厂 BIOS 不支持从任意 NVMe 硬盘启动；`dellimg --nvme` 向 13G 镜像插入 `NvmExpressDxe` 后可从 PCIe NVMe 硬盘原生启动，该变换可单独使用，也可与 `--ffs` 解锁驱动在同一次镜像变换中完成。12G/11G 同样支持 `--nvme` 插入，但只针对其 EFIL UEFI 兼容层，且**不参与解锁/降压**。
 
 ### 1.4 与 ser8989 的关系与有意差异
 

@@ -8,11 +8,11 @@
 
 ### TurboEdge 实际上改变了什么？
 
-**一句话：** 它在修改过的 Dell PowerEdge 13G BIOS 中擦除 Haswell-EP 微码补丁、注入一个在启动时编程 OC mailbox/MSR 的驱动，使 E5 v3 可以全核解锁、FIVR/SVID 降压与 uncore 调节；另外提供 12G/11G 的 NVMe 启动支持、可在非 Dell X99 上使用的 DXE 驱动，以及面向非 Dell 主板的可选 PEI 模块（覆盖 S3 resume）。
+**一句话：** 它在修改过的 Dell PowerEdge 13G BIOS 中擦除 Haswell-EP 微码补丁、注入一个在启动时编程 OC mailbox/MSR 的驱动，使 E5 v3 可以全核解锁、FIVR/SVID 降压与 uncore 调节；另外为 13G/12G/11G 提供 NVMe 驱动插入（13G 原厂 BIOS 不支持从任意 NVMe 启动，可与解锁同时使用）、可在非 Dell X99 上使用的 DXE 驱动，以及面向非 Dell 主板的可选 PEI 模块（覆盖 S3 resume）。
 
 具体改动分两层：
 
-* **镜像层（持久）**：13G 上 `dellimg --ffs` 注入 `turboedge-dxe.ffs` 并隐含 `--fit-patch`（擦除 Haswell-EP 家族微码 306F2/F3/F4 并修复 FIT，406F1 保留）；可选 `--nvme` 插入 NVMe 驱动；`--brand`（默认开）把 POST 横幅型号行的 `PowerEdge` 改成 `TurboEdge`。刷回官方镜像即还原。
+* **镜像层（持久）**：13G 上 `dellimg --ffs` 注入 `turboedge-dxe.ffs` 并隐含 `--fit-patch`（擦除 Haswell-EP 家族微码 306F2/F3/F4 并修复 FIT，406F1 保留）；可选 `--nvme` 插入 NVMe 驱动（原厂 BIOS 不支持从任意 NVMe 启动，可与解锁同时执行）；`--brand`（默认开）把 POST 横幅型号行的 `PowerEdge` 改成 `TurboEdge`。刷回官方镜像即还原。
 * **运行时层（易失）**：驱动每次启动从 `TECF` 参数块读取配置，通过 OC mailbox（MSR 0x150）与 MSR 设置 Core/Cache/SA 电压偏移、固定 VCCIN、SVID 遥测屏蔽、uncore 窗口、Turbo 倍频 MSR，并可选置 OC_LOCK。FIVR 偏移等在复位时清零；详见 [architecture.md](architecture.md) 第 3–8、14 节。
 
 ### 为什么 Xeon E5 v3 默认 Turbo 倍频受限？
@@ -155,7 +155,7 @@ ser8989 驱动的 DEPEX 依赖 5 个协议（含 S3 Save State 等）导致过�
 **一句话：** 解锁/降压仅限 Dell 13G + E5 v3（CPUID 306F2/F3/F4）；真机验证只在 R730 双 E5-2643 v3 BIOS 2.19.0 与 R720（12G NVMe）上做过，167/200 是固件管线/结构验证，不是机器数量。
 
 * **真机硬件验证**：Dell R730（双 E5-2643 v3，BIOS 2.19.0）——ser8989 血统驱动与 `turboedge-dxe` 先后验证；逐核心数档位 CPU1 `37/37/36/36/35/35`、CPU2 `34/34/33/33/32/32`，单路 SVID 屏蔽 + 固定 VCCIN，双路独立 uncore 窗口（一路钉死 30，另一路 10..35 可闲时降频），核心电压偏置全部在 OS 内确认。R720（12G）NVMe 插入镜像已实机刷写运行。
-* **13G 固件管线验证**：167 个 BIOS 版本（1.0.x–2.19.0）通过静态分析/变换/完整性/金标准核对（167/167）——**不代表 167 台物理机测试**。
+* **13G 固件管线验证**：167 个 BIOS 版本（1.0.x–2.19.0）通过静态分析/变换/完整性/金标准核对（167/167，含 `--nvme 5 --ffs` 完整管线）——**不代表 167 台物理机测试**。
 * **11G/12G 固件管线验证**：200 个包、123 个唯一镜像，NVMe 插入结构验证（200/200）——**不代表 Turbo Unlock 在这些机器上可用**。
 * **未验证**：其他硬件/BIOS 版本；4 路/8 路机多路枚举（v7 参数块仅结构测试，2 路行为与旧版一致）；`bins` 9C–18C 通道写入（已按 architecture.md §6.3 布局实现；真机验证样本 ≤6C，平坦倍频不受影响）；`turboedge-pei` 真机 S3 resume（构建/FFS/参数管线已验证）。
 * 首次刷写建议用 R630/R730/R730xd 或 R430 的 2.19.0（与验证镜像最接近）；静态差异见 [validation.md](validation.md) 第 8 节。
@@ -168,11 +168,17 @@ ser8989 驱动的 DEPEX 依赖 5 个协议（含 S3 Save State 等）导致过�
 
 例如 167/167 表示 167 个官方 BIOS 版本都成功经过镜像管线，**不表示** 167 台机器被刷过；200/200 表示 12G/11G 200 个包的 NVMe 驱动插入结构完整，**不表示** 12G/11G 支持 Turbo Unlock（它们本来就不参与解锁/降压）。详见 [validation.md](validation.md) 第 1 节。
 
+### 13G 原厂支持 NVMe 启动吗？
+
+**一句话：** 不支持从任意 NVMe 硬盘启动；用 `dellimg --nvme` 向 13G 镜像插入 `NvmExpressDxe` 后即可从 PCIe NVMe 硬盘原生启动操作系统，且可与解锁驱动同时注入。
+
+13G + E5 v3 的 BIOS 镜像同样支持 `--nvme 5`（或其他 `NvmExpressDxe` 变体）插入：原厂 BIOS 不支持从任意 NVMe 启动，这一变换可在 13G 上单独使用，也可与 `--ffs` 解锁驱动在同一次镜像变换中完成（见 [getting-started.md](getting-started.md) 第 8.2 节）。13G 全系 167 个 BIOS 版本在 `--nvme 5 --ffs` 完整管线下 **167/167** 通过；真机 NVMe 刷写验证记录为 R720（12G），其余为固件管线/结构验证。12G/11G 则是原生不认识 NVMe 的老式 EFIL BIOS，同样用 `--nvme 4`。
+
 ### 12G/11G 为什么只支持 NVMe？
 
 **一句话：** 它们的 BIOS 是带 EFIL UEFI 兼容层的老式固件，改造只针对 NVMe 启动——`dellimg` 向 `DXEMain` DXE 卷插入 `NvmExpressDxe` 并重压缩回原描述符槽；这一代不参与 Turbo Unlock/降压。
 
-12G（Rx20，8 MiB）/11G（Rx10，4 MiB）BIOS 原生不认识 NVMe；插入 `NvmExpressDxe` 后可从 PCIe NVMe 硬盘（PCIe 转接卡、U.2 背板）原生启动 OS，无需引导链额外软件。20 个包 / 123 个唯一镜像中 200/200 含 EFIL + `DXEMain`（无纯 legacy 镜像）。注意：NVMe 功能与超频无关，不代表 Turbo Unlock 在这些机器上可用。详见 [validation.md](validation.md) 第 7、11 节。
+12G（Rx20，8 MiB）/11G（Rx10，4 MiB）BIOS 原生不认识 NVMe；插入 `NvmExpressDxe` 后可从 PCIe NVMe 硬盘（PCIe 转接卡、U.2 背板）原生启动 OS，无需引导链额外软件。200 个包 / 123 个唯一镜像中 200/200 含 EFIL + `DXEMain`（无纯 legacy 镜像）。注意：NVMe 功能与超频无关，不代表 Turbo Unlock 在这些机器上可用。详见 [validation.md](validation.md) 第 7、11 节。
 
 ### 4 路 / 8 路机支持吗？验证过吗？
 

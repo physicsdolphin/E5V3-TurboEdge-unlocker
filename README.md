@@ -4,7 +4,7 @@
 
 **全网首发：首个公开发布的 Dell PowerEdge 服务器（Intel Xeon E5 v3）Turbo Unlock 解决方案** —— 在 Dell PowerEdge 13G 上为 Intel Xeon E5 v3（Haswell-EP，CPUID 306F2/F3/F4——量产步进 + ES/QS 步进）提供全核倍频解锁、FIVR/SVID 降压与 uncore 调节。此前没有公开可用的 Dell PowerEdge Xeon E5 v3 Turbo Unlock 实现。
 
-支持机型：R430 / R530 / T430、R630 / R730 / R730xd、T630、M630 / FC630、FC430、C4130、C6320 及同门 13G 机型。**解锁/降压仅适用于 13G + E5 v3**；E5 v4（Broadwell-EP，CPUID 406F1）不受支持（驱动检查 CPUID 后拒绝执行）。12G（Rx20）/ 11G（Rx10）不参与解锁与降压——`dellimg` 对它们只做 `NvmExpressDxe` 插入（老式 BIOS + EFIL UEFI 兼容层，与超频无关）。兼容的非 Dell X99 平台既可使用同一套 DXE 驱动（`turboedge-dxe.ffs`，手动注入 DXE 卷），也可使用独立的 PEI 模块（`turboedge-pei.ffs`，IA32，面向 32 位 PEI core，用于覆盖 S3 resume）。
+支持机型：R430 / R530 / T430、R630 / R730 / R730xd、T630、M630 / FC630、FC430、C4130、C6320 及同门 13G 机型。**解锁/降压仅适用于 13G + E5 v3**；E5 v4（Broadwell-EP，CPUID 406F1）不受支持（驱动检查 CPUID 后拒绝执行）。13G + E5 v3 也支持用 `dellimg --nvme` 插入 NVMe 驱动（原厂 BIOS 不支持从任意 NVMe 启动，可与解锁同时使用）。12G（Rx20）/ 11G（Rx10）不参与解锁与降压——`dellimg` 对它们只做 `NvmExpressDxe` 插入（老式 BIOS + EFIL UEFI 兼容层，与超频无关）。兼容的非 Dell X99 平台既可使用同一套 DXE 驱动（`turboedge-dxe.ffs`，手动注入 DXE 卷），也可使用独立的 PEI 模块（`turboedge-pei.ffs`，IA32，面向 32 位 PEI core，用于覆盖 S3 resume）。
 
 闭源 `ser8989` DXETurboHack 驱动（S3TurboTool 附带）的净室 Rust 重写，并在此基础上做了功能扩展与对 Dell PowerEdge 全系列机型的兼容处理：同一套硬件时序（每条 mailbox 载荷都与真机刷写过的完全一致）、**最多 8 路独立参数**（2 路/4 路/8 路机型同一套驱动，开机按在位 package 逐路编程）、逐核心数倍频档位，外加覆盖 13G/12G/11G 全系 BIOS 的纯 Rust 镜像管线。非 Dell 主板另提供 `turboedge-pei`（ser8989 `S3TurboHack` 的净室重写），在每次启动（含 S3 resume）重新应用参数；非 Dell X99 同样可以直接使用 `turboedge-dxe`。工作原理（含 UEFI、DXE、PEI、FIT、FIVR、SVID、OC mailbox、MSR 等术语表）见 [docs/architecture.md](docs/architecture.md)，验证证据见 [docs/validation.md](docs/validation.md)，完整逆向报告见 [docs/ser8989-re.md](docs/ser8989-re.md)。
 
@@ -18,7 +18,7 @@
 * **多路支持**：同一套驱动/Core 库支持最多 8 路（2 路 / 4 路 / 8 路机型）；`TECF` v7 参数块 8 路 slot，开机按在位 package 逐路编程。
 * **运行时工具**：UEFI Shell 应用 `turboedge.efi` 从 U 盘做运行时调参与逐路诊断。
 * **纯 Rust BIOS 镜像管线 `dellimg`**：读取官方升级包 / `.hdr` / 裸镜像，插入 `NvmExpressDxe` / 驱动 FFS，擦除 Haswell-EP 家族微码并修复 FIT，可选 POST 横幅 `PowerEdge` → `TurboEdge` 改名，`bake`/`tune`/`pack`/`pack-pei`/`params`/`info`/`verify`。
-* **12G/11G NVMe 启动**：向带 EFIL UEFI 兼容层的老式 BIOS 插入 `NvmExpressDxe`，从 PCIe NVMe 硬盘原生启动操作系统。
+* **NVMe 启动支持（13G / 12G / 11G）**：原厂 BIOS 不支持从任意 NVMe 硬盘启动；`dellimg --nvme` 向 13G 镜像或 12G/11G 带 EFIL UEFI 兼容层的老式 BIOS 插入 `NvmExpressDxe`，从 PCIe NVMe 硬盘原生启动操作系统（13G 可与解锁驱动同时注入；12G/11G 不参与解锁/降压）。
 * **非 Dell X99 平台**：可使用与 13G 相同的 `turboedge-dxe.ffs`（手动注入 DXE 卷，正常启动解锁）；另有独立交付的 `turboedge-pei.ffs`（IA32 PEIM，注入 PEI 卷），在 PEI 阶段每次启动（含 S3 resume）重新应用参数，用于覆盖 S3 resume 或单独使用；均不属于 Dell 镜像管线。
 * **可复现构建**：相同源码必得相同字节；相同默认构建的 SHA-256 见 [docs/getting-started.md](docs/getting-started.md)。
 
@@ -26,7 +26,7 @@
 
 | 平台 | 功能 |
 |---|---|
-| Dell PowerEdge 13G + Xeon E5 v3 | Turbo Unlock、FIVR/SVID 电压控制、Uncore 调节（另可用 `dellimg --nvme` 插入 NVMe 驱动） |
+| Dell PowerEdge 13G + Xeon E5 v3 | Turbo Unlock、FIVR/SVID 电压控制、Uncore 调节；NVMe 驱动插入（`dellimg --nvme`，原厂 BIOS 不支持任意 NVMe 启动） |
 | Dell PowerEdge 12G | 仅 NVMe 启动支持 |
 | Dell PowerEdge 11G | 仅 NVMe 启动支持 |
 | 兼容的非 Dell X99 平台 | DXE 驱动（`turboedge-dxe.ffs`，手动注入 DXE 卷）与/或 PEI 模块（`turboedge-pei.ffs`，IA32，面向 32 位 PEI core；覆盖 S3 resume） |
@@ -35,7 +35,7 @@
 补充边界：
 
 * 13G 机型包括 R430 / R530 / T430、R630 / R730 / R730xd、T630、M630 / FC630、FC430、C4130、C6320 及同门机型；解锁/降压仅适用于 13G + E5 v3（CPUID 306F2/F3/F4）。
-* 12G/11G 的 NVMe 功能与 Turbo Unlock 机制无关，**不代表 Turbo Unlock 在这些机器上可用**。
+* 13G + E5 v3 的 NVMe 驱动插入（`dellimg --nvme`）源于原厂 BIOS 不支持从任意 NVMe 启动，可与解锁/降压同时使用；12G/11G 的 NVMe 功能与 Turbo Unlock 机制无关，**不代表 Turbo Unlock 在这些机器上可用**。
 * 非 Dell X99 可使用 DXE 驱动（正常启动）与/或 PEI 模块（覆盖 S3 resume）；PEI 模块是独立交付路径：IA32，面向兼容的 32 位 PEI core；真机 S3-resume 验证尚未完成。
 * E5 v4 不被支持用于 Turbo Unlock；其可用于 13G 的应急启动恢复（见 [重要安全信息](#重要安全信息)）。
 
@@ -46,7 +46,7 @@
 | 证据类型 | 范围 | 结论 / 已验证内容 | 不代表 |
 |---|---|---|---|
 | 真机硬件验证 | Dell R730（双 E5-2643 v3，BIOS 2.19.0）；Dell R720（12G） | 两轮驱动验证；逐核心数倍频档位、单路 SVID 屏蔽 + 单路固定 VCCIN、双路独立 uncore 窗口、核心电压偏置全部在 OS 内确认生效；R720 的 NVMe 插入镜像已实机刷写运行 | 不代表其他机型、其他 BIOS 版本已被真机验证 |
-| 13G 固件管线验证 | 13G 产品线 167 个 BIOS 版本 | 静态固件分析、镜像变换、完整性校验、金标准镜像逐字节核对，**167 / 167** 通过 | **不代表 167 台物理机器被实测** |
+| 13G 固件管线验证 | 13G 产品线 167 个 BIOS 版本 | 静态固件分析、镜像变换、完整性校验、金标准镜像逐字节核对（含 `--nvme 5 --ffs` 完整管线），**167 / 167** 通过 | **不代表 167 台物理机器被实测** |
 | 11G/12G 固件管线验证 | 11G/12G 产品线 200 个 BIOS 包 / 123 个唯一镜像 | NVMe 驱动插入与结构完整性验证，**200 / 200** 通过 | **不代表 Turbo Unlock 在这些机器上可用** |
 | 单元与结构验证 | 27 个 `turboedge-core` 单元测试、30 个 `dellimg` 单元测试、`TECF` v7 结构测试、PEI 构建 / FFS / 参数管线 | 静态与单元级检查，与真机硬件验证分开记录 | 不代表真机硬件行为或 S3 resume 已实测 |
 
@@ -78,7 +78,7 @@
 
 * **Dell 13G 用户（使用默认验证预设）**：从 [docs/getting-started.md](docs/getting-started.md) 开始，按顺序完成识别机型/CPU/BIOS、备份、镜像修改、`dellimg verify`、刷写与验证。
 * **需要自定义驱动参数 / 从源码构建**：见 [docs/getting-started.md](docs/getting-started.md) 的"构建或获取驱动产物"章节，以及完整的 [docs/dellimg.md](docs/dellimg.md) 参数参考。
-* **只为 NVMe 启动（12G/11G，或 13G 仅插入 NVMe 驱动）**：见 [docs/getting-started.md](docs/getting-started.md) 的 NVMe 流程；不涉及解锁/降压。
+* **只想解决 NVMe 启动（13G / 12G / 11G；13G 原厂 BIOS 不支持从任意 NVMe 启动）**：见 [docs/getting-started.md](docs/getting-started.md) 的 NVMe 流程；13G 仅插 NVMe 时不涉及解锁/降压，也可与解锁/降压同时进行。
 * **非 Dell X99 用户**：可使用与 13G 相同的 DXE 驱动（见 [docs/getting-started.md](docs/getting-started.md) 的非 Dell 主板流程）；若需 S3 resume 覆盖，再/改注入 PEI 模块（`turboedge-pei.ffs`，IA32）；PEI 架构见 [docs/architecture.md](docs/architecture.md) 第 11 节。
 * **想了解原理、验证证据或完整逆向**：分别见 [docs/architecture.md](docs/architecture.md)、[docs/validation.md](docs/validation.md)、[docs/ser8989-re.md](docs/ser8989-re.md)。
 

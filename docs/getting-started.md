@@ -16,7 +16,7 @@
 |---|---|---|
 | Dell PowerEdge 13G + Xeon E5 v3，想使用默认验证预设 | Turbo Unlock、FIVR/SVID 降压、uncore 调节 | 按本指南第 2–11 章顺序执行；默认使用 `dist/turboedge-dxe.ffs`（R630 基线预设） |
 | Dell 13G + E5 v3，想自定义参数或从源码构建 | 同上，自定义驱动参数 | 第 7 章自定义 `bake`/`tune`，其余章节相同；参数全表见 [dellimg.md](dellimg.md) |
-| 只想让 12G/11G（或 13G）支持从 NVMe 启动 | 12G/11G：仅 `NvmExpressDxe` 插入；**不涉及解锁/降压** | 第 2–6、8–11 章的 NVMe 流程；跳过 `--ffs`、`--fit-patch` 与解锁参数 |
+| 想让 13G / 12G / 11G 支持从 NVMe 启动（原厂 BIOS 不支持从任意 NVMe 启动） | 插入 `NvmExpressDxe`：13G 可与解锁/降压同时使用；12G/11G 仅 NVMe 插入，**不涉及解锁/降压** | 第 2–6、8–11 章的 NVMe 流程；13G 若要同时解锁则照常加 `--ffs`；12G/11G 跳过 `--ffs`、`--fit-patch` 与解锁参数 |
 | 兼容的非 Dell X99 主板（正常启动解锁） | DXE 驱动 `turboedge-dxe.ffs`（与 Dell 13G 同一套驱动与参数），手动注入 DXE 卷 | 第 7 章驱动构建、第 8.3 节非 Dell 主板流程、第 12 章；不属于 Dell 镜像管线 |
 | 兼容的非 Dell X99 主板（需要 S3 唤醒后保持参数） | 可选使用 PEI 模块 `turboedge-pei.ffs`（IA32；也可只用 DXE 或两者同装） | 第 7 章 PEI 构建、第 8.3 节非 Dell 主板流程、第 12 章；PEI 真机 S3 resume 验证待社区回报 |
 
@@ -41,7 +41,7 @@
         │   dellimg <input> --out <out.bin> [transforms...]
         ▼
    提取 4/8/16 MiB BIOS 镜像
-        │   13G + E5 v3：--ffs 注入 turboedge-dxe.ffs（隐含 --fit-patch）
+        │   13G + E5 v3：--ffs 注入 turboedge-dxe.ffs（隐含 --fit-patch）；可选 --nvme N 插入 NVMe 驱动
         │   12G/11G：--nvme 4（仅 NVMe 启动）
         ▼
    变换后的裸镜像 ── dellimg verify <out.bin> ──> PASS
@@ -56,7 +56,7 @@ Dell PowerEdge 的 BIOS 与机型代际强相关；**解锁/降压只适用于 1
 
 | 代际 | 项目中的定位 | 示例 / 说明 |
 |---|---|---|
-| **13G**（Rx30 / 同门机型） | Turbo Unlock、FIVR/SVID 降压、uncore 调节；也可用 `dellimg --nvme` 插入 NVMe 驱动 | R430 / R530 / T430、R630 / R730 / R730xd、T630、M630 / FC630、FC430、C4130、C6320 及同门机型。KM6P8 固件为 R630/R730/R730xd 共用（真机验证机自报型号 R730） |
+| **13G**（Rx30 / 同门机型） | Turbo Unlock、FIVR/SVID 降压、uncore 调节；也可用 `dellimg --nvme` 插入 NVMe 驱动（原厂 BIOS 不支持从任意 NVMe 启动） | R430 / R530 / T430、R630 / R730 / R730xd、T630、M630 / FC630、FC430、C4130、C6320 及同门机型。KM6P8 固件为 R630/R730/R730xd 共用（真机验证机自报型号 R730） |
 | **12G**（Rx20） | 仅 NVMe 启动支持（`NvmExpressDxe` 插入）；**不参与解锁/降压** | 老式 BIOS + EFIL UEFI 兼容层。验证覆盖包含 R720/R720xd（R720xd 与 R720 共用包）、R620/T620、R420/R320/R520 等；XC720xd 无独立 BIOS 条目 |
 | **11G**（Rx10） | 仅 NVMe 启动支持；**不参与解锁/降压** | 老式 BIOS + EFIL UEFI 兼容层。验证覆盖含 8 个 11G 产品；PE VRTX 使用 M520/M620/M820 刀片包 |
 | **非 Dell X99 平台** | DXE 驱动路径（`turboedge-dxe.ffs`，与 13G 同一驱动）与可选的 PEI 模块路径（`turboedge-pei.ffs`，IA32，覆盖 S3 resume） | 面向兼容的 32 位 PEI core 的非 Dell 主板；需手动 UEFITool 注入相应卷，不属于 Dell `dellimg` 镜像管线 |
@@ -112,6 +112,8 @@ Dell PowerEdge 的 BIOS 与机型代际强相关；**解锁/降压只适用于 1
 
 12G（Rx20，8 MiB 镜像）和 11G（Rx10，4 MiB 镜像）的 BIOS 是带 UEFI 兼容层的旧式固件，原生不认识 NVMe 硬盘。Dell 列出的 14 个 12G 产品（151 个版本，1.0.4–2.9.0）和 8 个 11G 产品（49 个版本，1.0.5–6.6.0）共 **200 个包、123 个唯一镜像**，200/200 含带一个 `DXEMain` DXE 卷的 EFIL 层；该集合中不存在无 UEFI 层的纯 legacy 镜像。插入 `NvmExpressDxe` 后可原生从 PCIe 接口上的任意 NVMe 硬盘（PCIe 转接卡、U.2 背板均可）启动操作系统，无需引导链上的任何额外软件。12G/11G **不参与解锁/降压**。
 
+**13G + E5 v3 同样支持 NVMe 插入：** 13G 原厂 BIOS 不支持从任意 NVMe 硬盘启动；`dellimg --nvme 5`（或其他 `NvmExpressDxe` 变体）可向 13G 镜像插入 NVMe 驱动，既可单独使用，也可与 `--ffs` 解锁驱动在同一次变换中完成（见第 8.2 节）。13G 全系 167 个版本在 `--nvme 5 --ffs` 完整管线下 167/167 通过；真机 NVMe 刷写验证记录为 R720（12G），其余为固件管线/结构验证。
+
 ## 5. 理解修改与恢复路径
 
 在修改或刷写之前，先理解哪些改动是永久的、哪些是易失的，以及三条相互独立的恢复路径。
@@ -122,7 +124,7 @@ Dell PowerEdge 的 BIOS 与机型代际强相关；**解锁/降压只适用于 1
 |---|---|---|
 | Haswell-EP 家族微码擦除（306F2 量产 + 306F3/F4 ES/QS）+ FIT 修复 | **永久**（唯一永久 flash 改动） | 由 `dellimg --fit-patch` 完成（13G 上 `--ffs` 隐含此步）。刷回官方镜像即可还原。406F1（Broadwell）补丁不动 |
 | TurboEdge DXE/PEI 驱动与参数块写入镜像 | **永久**（镜像内容） | 驱动在启动时再次按参数块编程；刷回官方镜像即还原 |
-| 12G/11G：`NvmExpressDxe` 插入 | **永久**（镜像内容） | 仅用于 NVMe 启动，与解锁无关；刷回官方镜像即还原 |
+| 13G / 12G / 11G：`NvmExpressDxe` 插入 | **永久**（镜像内容） | 原厂 BIOS 不支持从任意 NVMe 启动；13G 可与解锁/降压同时使用，12G/11G 仅用于 NVMe 启动、与解锁无关；刷回官方镜像即还原 |
 | FIVR 电压偏移、固定 VCCIN、SVID 屏蔽、uncore 窗口、倍频设置 | **易失** | 写入 mailbox/MSR，重启/复位即清零；每次启动由驱动重新应用 |
 | OC lock（MSR 0x194 bit 20） | 复位前保持 | 置位后运行时调参器无法再编程倍频/电压；重启/复位可重试 |
 | POST 横幅改名（`--brand`，默认开启） | 镜像修改 | 等长原位把平台表 `DpiPlatformIdPei` 里型号行的 `PowerEdge` 改为 `TurboEdge`；`--no-brand` 关闭 |
@@ -284,6 +286,8 @@ $d params dist/turboedge-pei.ffs
    PASS → 按第 10 章刷写
 ```
 
+13G 原厂 BIOS 不支持从任意 NVMe 启动；下面的 `--nvme` 选项可单独使用（只加 NVMe 驱动、不涉及解锁），也可与 `--ffs` 解锁驱动同时使用。`--nvme` 默认使用变体 `5`（12G/11G 使用 `4`）。
+
 **R630 / R730 / R730xd（与验证镜像共用 KM6P8 固件）：**
 
 ```bash
@@ -296,7 +300,7 @@ $d BIOS_KM6P8_WN64_2.19.0.EXE --ffs dist/turboedge-dxe.ffs --out r630.bin
 $d BIOS_PVDNH_WN64_2.19.0.EXE --nvme 5 --ffs dist/turboedge-dxe.ffs --ffs-fv 1 --out r430.bin
 ```
 
-**R730 同时插入 NVMe 驱动（如需要）：**
+**R730 同时插入 NVMe 驱动（原厂 BIOS 不支持从任意 NVMe 启动；可与解锁同时执行）：**
 
 ```bash
 $d BIOS_KM6P8_WN64_2.19.0.EXE --nvme 5 --ffs dist/turboedge-dxe.ffs --out r730.bin
@@ -328,7 +332,7 @@ $d R730_CHIP_READOUT.BIN --ffs my.ffs --no-brand --out modded.bin && $d verify m
 $d BIOS_XXX_WN64_2.9.0.EXE --nvme 4 --out r720.bin && $d verify r720.bin
 ```
 
-（`BIOS_XXX_WN64_2.9.0.EXE` 为占位示例，请替换为对应机型的官方包；12G/11G 使用 `--nvme 4`，13G 默认示例使用 `--nvme 5`。）
+（`BIOS_XXX_WN64_2.9.0.EXE` 为占位示例，请替换为对应机型的官方包；12G/11G 使用 `--nvme 4`，13G 默认示例使用 `--nvme 5`。13G + E5 v3 同样支持 `--nvme` 插入；原厂 BIOS 不支持从任意 NVMe 启动。）
 
 **`dellimg` 变换与行为说明：**
 
@@ -433,4 +437,4 @@ $d params r630.bin
 | 4 路 / 8 路机是否已验证 | 参数块 v7 与 8 路 slot 已结构级测试；2 路机行为与旧版完全一致；4 路/8 路机的多路枚举真机验证尚未完成。见 [validation.md](validation.md) 第 12 节 |
 | 我的硬件/BIOS 版本不在验证列表 | 除 R730（双 E5-2643 v3，BIOS 2.19.0）与 R720（12G，NVMe 插入镜像）及上述结构验证范围外的硬件均未真机验证；先查阅 [validation.md](validation.md) 与 [faq.md](faq.md) |
 
-更多问题（为什么需要移除微码、DXE 与 PEI 区别、VCCIN 与 SVID 关系、OC_LOCK 语义、为什么 12G/11G 只支持 NVMe 等）见 [faq.md](faq.md)；机制细节见 [architecture.md](architecture.md)；完整验证数据与已知限制见 [validation.md](validation.md)。
+更多问题（为什么需要移除微码、DXE 与 PEI 区别、VCCIN 与 SVID 关系、OC_LOCK 语义、13G/12G/11G 的 NVMe 插入、为什么 12G/11G 只支持 NVMe 等）见 [faq.md](faq.md)；机制细节见 [architecture.md](architecture.md)；完整验证数据与已知限制见 [validation.md](validation.md)。

@@ -36,7 +36,7 @@ dellimg verify <image.bin>...
 
 | 选项 | 说明 |
 |---|---|
-| `--nvme 5\|4\|small\|min` | 插入指定的 `NvmExpressDxe` 变体；镜像里已有的任何 `NvmExpressDxe` **先移除**再插入。变体差异与适用机型见 [tools/nvmexpressdxe/README.md](../tools/nvmexpressdxe/README.md) |
+| `--nvme 5\|4\|small\|min` | 插入指定的 `NvmExpressDxe` 变体；镜像里已有的任何 `NvmExpressDxe` **先移除**再插入。适用于 13G（原厂 BIOS 不支持从任意 NVMe 启动，可与 `--ffs` 解锁同时执行）与 12G/11G EFIL 镜像。变体差异与适用机型见 [tools/nvmexpressdxe/README.md](../tools/nvmexpressdxe/README.md) |
 | `--nvme-fv <N>` | 接收 `--nvme` 的卷（默认 1）。13G 镜像：1、2、… 是压缩 DXE 卷，0 是外层 FV；12G/11G EFIL 镜像：1、… 是内嵌 DXE 卷（通常只有卷 1） |
 | `--ffs <path>` | 把驱动 FFS 插入 `--ffs-fv`（放在已有文件之后的自由空间）。镜像里已有 TurboEdge DXE 时：先列出其参数，确认后替换（`--yes` 跳过询问）。13G 上隐含 `--fit-patch`。**给 PEIM 会直接拒绝**——PEI 模块属于主板 PEI 卷，用 UEFITool 注入，Dell 镜像不需要它（Dell 无 S3） |
 | `--ffs-fv <N>` | 接收 `--ffs` 的卷（13G 默认 2，EFIL 默认 1） |
