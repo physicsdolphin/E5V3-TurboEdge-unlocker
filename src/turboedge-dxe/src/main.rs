@@ -95,40 +95,60 @@ const fn cpu1_config() -> CpuConfig {
     }
 }
 
-/// Second socket: `same` as the first, `off` (untouched), or `custom` with
-/// its own `TURBOEDGE_CPU2_*` knobs.
-const fn cpu2_config(cpu1: CpuConfig) -> CpuConfig {
-    let mode = env!("TURBOEDGE_CPU2");
+/// A socket slot: `same` as the first socket, `off` (untouched), or `custom`
+/// with its own `TURBOEDGE_CPUk_*` knobs. Slots 3.. stay absent on a
+/// 2-socket machine, where `same` is a harmless no-op.
+const fn socket_config(
+    mode: &str,
+    core_mv: &str,
+    cache_mv: &str,
+    sa_mv: &str,
+    vccin: &str,
+    svid: &str,
+    umin: &str,
+    umax: &str,
+    ratio: &str,
+    ring: &str,
+    bins: &str,
+    cpu1: CpuConfig,
+    svid1: bool,
+) -> CpuConfig {
     if str_eq(mode, "off") {
         CpuConfig::IDENTITY
     } else if str_eq(mode, "same") {
         cpu1
     } else {
-        let min = parse_opt_u8(env!("TURBOEDGE_CPU2_UNCORE_MIN"));
-        let max = parse_opt_u8(env!("TURBOEDGE_CPU2_UNCORE_MAX"));
         CpuConfig {
-            core_mv: parse_i32(env!("TURBOEDGE_CPU2_CORE_MV")),
-            cache_mv: parse_i32(env!("TURBOEDGE_CPU2_CACHE_MV")),
-            sa_mv: parse_i32(env!("TURBOEDGE_CPU2_SA_MV")),
-            vccin_mv: match parse_opt_i32(env!("TURBOEDGE_CPU2_VCCIN_MV")) {
+            core_mv: parse_i32(core_mv),
+            cache_mv: parse_i32(cache_mv),
+            sa_mv: parse_i32(sa_mv),
+            vccin_mv: match parse_opt_i32(vccin) {
                 Some(v) => Some(v as u16),
                 None => None,
             },
-            svid_disable: if str_eq(env!("TURBOEDGE_SVID2"), "1") {
+            svid_disable: if str_eq(svid, "1") {
                 true
-            } else if str_eq(env!("TURBOEDGE_SVID2"), "0") {
+            } else if str_eq(svid, "0") {
                 false
             } else {
-                cpu1.svid_disable // "all"
+                svid1 // "all"
             },
-            uncore: match (min, max) {
+            uncore: match (parse_opt_u8(umin), parse_opt_u8(umax)) {
                 (Some(min), Some(max)) => Some((min, max)),
                 _ => None,
             },
-            core_ratio: parse_opt_u8(env!("TURBOEDGE_CPU2_RATIO")),
-            ring_ratio: parse_opt_u8(env!("TURBOEDGE_CPU2_RING")),
-            bins: bins_config(env!("TURBOEDGE_CPU2_BINS")),
+            core_ratio: parse_opt_u8(ratio),
+            ring_ratio: parse_opt_u8(ring),
+            bins: bins_config(bins),
         }
+    }
+}
+
+const fn follows_socket1(v: &str, base: bool) -> bool {
+    if str_eq(v, "all") {
+        base
+    } else {
+        str_eq(v, "1")
     }
 }
 
@@ -171,15 +191,66 @@ const fn beep_config() -> Option<BeepTone> {
     }
 }
 
+/// One socket slot's baked configuration; `N` is the decimal socket number
+/// and the env names exist because `build.rs` always prints them (defaults
+/// included).
+macro_rules! baked_socket {
+    ($n:literal, $cpu1:expr, $svid1:expr) => {
+        socket_config(
+            env!(concat!("TURBOEDGE_CPU", $n)),
+            env!(concat!("TURBOEDGE_CPU", $n, "_CORE_MV")),
+            env!(concat!("TURBOEDGE_CPU", $n, "_CACHE_MV")),
+            env!(concat!("TURBOEDGE_CPU", $n, "_SA_MV")),
+            env!(concat!("TURBOEDGE_CPU", $n, "_VCCIN_MV")),
+            env!(concat!("TURBOEDGE_SVID", $n)),
+            env!(concat!("TURBOEDGE_CPU", $n, "_UNCORE_MIN")),
+            env!(concat!("TURBOEDGE_CPU", $n, "_UNCORE_MAX")),
+            env!(concat!("TURBOEDGE_CPU", $n, "_RATIO")),
+            env!(concat!("TURBOEDGE_CPU", $n, "_RING")),
+            env!(concat!("TURBOEDGE_CPU", $n, "_BINS")),
+            $cpu1,
+            $svid1,
+        )
+    };
+}
+
 /// What `build.rs` baked; used for nothing but filling [`PARAMS`].
-pub const CONFIG: Config = Config {
-    cpu1: cpu1_config(),
-    cpu2: cpu2_config(cpu1_config()),
-    turbo_unlock: str_eq(env!("TURBOEDGE_TURBO"), "1"),
-    oc_lock: str_eq(env!("TURBOEDGE_OC_LOCK"), "1"),
-    turbo_unlock2: str_eq(env!("TURBOEDGE_TURBO2"), "1"),
-    oc_lock2: str_eq(env!("TURBOEDGE_OC_LOCK2"), "1"),
-    beep: beep_config(),
+pub const CONFIG: Config = {
+    const SVID1: bool = str_eq(env!("TURBOEDGE_SVID"), "1");
+    const TURBO1: bool = str_eq(env!("TURBOEDGE_TURBO"), "1");
+    const LOCK1: bool = str_eq(env!("TURBOEDGE_OC_LOCK"), "1");
+    const CPU1: CpuConfig = cpu1_config();
+    const CPU2: CpuConfig = baked_socket!("2", CPU1, SVID1);
+    const CPU3: CpuConfig = baked_socket!("3", CPU1, SVID1);
+    const CPU4: CpuConfig = baked_socket!("4", CPU1, SVID1);
+    const CPU5: CpuConfig = baked_socket!("5", CPU1, SVID1);
+    const CPU6: CpuConfig = baked_socket!("6", CPU1, SVID1);
+    const CPU7: CpuConfig = baked_socket!("7", CPU1, SVID1);
+    const CPU8: CpuConfig = baked_socket!("8", CPU1, SVID1);
+    Config {
+        cpus: [CPU1, CPU2, CPU3, CPU4, CPU5, CPU6, CPU7, CPU8],
+        turbo: [
+            TURBO1,
+            follows_socket1(env!("TURBOEDGE_TURBO2"), TURBO1),
+            follows_socket1(env!("TURBOEDGE_TURBO3"), TURBO1),
+            follows_socket1(env!("TURBOEDGE_TURBO4"), TURBO1),
+            follows_socket1(env!("TURBOEDGE_TURBO5"), TURBO1),
+            follows_socket1(env!("TURBOEDGE_TURBO6"), TURBO1),
+            follows_socket1(env!("TURBOEDGE_TURBO7"), TURBO1),
+            follows_socket1(env!("TURBOEDGE_TURBO8"), TURBO1),
+        ],
+        lock: [
+            LOCK1,
+            follows_socket1(env!("TURBOEDGE_OC_LOCK2"), LOCK1),
+            follows_socket1(env!("TURBOEDGE_OC_LOCK3"), LOCK1),
+            follows_socket1(env!("TURBOEDGE_OC_LOCK4"), LOCK1),
+            follows_socket1(env!("TURBOEDGE_OC_LOCK5"), LOCK1),
+            follows_socket1(env!("TURBOEDGE_OC_LOCK6"), LOCK1),
+            follows_socket1(env!("TURBOEDGE_OC_LOCK7"), LOCK1),
+            follows_socket1(env!("TURBOEDGE_OC_LOCK8"), LOCK1),
+        ],
+        beep: beep_config(),
+    }
 };
 
 /// The configuration the driver runs with, as stored in the image.
@@ -233,13 +304,26 @@ const MP_SERVICES_GUID: [u8; 16] = [
 
 const BS_LOCATE_PROTOCOL: usize = 0x140;
 const MP_GET_NUMBER_OF_PROCESSORS: usize = 0x00;
+const MP_GET_PROCESSOR_INFO: usize = 0x08;
 const MP_SWITCH_BSP: usize = 0x20;
 const MP_WHO_AM_I: usize = 0x30;
 
 type LocateProtocolFn = unsafe extern "efiapi" fn(*const u8, *mut c_void, *mut *mut c_void) -> Status;
 type GetNumberOfProcessorsFn = unsafe extern "efiapi" fn(*mut c_void, *mut usize, *mut usize) -> Status;
+type GetProcessorInfoFn = unsafe extern "efiapi" fn(*mut c_void, usize, *mut ProcessorInfo) -> Status;
 type SwitchBspFn = unsafe extern "efiapi" fn(*mut c_void, usize, u8) -> Status;
 type WhoAmIFn = unsafe extern "efiapi" fn(*mut c_void, *mut usize) -> Status;
+
+/// `EFI_PROCESSOR_INFORMATION` — only the package number is of interest
+/// (12 bytes of location, 4 alignment bytes, the 8-byte health status).
+#[repr(C)]
+struct ProcessorInfo {
+    package: u32,
+    _core: u32,
+    _thread: u32,
+    _pad: u32,
+    _status: u64,
+}
 
 struct Mp {
     proto: *mut c_void,
@@ -271,6 +355,38 @@ impl Mp {
         let f: SwitchBspFn = unsafe { core::mem::transmute(vt(self.proto, MP_SWITCH_BSP)) };
         let r = unsafe { f(self.proto, processor, 1) }; // EnableFlag = TRUE
         r == EFI_SUCCESS
+    }
+
+    /// The package of a processor index, or `None` when the firmware does
+    /// not tell (then the slot-by-slot walk below falls back to ser8989's
+    /// first-and-last behavior via the caller).
+    fn package_of(&self, processor: usize) -> Option<usize> {
+        let f: GetProcessorInfoFn = unsafe { core::mem::transmute(vt(self.proto, MP_GET_PROCESSOR_INFO)) };
+        let mut info = ProcessorInfo { package: u32::MAX, _core: 0, _thread: 0, _pad: 0, _status: 0 };
+        if unsafe { f(self.proto, processor, &mut info) } == EFI_SUCCESS && info.package != u32::MAX {
+            Some(info.package as usize)
+        } else {
+            None
+        }
+    }
+
+    /// The lowest processor index of every package, up to 8 slots. Slot 0 is
+    /// the BSP itself. A slot with `None` has no package (absent on this
+    /// board) and is skipped.
+    fn package_leaders(&self, n: usize) -> [Option<usize>; 8] {
+        let mut leaders: [Option<usize>; 8] = [None; 8];
+        // the BSP is processor 0 by the time this runs; keep it for slot 0
+        leaders[0] = Some(0);
+        let mut i = 1;
+        while i < n && i < 512 {
+            if let Some(pkg) = self.package_of(i) {
+                if pkg < 8 && leaders[pkg].is_none() {
+                    leaders[pkg] = Some(i);
+                }
+            }
+            i += 1;
+        }
+        leaders
     }
 }
 
@@ -366,15 +482,29 @@ pub extern "efiapi" fn efi_main(_image: Handle, st: *mut SystemTable) -> Status 
         return EFI_SUCCESS;
     }
 
-    // CPU A (the BSP we are on).
-    let _ = program_socket(&cfg.cpu1, cfg.turbo_unlock, cfg.oc_lock);
-
-    // CPU B — only when a second socket exists (ser8989 switches to N-1
-    // unconditionally; we skip the self-switch on 1S systems instead).
-    if n >= 2 && mp.switch_bsp(n - 1) {
-        if unsafe { rdmsr(MSR_FLEX_RATIO).0 } & OC_LOCK_BIT == 0 {
-            let _ = program_socket(&cfg.cpu2, cfg.turbo_unlock2, cfg.oc_lock2);
+    // Walk the slots; each slot programs the package found there. Slot 0 is
+    // the BSP's own package (already the current BSP); slots with no package
+    // behind them are simply absent on this board. A socket whose OC lock
+    // survived from an earlier boot this session (MSR 0x194 bit 20 set on
+    // its own BSP) is left alone — ser8989 checked the same way for CPU B.
+    let leaders = mp.package_leaders(n);
+    for k in 0..8 {
+        let Some(p) = leaders[k] else { continue };
+        let (cpu_k, turbo_k, lock_k) = (&cfg.cpus[k], cfg.turbo[k], cfg.lock[k]);
+        if *cpu_k == CpuConfig::IDENTITY && !turbo_k && !lock_k {
+            continue; // this slot would do nothing
         }
+        if k > 0 {
+            if !mp.switch_bsp(p) {
+                continue;
+            }
+            if unsafe { rdmsr(MSR_FLEX_RATIO).0 } & OC_LOCK_BIT != 0 {
+                continue;
+            }
+        }
+        let _ = program_socket(cpu_k, turbo_k, lock_k);
+    }
+    if orig != 0 {
         mp.switch_bsp(orig);
     }
 

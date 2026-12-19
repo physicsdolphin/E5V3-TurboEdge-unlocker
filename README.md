@@ -8,28 +8,28 @@
 
 范围说明：**解锁/降压仅适用于 13G + E5 v3**。12G（Rx20）/ 11G（Rx10）不参与解锁与降压——`dellimg` 对它们只做 `NvmExpressDxe` 插入（老式 BIOS + EFIL UEFI 兼容层，与超频无关）。
 
-闭源 `ser8989` DXETurboHack 驱动（S3TurboTool 附带）的净室 Rust 重写，并在此基础上做了功能扩展与对 Dell PowerEdge 全系列机型的兼容处理：同一套硬件时序（每条 mailbox 载荷都与真机刷写过的完全一致）、双路独立参数、逐核心数倍频档位，外加覆盖 13G/12G/11G 全系 BIOS 的纯 Rust 镜像管线。工作原理、验证细节与安全须知见 [docs/faq.md](docs/faq.md)，ser8989 逆向报告见 [docs/ser8989-re.md](docs/ser8989-re.md)。
+闭源 `ser8989` DXETurboHack 驱动（S3TurboTool 附带）的净室 Rust 重写，并在此基础上做了功能扩展与对 Dell PowerEdge 全系列机型的兼容处理：同一套硬件时序（每条 mailbox 载荷都与真机刷写过的完全一致）、**最多 8 路独立参数**（2 路/4 路/8 路机型同一套驱动，开机按在位 package 逐路编程）、逐核心数倍频档位，外加覆盖 13G/12G/11G 全系 BIOS 的纯 Rust 镜像管线。工作原理、验证细节与安全须知见 [docs/faq.md](docs/faq.md)，ser8989 逆向报告见 [docs/ser8989-re.md](docs/ser8989-re.md)。
 
 ## 状态
 
 * **真机验证**：R730（双 E5-2643 v3，BIOS 2.19.0）——ser8989 血统补丁驱动与本项目的 `turboedge-dxe` 驱动先后在同一台机器上验证；Rust 驱动的逐核心数倍频档位（CPU1 37/37/36/36/35/35，CPU2 34/34/33/33/32/32）、单路 SVID 屏蔽 + 单路固定 VCCIN、双路独立 uncore 窗口、核心电压偏置全部在 OS 内确认生效。R720（12G）的 NVMe 插入镜像已实机刷写运行。
 * **结构验证**：13G 全系 **167 / 167** 版本、12G/11G 全系 **200 / 200** 版本通过完整管线（金标准镜像逐字节核对）。
-* **未验证**：除上述机器之外的硬件；与验证镜像存在静态差异的版本清单见 [docs/faq.md](docs/faq.md)。
+* **未验证**：除上述机器之外的硬件；4 路/8 路机的多路枚举（参数块 v7 已结构级测试，2 路机行为与旧版完全一致）；与验证镜像存在静态差异的版本清单见 [docs/faq.md](docs/faq.md)。
 
 ## 组成
 
 | 组件 | 说明 |
 |---|---|
-| `src/turboedge-core` | `no_std` 协议库：OC mailbox 命令、电压/SVID 编码、MSR 计划、前条件检查、`TECF` 参数块格式——23 个单元测试对齐真机验证过的载荷 |
-| `src/turboedge-dxe` | UEFI boot-service 驱动，BIOS 注入用的 FFS 载荷。双路、**设计上不碰 ConOut**、DEPEX 仅依赖 MP Services |
+| `src/turboedge-core` | `no_std` 协议库：OC mailbox 命令、电压/SVID 编码、MSR 计划、前条件检查、`TECF` 参数块格式——24 个单元测试对齐真机验证过的载荷 |
+| `src/turboedge-dxe` | UEFI boot-service 驱动，BIOS 注入用的 FFS 载荷。最多 8 路独立参数、**设计上不碰 ConOut**、DEPEX 仅依赖 MP Services |
 | `src/turboedge-efi` | UEFI Shell 应用：从 U 盘做运行时调参与逐路诊断 |
-| `tools/dellimg` | 跨平台 Rust 镜像管线，单一二进制：读官方升级包、提取镜像、插入 `NvmExpressDxe` / 驱动 FFS、擦除 306F2 微码并修复 FIT、`bake`/`tune`/`verify`——24 个单元测试 |
+| `tools/dellimg` | 跨平台 Rust 镜像管线，单一二进制：读官方升级包、提取镜像、插入 `NvmExpressDxe` / 驱动 FFS、擦除 306F2 微码并修复 FIT、`bake`/`tune`/`verify`——26 个单元测试 |
 | `tools/nvmexpressdxe` | 供 `dellimg --nvme` 选择的 `NvmExpressDxe` 驱动变体（[出处说明](tools/nvmexpressdxe/README.md)） |
 
 ## 快速开始
 
 ```bash
-# 宿主机单元测试：turboedge-core 23 个，dellimg 24 个
+# 宿主机单元测试：turboedge-core 24 个，dellimg 26 个
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -47,17 +47,17 @@ $d BIOS_PVDNH_WN64_2.19.0.EXE --nvme 5 --ffs dist/turboedge-dxe.ffs --ffs-fv 1 -
 $d verify r630.bin r430.bin
 ```
 
-`dist/` 中的默认构建（相同源码必得相同字节；带其他参数的驱动恰好只差 96 字节参数块 + 8 字节时间戳）：
+`dist/` 中的默认构建（相同源码必得相同字节；带其他参数的驱动恰好只差参数块 + 8 字节时间戳）：
 
 | 文件 | sha256 |
 |---|---|
-| `turboedge-dxe.efi` | `adca93c91b3ee92d3ac5007c6add036123b21e65827ad7cfc1578e20e1ecc709` |
-| `turboedge-dxe.ffs` | `5a9a090b067199836cb1f104e581d01e315550a5e695167a3dc92254eb5438ab` |
-| `turboedge.efi` | `e973878320bd78abde439d4252583589cb04df601959d1b665430b330f534881` |
+| `turboedge-dxe.efi` | `66157585295e8267ae00639ed16a04c0cc7473a6511a1fe66fc306012c262175` |
+| `turboedge-dxe.ffs` | `b729b51dcf890048cb15e8dc1cd547ae9bf0c9a8e350cf342732c9d45e066f1d` |
+| `turboedge.efi` | `eeb83ebc8b0b1a87b74adcc2854b39782640007b0b19ff3e2323846013cc4574` |
 
 ### 驱动参数
 
-驱动没有命令行：配置是一个 96 字节参数块（`TECF`，带校验和），开机读回，损坏的块让驱动变成空操作。带参 FFS 有两种等价做法：
+驱动没有命令行：配置是一个 336 字节参数块（`TECF` v7，带校验和，8 路 slot），开机读回，损坏的块让驱动变成空操作。旧 v6 双路驱动（96 字节块）仍被 `tune`/`params` 支持和显示。带参 FFS 有两种等价做法：
 
 ```bash
 $d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33          # 编译时带参
@@ -70,18 +70,18 @@ $d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...       # �
 |---|---|
 | `core`、`cache`、`sa` `<mV>` | FIVR 电压偏移，−1000…1000（0 = 不动） |
 | `vccin` `<mV\|none>` | 固定 VCCIN，1000…2500 |
-| `svid` `[1\|2]` `on\|off` | SVID 遥测 "FIVR bug" 位，每路一个；挂在该路的 VCCIN 命令上——`svid on` 会给没给 VCCIN 的路配上验证过的 1800 mV，除非点名了它的 `vccin` |
+| `svid` `[1..8]` `on\|off` | SVID 遥测 "FIVR bug" 位，每路一个；挂在该路的 VCCIN 命令上——`svid on` 会给没给 VCCIN 的路配上验证过的 1800 mV，除非点名了它的 `vccin` |
 | `uncore` `<min> <max>\|none` | uncore 倍频窗口，8…63（MSR 0x620）；不合适的值硬件自行钳制 |
-| `cpu2` `same\|off\|custom` | 第二路：与第一路相同 / 不碰 / 自己的值 |
-| `core2`、`cache2`、`sa2`、`vccin2`、`uncore2` | 第二路自己的值（隐含 `cpu2 custom`） |
-| `ratio` `[1\|2]` `<n\|none>` | 全核倍频请求，代替熔丝单核最大值（8…120）；不带核数 = 熔丝最大值（ser8989 式解锁） |
-| `ring` `[1\|2]` `<n\|none>` | 缓存域倍频请求（8…120），默认同上 |
-| `bins` `[1\|2]` `<list\|none>` | 按活跃核心数的倍频，1C 到 18C：1..=18 个逗号分隔值（如 `bins 36,35,34,32`），尾部档位继承最后一个值，0 = 默认；写入 MSR 0x1AD/0x1AE/0x1AF 的 18 个通道 |
-| `turbo` `[1\|2]` `on\|off` | 全核解锁，每路一个开关 |
-| `lock` `[1\|2]` `on\|off` | 编程后锁定（MSR 0x194 bit 20），每路一个开关 |
+| `cpu2`…`cpu8` `same\|off\|custom` | 每一路：与第一路相同（默认）/ 不碰 / 自己的值——4 路 R930、8 路 EX 板用 |
+| `core2`…`core8`、`cache2`…、`sa2`…、`vccin2`…、`uncore2`… | 各路自己的值（隐含该路 `custom`） |
+| `ratio` `[1..8]` `<n\|none>` | 全核倍频请求，代替熔丝单核最大值（8…120）；不带路号 = 熔丝最大值（ser8989 式解锁） |
+| `ring` `[1..8]` `<n\|none>` | 缓存域倍频请求（8…120），默认同上 |
+| `bins` `[1..8]` `<list\|none>` | 按活跃核心数的倍频，1C 到 18C：1..=18 个逗号分隔值（如 `bins 36,35,34,32`），尾部档位继承最后一个值，0 = 默认；写入 MSR 0x1AD/0x1AE/0x1AF 的 18 个通道 |
+| `turbo` `[1..8]` `on\|off` | 全核解锁，每路一个开关 |
+| `lock` `[1..8]` `on\|off` | 编程后锁定（MSR 0x194 bit 20），每路一个开关 |
 | `beep` `off\|low\|med\|high` | 一声确认音 |
 
-不带 `2` 的旋钮在 `cpu2` 为 `same` 时作用于两路；未提到的旋钮保持原值；越界一律拒绝。同一组参数也是 `cargo dxe` 的环境变量（`TURBOEDGE_*`，`dellimg params` 打印确切集合）。
+不带路号的旋钮作用于第 1 路，未单独寻址的路镜像第 1 路（`cpu2..cpu8` 默认 `same`）；未提到的旋钮保持原值；越界一律拒绝。同一组参数也是 `cargo dxe` 的环境变量（`TURBOEDGE_*`，`dellimg params` 打印确切集合）。
 
 ### `dellimg`
 

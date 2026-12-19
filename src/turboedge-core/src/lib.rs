@@ -122,19 +122,21 @@ impl CpuConfig {
     };
 }
 
-/// Full tuning request for one boot / one invocation.
+/// How many sockets the configuration (and a v7 parameter block) can carry.
+/// The driver programs the packages it enumerates at boot; a 2-socket board
+/// simply leaves slots 3.. absent.
+pub const SOCKETS: usize = 8;
+
+/// Full tuning request for one boot / one invocation: one [`CpuConfig`] and
+/// turbo/lock switches per socket slot (slot 0 = the BSP's package).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
-    pub cpu1: CpuConfig,
-    pub cpu2: CpuConfig,
+    pub cpus: [CpuConfig; SOCKETS],
     /// Replicate the OC-mailbox max ratio into MSRs 0x1AD/0x1AE and set the
-    /// activation semaphore bit on 0x1AF — on the **first** socket.
-    pub turbo_unlock: bool,
-    /// Set MSR_FLEX_RATIO.OC_LOCK after programming, first socket.
-    pub oc_lock: bool,
-    /// The same two switches for the second socket.
-    pub turbo_unlock2: bool,
-    pub oc_lock2: bool,
+    /// activation semaphore bit on 0x1AF, per socket.
+    pub turbo: [bool; SOCKETS],
+    /// Set MSR_FLEX_RATIO.OC_LOCK after programming, per socket.
+    pub lock: [bool; SOCKETS],
     /// Beep once on completion (PIT channel 2). DXE driver reports status
     /// exclusively this way — it must never touch ConOut (Dell lesson).
     pub beep: Option<BeepTone>,
@@ -174,6 +176,17 @@ fn check_offset(v: i32, e: impl Fn(i32) -> ConfigError) -> Result<(), ConfigErro
         Ok(())
     } else {
         Err(e(v))
+    }
+}
+
+/// A [`ConfigError`] naming the socket slot it came from (1-based). A plain
+/// wrapper — no allocation, so it works in the `no_std` front-ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SocketError(pub usize, pub ConfigError);
+
+impl fmt::Display for SocketError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CPU{}: {}", self.0, self.1)
     }
 }
 

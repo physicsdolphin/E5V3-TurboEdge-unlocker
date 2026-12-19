@@ -8,28 +8,28 @@
 
 Scope: **the unlock/undervolt is 13G + E5 v3 only**. The 12G (Rx20) and 11G (Rx10) images do not get the unlock — `dellimg` only inserts `NvmExpressDxe` into them (legacy BIOS with the EFIL UEFI compatibility layer, nothing overclocking-related).
 
-A clean-room Rust rewrite of the closed-source `ser8989` DXETurboHack driver (S3TurboTool) — extended with new features and compatibility handling for the entire Dell PowerEdge line-up: the same hardware sequence (every mailbox payload matched against hardware-validated builds), dual-socket independent parameters, per-core-count turbo ratios, plus a pure-Rust image pipeline covering every 13G/12G/11G BIOS. Working principles, validation details and safety notes in [docs/faq.md](docs/faq.md); the ser8989 reverse-engineering report in [docs/ser8989-re.md](docs/ser8989-re.md).
+A clean-room Rust rewrite of the closed-source `ser8989` DXETurboHack driver (S3TurboTool) — extended with new features and compatibility handling for the entire Dell PowerEdge line-up: the same hardware sequence (every mailbox payload matched against hardware-validated builds), **up to 8 independently parameterized sockets** (one driver for 2-way / 4-way / 8-way boards — it enumerates the packages present at boot), per-core-count turbo ratios, plus a pure-Rust image pipeline covering every 13G/12G/11G BIOS. Working principles, validation details and safety notes in [docs/faq.md](docs/faq.md); the ser8989 reverse-engineering report in [docs/ser8989-re.md](docs/ser8989-re.md).
 
 ## Status
 
 * **Hardware-verified**: R730 (dual E5-2643 v3, BIOS 2.19.0) — the ser8989-lineage patched driver and this project's `turboedge-dxe` driver were validated on the same machine in sequence; the Rust driver's per-core-count turbo bins (CPU1 37/37/36/36/35/35, CPU2 34/34/33/33/32/32), per-socket SVID disable + fixed VCCIN, per-socket uncore windows and a core offset were all confirmed from the OS. R720 (12G): the NVMe insertion image was flashed and is running.
 * **Structurally verified**: the full pipeline passes on **167 / 167** 13G BIOS versions and **200 / 200** 12G/11G BIOS versions (byte-checked against golden images).
-* **Not verified**: hardware other than the machines above; the list of versions that differ statically from the validated image is in [docs/faq.md](docs/faq.md).
+* **Not verified**: hardware other than the machines above; the multi-socket enumeration of 4-/8-way boards (the v7 parameter block is structurally tested; 2-socket behavior is unchanged from the previous release); the list of versions that differ statically from the validated image is in [docs/faq.md](docs/faq.md).
 
 ## What is in the box
 
 | component | what it is |
 |---|---|
-| `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, the `TECF` parameter-block format — 23 unit tests aligned to hardware-validated builds |
-| `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Dual-socket, **no ConOut by design**, MP-Services-only DEPEX |
+| `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, the `TECF` parameter-block format — 24 unit tests aligned to hardware-validated builds |
+| `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Up to 8 independently parameterized sockets, **no ConOut by design**, MP-Services-only DEPEX |
 | `src/turboedge-efi` | UEFI Shell application: runtime tuning and per-socket diagnostics from a USB stick |
-| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official packages, insert `NvmExpressDxe` / driver FFS files, erase the 306F2 microcode and repair the FIT, `bake`/`tune`/`verify` — 24 unit tests |
+| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official packages, insert `NvmExpressDxe` / driver FFS files, erase the 306F2 microcode and repair the FIT, `bake`/`tune`/`verify` — 26 unit tests |
 | `tools/nvmexpressdxe` | `NvmExpressDxe` driver variants selectable through `dellimg --nvme` ([provenance](tools/nvmexpressdxe/README.md)) |
 
 ## Quick start
 
 ```bash
-# host-side unit tests: 23 in turboedge-core, 24 in dellimg
+# host-side unit tests: 24 in turboedge-core, 26 in dellimg
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -47,17 +47,17 @@ $d BIOS_PVDNH_WN64_2.19.0.EXE --nvme 5 --ffs dist/turboedge-dxe.ffs --ffs-fv 1 -
 $d verify r630.bin r430.bin
 ```
 
-The default build in `dist/` (identical sources give identical bytes; a driver built with other parameters differs in exactly its 96-byte parameter block and 8 bytes of timestamp):
+The default build in `dist/` (identical sources give identical bytes; a driver built with other parameters differs in exactly its parameter block and 8 bytes of timestamp):
 
 | file | sha256 |
 |---|---|
-| `turboedge-dxe.efi` | `adca93c91b3ee92d3ac5007c6add036123b21e65827ad7cfc1578e20e1ecc709` |
-| `turboedge-dxe.ffs` | `5a9a090b067199836cb1f104e581d01e315550a5e695167a3dc92254eb5438ab` |
-| `turboedge.efi` | `e973878320bd78abde439d4252583589cb04df601959d1b665430b330f534881` |
+| `turboedge-dxe.efi` | `66157585295e8267ae00639ed16a04c0cc7473a6511a1fe66fc306012c262175` |
+| `turboedge-dxe.ffs` | `b729b51dcf890048cb15e8dc1cd547ae9bf0c9a8e350cf342732c9d45e066f1d` |
+| `turboedge.efi` | `eeb83ebc8b0b1a87b74adcc2854b39782640007b0b19ff3e2323846013cc4574` |
 
 ### Driver parameters
 
-The driver has no command line: its configuration is a 96-byte parameter block (`TECF`, checksummed) read back at boot; a damaged block makes it a no-op. Two equivalent ways to get a parameterized FFS:
+The driver has no command line: its configuration is a 336-byte parameter block (`TECF` v7, checksummed, 8 socket slots) read back at boot; a damaged block makes it a no-op. Old v6 dual-socket drivers (96-byte block) are still supported and displayed by `tune`/`params`. Two equivalent ways to get a parameterized FFS:
 
 ```bash
 $d bake my-driver.ffs -- core -50 cache -30 vccin 1850 uncore 12 33          # compile with parameters
@@ -72,16 +72,16 @@ $d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...       # r
 | `vccin` `<mV\|none>` | fixed VCCIN, 1000…2500 |
 | `svid` `[1\|2]` `on\|off` | the SVID-telemetry "FIVR bug" bit, one per socket; rides on that socket's VCCIN command — `svid on` gives a socket without a VCCIN the validated 1800 mV unless its `vccin` is named |
 | `uncore` `<min> <max>\|none` | uncore ratio window, 8…63 (MSR 0x620); the hardware clamps what it does not like |
-| `cpu2` `same\|off\|custom` | second socket: same as the first / untouched / its own values |
-| `core2`, `cache2`, `sa2`, `vccin2`, `uncore2` | the second socket's own values (implies `cpu2 custom`) |
-| `ratio` `[1\|2]` `<n\|none>` | all-core ratio to request instead of the fused single-core maximum (8…120); no core count = the fused maximum (the ser8989-style unlock) |
-| `ring` `[1\|2]` `<n\|none>` | cache-domain ratio request (8…120), same default |
-| `bins` `[1\|2]` `<list\|none>` | per-active-core-count ratios, 1C through 18C: 1..=18 comma-separated values (e.g. `bins 36,35,34,32`), trailing bins inherit the last value, 0 = default; written to the 18 lanes of MSR 0x1AD/0x1AE/0x1AF |
-| `turbo` `[1\|2]` `on\|off` | the all-core unlock, one switch per socket |
-| `lock` `[1\|2]` `on\|off` | lock the overrides once programmed (MSR 0x194 bit 20), one switch per socket |
+| `cpu2`…`cpu8` `same\|off\|custom` | each socket: same as the first (default) / untouched / its own values — for 4-way R930 and 8-way EX boards |
+| `core2`…`core8`, `cache2`…, `sa2`…, `vccin2`…, `uncore2`… | each socket's own values (implies that socket's `custom`) |
+| `ratio` `[1..8]` `<n\|none>` | all-core ratio to request instead of the fused single-core maximum (8…120); no socket number = the fused maximum (the ser8989-style unlock) |
+| `ring` `[1..8]` `<n\|none>` | cache-domain ratio request (8…120), same default |
+| `bins` `[1..8]` `<list\|none>` | per-active-core-count ratios, 1C through 18C: 1..=18 comma-separated values (e.g. `bins 36,35,34,32`), trailing bins inherit the last value, 0 = default; written to the 18 lanes of MSR 0x1AD/0x1AE/0x1AF |
+| `turbo` `[1..8]` `on\|off` | the all-core unlock, one switch per socket |
+| `lock` `[1..8]` `on\|off` | lock the overrides once programmed (MSR 0x194 bit 20), one switch per socket |
 | `beep` `off\|low\|med\|high` | one confirmation tone |
 
-A knob without a `2` applies to both sockets while `cpu2` is `same`; unlisted knobs keep their value; anything out of range is refused. The same parameters exist as environment variables for `cargo dxe` (`TURBOEDGE_*`; `dellimg params` prints the exact set).
+A knob without a socket number applies to socket 1, and every socket not addressed individually mirrors it (`cpu2..cpu8` default to `same`); unlisted knobs keep their value; anything out of range is refused. The same parameters exist as environment variables for `cargo dxe` (`TURBOEDGE_*`; `dellimg params` prints the exact set).
 
 ### `dellimg`
 

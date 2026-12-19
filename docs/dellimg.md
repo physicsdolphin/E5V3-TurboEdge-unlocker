@@ -21,8 +21,8 @@ dellimg verify <image.bin>...
 | 命令 | 作用 |
 |---|---|
 | `<输入> --out <输出>` | 提取镜像并应用变换。输入按**内容**识别（不按扩展名）：官方 `.exe` 安装包、`payload/*.hdr`、带 `$RBU` 包装的 `.BIN`、裸镜像均可。没有变换时输出 = 提取结果。已处理过的镜像可以喂回来继续增量操作（如从芯片读出构建、保留 NVRAM） |
-| `bake` | 带参数编译 TurboEdge DXE 并包进 FFS（需要仓库源码；用隔离的 `target/bake` 目录，不污染共享构建缓存）。`--repo` 指定源码仓库位置（默认上溯当前目录） |
-| `tune` | 不需要编译器：读模板 FFS，只重写 96 字节 `TECF` 参数块及其校验和，其余与 `bake` 产出逐字节相同 |
+| `bake` | 带参数编译 TurboEdge DXE 并包进 FFS（需要仓库源码；用隔离的 `target/bake` 目录，不污染共享构建缓存）。产出 v7 参数块（8 路 slot）。`--repo` 指定源码仓库位置（默认上溯当前目录） |
+| `tune` | 不需要编译器：读模板 FFS，只重写 `TECF` 参数块及其校验和，其余与 `bake` 产出逐字节相同。v7 模板写回 v7（336 字节，8 路）；旧 v6 双路模板（96 字节节区装不下 336）写回 v6 并拒绝 `cpu3`..`cpu8`——8 路参数请 `bake` 新驱动 |
 | `pack` | 把一个 PE 驱动（`.efi`）包进 FFS 容器 |
 | `params` | 显示驱动（`.efi`/`.ffs`）、安装包或镜像内 TurboEdge DXE 携带的参数（无参数块则如实报告） |
 | `info` | 报告镜像构成（架构、卷布局、已做的变换、驱动参数），不改任何东西；`--tsv` 输出制表符格式（表头 `INFO_TSV_HEADER`）便于脚本处理 |
@@ -53,11 +53,12 @@ dellimg verify <image.bin>...
 
 ## 驱动参数（`bake` / `tune` 共用）
 
-驱动本身没有命令行：配置是 96 字节参数块（`TECF`，带校验和），开机读回；块损坏时驱动变成空操作。参数语法与 `turboedge.efi` Shell 应用的运行时命令相同。
+驱动本身没有命令行：配置是 336 字节参数块（`TECF` v7，带校验和，8 路 slot），开机读回；块损坏时驱动变成空操作。参数语法与 `turboedge.efi` Shell 应用的运行时命令相同。
 
 **语义规则**：
 
-* 不带 `2` 的旋钮在 `cpu2 same` 时作用于两路；带 `2` 的旋钮只作用第二路（并隐含 `cpu2 custom`）。
+* 不带路号的旋钮作用于第 1 路；带路号的旋钮（`core3`、`turbo5`…，路号 2..8）只作用该路（并隐含该路 `custom`）。
+* 未单独寻址的路**镜像第 1 路**（`cpu2..cpu8` 默认 `same`）；板子上实际在位的路由驱动开机枚举决定——2 路机器上 slot 3..8 自然闲置。
 * 未提到的旋钮**保持模板原值**（`tune` 从模板块读出再改；`bake` 从默认值出发）。
 * 任何越界值一律拒绝，不做钳制。
 
@@ -65,16 +66,16 @@ dellimg verify <image.bin>...
 
 | 参数 | 值域 | 说明 |
 |---|---|---|
-| `core` / `cache` / `sa` `<mV>`（+ `core2`…） | −1000…1000 | FIVR 电压偏置（mV）；0 = 不动 |
-| `vccin` `<mV\|none>`（+ `vccin2`） | 1000…2500 | 固定 VCCIN 输入电压；`none` = 不写 VCCIN 命令 |
-| `svid` `[1\|2]` `on\|off` | — | SVID 遥测屏蔽（"FIVR bug" 位），每路一个。挂在**该路的 VCCIN 命令**上：`svid on` 的路若没给 `vccin`，自动配验证过的 1800 mV（除非点名了它的 `vccin`）。硬件限制：该位只在 VCCIN = 1800 mV 时生效；其他 VCCIN 值需**完全断电**后生效，热重启不行 |
-| `uncore` `<min> <max>` / `uncore none`（+ `uncore2`） | 8…63 | uncore（ring/cache 域）倍频窗口（MSR 0x620）；硬件会自行钳掉不喜欢的值 |
-| `ratio` `<n\|none>`（+ `ratio2`） | 8…120 | 全核倍频请求，代替熔丝单核最大值；`none` = 不写（ser8989 式默认） |
-| `ring` `<n\|none>`（+ `ring2`） | 8…120 | ring/cache 域倍频请求，默认同上 |
-| `bins` `<list\|none>`（+ `bins2`） | 1…18 个值 | 逐活跃核心数的倍频档位，1C 到 18C：逗号分隔（如 `bins 36,35,34,32`）；**尾部档位继承最后一个值**；`0` = 该档用默认；写入 MSR 0x1AD/0x1AE/0x1AF 的 18 个通道（bit63 激活信号量） |
-| `turbo` `[1\|2]` `on\|off` | — | 全核解锁开关，每路一个；裸 `turbo` = 两路 |
-| `lock` `[1\|2]` `on\|off` | — | 编程后置 OC lock（MSR 0x194 bit20），每路一个。**置位后运行时调参器无法再编程倍频/电压**——重启重试；复位即清除 |
-| `cpu2` `same\|off\|custom` | — | 第二路：与第一路相同 / 完全不碰 / 自己的值 |
+| `core` / `cache` / `sa` `<mV>`（+ `core2`..`core8` 等） | −1000…1000 | FIVR 电压偏置（mV）；0 = 不动 |
+| `vccin` `<mV\|none>`（+ `vccin2`..`vccin8`） | 1000…2500 | 固定 VCCIN 输入电压；`none` = 不写 VCCIN 命令 |
+| `svid` `[1..8]` `on\|off` | — | SVID 遥测屏蔽（"FIVR bug" 位），每路一个。挂在**该路的 VCCIN 命令**上：`svid on` 的路若没给 `vccin`，自动配验证过的 1800 mV（除非点名了它的 `vccin`）。硬件限制：该位只在 VCCIN = 1800 mV 时生效；其他 VCCIN 值需**完全断电**后生效，热重启不行 |
+| `uncore` `<min> <max>` / `uncore none`（+ `uncore2`..`uncore8`） | 8…63 | uncore（ring/cache 域）倍频窗口（MSR 0x620）；硬件会自行钳掉不喜欢的值 |
+| `ratio` `<n\|none>`（+ `ratio2`..`ratio8`） | 8…120 | 全核倍频请求，代替熔丝单核最大值；`none` = 不写（ser8989 式默认） |
+| `ring` `<n\|none>`（+ `ring2`..`ring8`） | 8…120 | ring/cache 域倍频请求，默认同上 |
+| `bins` `<list\|none>`（+ `bins2`..`bins8`） | 1…18 个值 | 逐活跃核心数的倍频档位，1C 到 18C：逗号分隔（如 `bins 36,35,34,32`）；**尾部档位继承最后一个值**；`0` = 该档用默认；写入 MSR 0x1AD/0x1AE/0x1AF 的 18 个通道（bit63 激活信号量） |
+| `turbo` `[1..8]` `on\|off` | — | 全核解锁开关，每路一个；裸 `turbo` = 第 1 路（其余路镜像） |
+| `lock` `[1..8]` `on\|off` | — | 编程后置 OC lock（MSR 0x194 bit20），每路一个。**置位后运行时调参器无法再编程倍频/电压**——重启重试；复位即清除 |
+| `cpu2`..`cpu8` `same\|off\|custom` | — | 每路：与第 1 路相同（默认）/ 完全不碰 / 自己的值——4 路 R930、8 路 EX 板用 |
 | `beep` `off\|low\|med\|high` | — | 解锁成功确认音（POST 一声；S3TurboTool 音高表：low/med/high） |
 
 ### 默认值（真机验证过的 R630 基线预设）
@@ -86,28 +87,33 @@ dellimg verify <image.bin>...
 | `vccin` | 1800 mV |
 | `svid` | on |
 | `uncore` / `ratio` / `ring` / `bins` | 未设置 |
-| `cpu2` | same（两路完全相同） |
-| `turbo` / `lock` | on / on（两路） |
+| `cpu2`..`cpu8` | same（全部镜像第 1 路） |
+| `turbo` / `lock` | on / on（每路） |
 | `beep` | off |
 
 ### `TURBOEDGE_*` 环境变量（`bake` 编译时）
 
-与参数一一对应（`cargo dxe` / `dellimg bake` 都认）：
+与参数一一对应（`cargo dxe` / `dellimg bake` 都认）。k = 2..8 的那组变量与 CPU2 完全同构：
 
 | 变量 | 对应参数 |
 |---|---|
 | `TURBOEDGE_CORE_MV` / `CACHE_MV` / `SA_MV` | `core` / `cache` / `sa` |
 | `TURBOEDGE_VCCIN_MV` | `vccin`（空 = 不写） |
-| `TURBOEDGE_SVID` / `TURBOEDGE_SVID2` | `svid` / 第二路（`all` = 跟随第一路） |
+| `TURBOEDGE_SVID` / `TURBOEDGE_SVIDk` | `svid` / 第 k 路（`all` = 跟随第 1 路） |
 | `TURBOEDGE_UNCORE_MIN` / `_MAX` | `uncore`（`none` = 不设） |
 | `TURBOEDGE_RATIO` / `RING` / `BINS` | 同名（`none` = 不设） |
-| `TURBOEDGE_CPU2` | `same` / `off` / `custom` |
-| `TURBOEDGE_CPU2_CORE_MV` / `_CACHE_MV` / `_SA_MV` / `_VCCIN_MV` / `_UNCORE_MIN` / `_UNCORE_MAX` / `_RATIO` / `_RING` / `_BINS` | 第二路各自的值（设了任一即 `custom`） |
-| `TURBOEDGE_TURBO` / `TURBOEDGE_TURBO2` | `turbo` / 第二路（`all` = 跟随） |
-| `TURBOEDGE_OC_LOCK` / `TURBOEDGE_OC_LOCK2` | `lock` / 第二路（`all` = 跟随） |
+| `TURBOEDGE_CPUk`（k = 2..8） | `same`（默认）/ `off` / `custom` |
+| `TURBOEDGE_CPUk_CORE_MV` / `_CACHE_MV` / `_SA_MV` / `_VCCIN_MV` / `_UNCORE_MIN` / `_UNCORE_MAX` / `_RATIO` / `_RING` / `_BINS` | 第 k 路各自的值（设了任一即 `custom`） |
+| `TURBOEDGE_TURBO` / `TURBOEDGE_TURBOk` | `turbo` / 第 k 路（`all` = 跟随） |
+| `TURBOEDGE_OC_LOCK` / `TURBOEDGE_OC_LOCKk` | `lock` / 第 k 路（`all` = 跟随） |
 | `TURBOEDGE_BEEP` | `off` / `low` / `med` / `high` |
 
 `dellimg params <file>` 打印的 build knobs 就是这套变量的当前值。
+
+### 参数块版本（v6 / v7）
+
+* **v7**（当前）：336 字节，8 路 slot，每路一个 4 位 nibble（turbo/lock/svid/same）。
+* **v6**（旧双路驱动）：96 字节，2 路，扁平 flags。`params`/`info` 照常识别显示；`tune` 对 v6 模板**写回 v6**（其 PE 节区物理上只有 96 字节）并拒绝 `cpu3`..`cpu8`；`bake` 永远产出 v7。新驱动的默认参数在 ≤2 路机器上的行为与 v6 旧驱动完全一致（slot 3..8 不在位，自动跳过）。
 
 ## 典型工作流
 
@@ -122,6 +128,11 @@ $d verify r730.bin
 $d tune dist/turboedge-dxe.ffs my.ffs -- \
     bins 37,37,36,36,35,35 bins2 34,34,33,33,32,32 uncore 30 30 uncore2 10 35 beep low
 $d BIOS_KM6P8_WN64_2.19.0.EXE --ffs my.ffs --out r730.bin && $d verify r730.bin
+
+# 4 路 R930 / 8 路板：每路自己的参数（默认全部镜像第 1 路）
+$d tune dist/turboedge-dxe.ffs r930.ffs -- \
+    bins 36,35,34,33,32,31,30,29,28 bins2 34,33,32,31,30 core2 -40 cpu4 off cpu8 custom core8 -20 uncore8 12 33
+$d BIOS_R930_WN64_2.5.2.EXE --ffs r930.ffs --out r930.bin && $d verify r930.bin
 
 # 从芯片读出镜像增量改（保留 NVRAM 设置）：读出文件直接当输入
 $d R730_CHIP_READOUT.BIN --ffs my.ffs --no-brand --out modded.bin && $d verify modded.bin

@@ -63,6 +63,7 @@ pub struct SystemTable {
 const BS_HANDLE_PROTOCOL: usize = 0x98;
 const BS_LOCATE_PROTOCOL: usize = 0x140;
 const MP_GET_NUMBER_OF_PROCESSORS: usize = 0x00;
+const MP_GET_PROCESSOR_INFO: usize = 0x08;
 const MP_SWITCH_BSP: usize = 0x20;
 const MP_WHO_AM_I: usize = 0x30;
 const CONOUT_OUTPUT_STRING: usize = 0x08;
@@ -78,6 +79,7 @@ const LOADED_IMAGE_GUID: [u8; 16] = [
 type HandleProtocolFn = unsafe extern "efiapi" fn(*mut c_void, *const u8, *mut *mut c_void) -> Status;
 type LocateProtocolFn = unsafe extern "efiapi" fn(*const u8, *mut c_void, *mut *mut c_void) -> Status;
 type GetNumberOfProcessorsFn = unsafe extern "efiapi" fn(*mut c_void, *mut usize, *mut usize) -> Status;
+type GetProcessorInfoFn = unsafe extern "efiapi" fn(*mut c_void, usize, *mut ProcessorInfo) -> Status;
 type SwitchBspFn = unsafe extern "efiapi" fn(*mut c_void, usize, u8) -> Status;
 type WhoAmIFn = unsafe extern "efiapi" fn(*mut c_void, *mut usize) -> Status;
 type OutputStringFn = unsafe extern "efiapi" fn(*mut c_void, *const u16) -> Status;
@@ -180,6 +182,16 @@ impl Out {
 // MP services
 // ---------------------------------------------------------------------------
 
+/// `EFI_PROCESSOR_INFORMATION` — only the package number is of interest.
+#[repr(C)]
+struct ProcessorInfo {
+    package: u32,
+    _core: u32,
+    _thread: u32,
+    _pad: u32,
+    _status: u64,
+}
+
 struct Mp {
     proto: *mut c_void,
 }
@@ -210,6 +222,35 @@ impl Mp {
         let f: SwitchBspFn = unsafe { core::mem::transmute(vfn(self.proto, MP_SWITCH_BSP)) };
         let r = unsafe { f(self.proto, processor, 1) };
         r == EFI_SUCCESS
+    }
+
+    /// The package of a processor index, or `None` when the firmware does
+    /// not tell.
+    fn package_of(&self, processor: usize) -> Option<usize> {
+        let f: GetProcessorInfoFn = unsafe { core::mem::transmute(vfn(self.proto, MP_GET_PROCESSOR_INFO)) };
+        let mut info = ProcessorInfo { package: u32::MAX, _core: 0, _thread: 0, _pad: 0, _status: 0 };
+        if unsafe { f(self.proto, processor, &mut info) } == EFI_SUCCESS && info.package != u32::MAX {
+            Some(info.package as usize)
+        } else {
+            None
+        }
+    }
+
+    /// The lowest processor index of every package, up to 8 slots; slot 0 is
+    /// the BSP itself, `None` slots are packages that do not exist.
+    fn package_leaders(&self, n: usize) -> [Option<usize>; 8] {
+        let mut leaders: [Option<usize>; 8] = [None; 8];
+        leaders[0] = Some(0);
+        let mut i = 1;
+        while i < n && i < 512 {
+            if let Some(pkg) = self.package_of(i) {
+                if pkg < 8 && leaders[pkg].is_none() {
+                    leaders[pkg] = Some(i);
+                }
+            }
+            i += 1;
+        }
+        leaders
     }
 }
 
@@ -389,25 +430,18 @@ struct SocketCfg {
 
 #[derive(Clone, Copy)]
 struct ApplyRequest {
-    sockets: [SocketCfg; 2],
-    turbo_unlock: bool,
-    oc_lock: bool,
-    turbo_unlock2: bool,
-    oc_lock2: bool,
+    sockets: [SocketCfg; 8],
+    turbo: [bool; 8],
+    lock: [bool; 8],
     beep: Option<BeepTone>,
 }
 
 impl ApplyRequest {
     fn new() -> ApplyRequest {
         ApplyRequest {
-            sockets: [
-                SocketCfg { cpu: CpuConfig::IDENTITY, present: false },
-                SocketCfg { cpu: CpuConfig::IDENTITY, present: false },
-            ],
-            turbo_unlock: false,
-            oc_lock: false,
-            turbo_unlock2: false,
-            oc_lock2: false,
+            sockets: [SocketCfg { cpu: CpuConfig::IDENTITY, present: false }; 8],
+            turbo: [false; 8],
+            lock: [false; 8],
             beep: None,
         }
     }
@@ -426,53 +460,43 @@ fn parse_apply(toks: &[&[u16]]) -> Result<ApplyRequest, ParseError> {
     let mut i = 0;
     while i < toks.len() {
         let t = toks[i];
-        let (base, socket): (&str, Option<usize>) = if eq_ignore_case(t, "core") || eq_ignore_case(t, "core1") {
-            ("core", Some(0))
-        } else if eq_ignore_case(t, "core2") {
-            ("core", Some(1))
-        } else if eq_ignore_case(t, "cache") || eq_ignore_case(t, "cache1") {
-            ("cache", Some(0))
-        } else if eq_ignore_case(t, "cache2") {
-            ("cache", Some(1))
-        } else if eq_ignore_case(t, "sa") || eq_ignore_case(t, "sa1") {
-            ("sa", Some(0))
-        } else if eq_ignore_case(t, "sa2") {
-            ("sa", Some(1))
-        } else if eq_ignore_case(t, "vccin") || eq_ignore_case(t, "vccin1") {
-            ("vccin", Some(0))
-        } else if eq_ignore_case(t, "vccin2") {
-            ("vccin", Some(1))
-        } else if eq_ignore_case(t, "svid") || eq_ignore_case(t, "svid1") {
-            ("svid", Some(0))
-        } else if eq_ignore_case(t, "svid2") {
-            ("svid", Some(1))
-        } else if eq_ignore_case(t, "ratio") || eq_ignore_case(t, "ratio1") {
-            ("ratio", Some(0))
-        } else if eq_ignore_case(t, "ratio2") {
-            ("ratio", Some(1))
-        } else if eq_ignore_case(t, "ring") || eq_ignore_case(t, "ring1") {
-            ("ring", Some(0))
-        } else if eq_ignore_case(t, "ring2") {
-            ("ring", Some(1))
-        } else if eq_ignore_case(t, "bins") || eq_ignore_case(t, "bins1") {
-            ("bins", Some(0))
-        } else if eq_ignore_case(t, "bins2") {
-            ("bins", Some(1))
-        } else if eq_ignore_case(t, "uncore") {
-            ("uncore", None)
-        } else if eq_ignore_case(t, "turbo") {
-            ("turbo", None)
-        } else if eq_ignore_case(t, "lock") {
-            ("lock", None)
-        } else if eq_ignore_case(t, "beep") {
-            ("beep", None)
-        } else {
-            return Err(ParseError::UnknownToken);
+        // a trailing socket number 1..=8 addresses one socket; bare names hit
+        // every socket present on the board
+        let (base, socket): (&str, Option<usize>) = {
+            let mut buf = [0u8; 12];
+            let mut len = 0;
+            for &c in t.iter() {
+                if len >= buf.len() || c > 0x7F {
+                    len = 0; // non-ASCII can never be a knob name
+                    break;
+                }
+                buf[len] = (c as u8).to_ascii_lowercase();
+                len += 1;
+            }
+            let name = core::str::from_utf8(&buf[..len]).unwrap_or("");
+            const BASES: [&str; 11] =
+                ["core", "cache", "sa", "vccin", "svid", "bins", "ratio", "ring", "uncore", "turbo", "lock"];
+            let mut hit: Option<(&str, Option<usize>)> = None;
+            for &b in BASES.iter() {
+                if name == b {
+                    hit = Some((b, None));
+                    break;
+                }
+                if let Some(rest) = name.strip_prefix(b) {
+                    if let Ok(n) = rest.parse::<usize>() {
+                        if (1..=8).contains(&n) {
+                            hit = Some((b, Some(n - 1)));
+                            break;
+                        }
+                    }
+                }
+            }
+            hit.ok_or(ParseError::UnknownToken)?
         };
 
-        let targets: [usize; 2] = match socket {
-            Some(s) => [s, s],
-            None => [0, 1],
+        let targets: &[usize] = match socket {
+            Some(s) => &[s],
+            None => &[0, 1, 2, 3, 4, 5, 6, 7],
         };
 
         match base {
@@ -560,8 +584,9 @@ fn parse_apply(toks: &[&[u16]]) -> Result<ApplyRequest, ParseError> {
             "uncore" => {
                 let w = next_tok(toks, &mut i)?;
                 if eq_ignore_case(w, "none") {
-                    for s in req.sockets.iter_mut() {
-                        s.cpu.uncore = None;
+                    for &s in targets.iter() {
+                        req.sockets[s].cpu.uncore = None;
+                        req.sockets[s].present = true;
                     }
                 } else {
                     let min = parse_i32_tok(w).ok_or(ParseError::BadValue("uncore min"))?;
@@ -569,23 +594,26 @@ fn parse_apply(toks: &[&[u16]]) -> Result<ApplyRequest, ParseError> {
                     if !(8..=63).contains(&min) || !(8..=63).contains(&max) || min > max {
                         return Err(ParseError::BadValue("uncore"));
                     }
-                    for s in req.sockets.iter_mut() {
-                        s.cpu.uncore = Some((min as u8, max as u8));
+                    for &s in targets.iter() {
+                        req.sockets[s].cpu.uncore = Some((min as u8, max as u8));
+                        req.sockets[s].present = true;
                     }
                 }
             }
-            "turbo" | "turbo1" => {
+            "turbo" => {
                 let on = read_on_off(next_tok(toks, &mut i)?)?;
-                req.turbo_unlock = on;
-                req.turbo_unlock2 = on;
+                match socket {
+                    Some(s) => req.turbo[s] = on,
+                    None => req.turbo = [on; 8],
+                }
             }
-            "turbo2" => req.turbo_unlock2 = read_on_off(next_tok(toks, &mut i)?)?,
-            "lock" | "lock1" => {
+            "lock" => {
                 let on = read_on_off(next_tok(toks, &mut i)?)?;
-                req.oc_lock = on;
-                req.oc_lock2 = on;
+                match socket {
+                    Some(s) => req.lock[s] = on,
+                    None => req.lock = [on; 8],
+                }
             }
-            "lock2" => req.oc_lock2 = read_on_off(next_tok(toks, &mut i)?)?,
             "beep" => {
                 let w = next_tok(toks, &mut i)?;
                 req.beep = if eq_ignore_case(w, "low") {
@@ -718,11 +746,17 @@ fn cmd_info(out: &mut Out, st: *mut SystemTable) {
     if orig != 0 {
         mp.switch_bsp(0);
     }
-    socket_diagnostics(out, 0);
-    if n >= 2 && mp.switch_bsp(n - 1) {
-        socket_diagnostics(out, 1);
-    } else if n >= 2 {
-        out.str("CPU1: SwitchBSP failed\n");
+    // one diagnostics block per package the board actually has (up to 8)
+    let leaders = mp.package_leaders(n);
+    for (k, l) in leaders.iter().enumerate() {
+        let Some(p) = *l else { continue };
+        if k > 0 && !mp.switch_bsp(p) {
+            out.str("CPU");
+            out.u64_dec(k as u64 + 1);
+            out.str(": SwitchBSP failed\n");
+            continue;
+        }
+        socket_diagnostics(out, k + 1);
     }
     if orig != 0 {
         mp.switch_bsp(orig);
@@ -778,48 +812,49 @@ fn cmd_apply(out: &mut Out, st: *mut SystemTable, req: &ApplyRequest) {
 
     let mut any_fail = false;
 
-    // CPU0 (the BSP we are on)
-    match program_socket(&req.sockets[0].cpu, req.turbo_unlock, req.oc_lock) {
-        Ok(caps) => {
-            out.str("CPU0: OK (core ratio ");
-            out.u64_dec(caps.core_max_ratio as u64);
-            out.str(")");
-            describe_socket(out, &req.sockets[0].cpu);
+    // Walk the slots; each slot programs the package found there. Slot 0 is
+    // the BSP's own package. For the others: SwitchBSP first, then the
+    // per-socket OC-lock check, then program (ser8989 order).
+    let leaders = mp.package_leaders(n);
+    for (k, l) in leaders.iter().enumerate() {
+        let Some(p) = *l else { continue };
+        if !req.sockets[k].present && !req.turbo[k] && !req.lock[k] {
+            continue; // nothing requested for this slot
         }
-        Err(status) => {
-            out.str("CPU0: MAILBOX ERROR (status 0x");
-            out.u32_hex(status);
-            out.str(") — steps before the failure were applied\n");
-            any_fail = true;
-        }
-    }
-
-    // CPU1 — switch first, then check the lock on the other package
-    // (ser8989 order: SwitchBSP → MSR 0x194 bit 20 → program).
-    if n >= 2 {
-        if mp.switch_bsp(n - 1) {
-            if unsafe { rdmsr(MSR_FLEX_RATIO).0 } & OC_LOCK_BIT != 0 {
-                out.str("CPU1: overclocking lock already set — skipped (reboot to retry)\n");
+        let label = k + 1;
+        if k > 0 {
+            if !mp.switch_bsp(p) {
+                out.str("CPU");
+                out.u64_dec(label as u64);
+                out.str(": SwitchBSP failed\n");
                 any_fail = true;
-            } else {
-                match program_socket(&req.sockets[1].cpu, req.turbo_unlock2, req.oc_lock2) {
-                    Ok(caps) => {
-                        out.str("CPU1: OK (core ratio ");
-                        out.u64_dec(caps.core_max_ratio as u64);
-                        out.str(")");
-                        describe_socket(out, &req.sockets[1].cpu);
-                    }
-                    Err(status) => {
-                        out.str("CPU1: MAILBOX ERROR (status 0x");
-                        out.u32_hex(status);
-                        out.str(")\n");
-                        any_fail = true;
-                    }
-                }
+                continue;
             }
-        } else {
-            out.str("CPU1: SwitchBSP failed\n");
-            any_fail = true;
+            if unsafe { rdmsr(MSR_FLEX_RATIO).0 } & OC_LOCK_BIT != 0 {
+                out.str("CPU");
+                out.u64_dec(label as u64);
+                out.str(": overclocking lock already set — skipped (reboot to retry)\n");
+                any_fail = true;
+                continue;
+            }
+        }
+        match program_socket(&req.sockets[k].cpu, req.turbo[k], req.lock[k]) {
+            Ok(caps) => {
+                out.str("CPU");
+                out.u64_dec(label as u64);
+                out.str(": OK (core ratio ");
+                out.u64_dec(caps.core_max_ratio as u64);
+                out.str(")");
+                describe_socket(out, &req.sockets[k].cpu);
+            }
+            Err(status) => {
+                out.str("CPU");
+                out.u64_dec(label as u64);
+                out.str(": MAILBOX ERROR (status 0x");
+                out.u32_hex(status);
+                out.str(") — steps before the failure were applied\n");
+                any_fail = true;
+            }
         }
     }
 
@@ -839,7 +874,7 @@ fn cmd_help(out: &mut Out) {
          \x20 turboedge                diagnostics for every socket\n\
          \x20 turboedge apply <params> program sockets\n\
          \n\
-         params (bare = both sockets, *1/*2 = one socket):\n\
+         params (bare = every socket, a 1..8 suffix = one socket):\n\
          \x20 core|cache|sa <mV>      voltage offset, -1000..1000, 0 = skip\n\
          \x20 vccin <mV|none>        fixed VCCIN 1000..2500\n\
          \x20 svid on|off            SVID/FIVR 'bug' (needs explicit vccin)\n\

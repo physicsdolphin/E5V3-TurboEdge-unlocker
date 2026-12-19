@@ -6,6 +6,9 @@
 
 Haswell-EP 内置基础微码 ROM；BIOS 还会从 flash 加载一份补丁（306F2），它——除其他作用外——堵住了超频 mailbox 的口子。若 306F2 补丁不在 flash/FIT 里，CPU 跑基础 ROM 微码（`IA32_BIOS_SIGN_ID` 读到 0），OC mailbox（MSR 0x150）接受电压/倍频命令，且 MSR 0x194 bit 20（OC lock）未被固件置位。驱动从 mailbox 读每路的最大倍频，编程 Core/Cache/SA 电压偏移、固定 VCCIN（± SVID 遥测 "FIVR bug" 位）、uncore 倍频窗口（MSR 0x620），把最大倍频复制进 MSR 0x1AD/0x1AE 并在 0x1AF 置激活信号量，然后按配置决定是否设 OC lock。除微码删除外一切皆易失、重启即清零；306F2 删除是唯一的永久 flash 改动，刷回官方镜像即可还原。
 
+参数块（`TECF` v7）带 8 路 slot：驱动开机经 MP Services 枚举在位 package 逐路编程（每路单独检查 OC lock）；2 路机器只有前两路在位，slot 3..8 自然闲置，行为与旧版双路驱动完全一致。
+
+
 ## 验证机器
 
 真机验证在**同一台机器**上先后完成两轮（KM6P8 固件为 R630/R730/R730xd 共用，机器自报型号 R730）：

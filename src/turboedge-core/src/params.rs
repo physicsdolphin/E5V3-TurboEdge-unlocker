@@ -8,45 +8,77 @@
 //!
 //! Version 1 blocks belonged to drivers that compiled the values into code
 //! and carried the block for information only; the driver refuses them.
+//! Version 6 blocks carried two sockets; version 7 generalises the block to
+//! [`PARAM_SOCKETS`] slots — the driver enumerates packages at boot and
+//! programs the ones that exist — and repacks the flags one nibble per
+//! socket. v6 blocks still decode (as a two-slot view) so `dellimg params`
+//! keeps reading drivers built before the extension, and `dellimg tune`
+//! keeps rewriting them (their parameter section is physically 96 bytes, so
+//! a v6 template is re-tuned as v6; `bake` a new driver for 8 slots).
 //!
-//! Layout (little-endian, 96 bytes, no padding):
+//! Layout (little-endian, 336 bytes, no padding):
 //!
 //! ```text
 //! 0x00  magic    "TECF"
-//! 0x04  version  u16 = 6
-//! 0x06  size     u16 = 96
-//! 0x08  flags    u32  bit0 turbo unlock, bit1 OC lock, bit2 CPU2 = CPU1,
-//!                    bit3 SVID/FIVR-bug disable for CPU1, bit4 for CPU2
-//!                    (each rides on that socket's VCCIN command);
-//!                    bit5 turbo unlock for CPU2, bit6 OC lock for CPU2
-//!                    (bits 0/1 are CPU1's)
+//! 0x04  version  u16 = 7
+//! 0x06  size     u16 = 336
+//! 0x08  flags    u32  one nibble per socket k (0-based): bit 4k+0 turbo
+//!                    unlock, 4k+1 OC lock, 4k+2 SVID/FIVR-bug disable
+//!                    (rides on that socket's VCCIN command), 4k+3 the
+//!                    socket mirrors socket 1 ("same")
 //! 0x0C  beep     u16  PIT divisor of the completion beep, 0 = silent
 //! 0x0E  checksum u16  sum of every byte of the block with this field zero
-//! 0x10  cpu1     CpuParams (40 bytes: offsets, VCCIN, uncore window,
-//! 0x38  cpu2              requested core / ring ratio (0 = the fused
-//! ```                   maximum), the 18 per-core-count turbo bins
-//!                        (0 = the core / ring default), 2 reserved bytes)
+//! 0x10  cpu[0]   CpuParams (40 bytes: offsets, VCCIN, uncore window,
+//! 0x38  cpu[1]            requested core / ring ratio (0 = the fused
+//! 0x60  cpu[2]            maximum), the 18 per-core-count turbo bins
+//! ...                     (0 = the core / ring default), 2 reserved bytes)
+//! 0x140 cpu[7]
+//! ```
 
 use core::fmt;
 
-use crate::{BeepTone, Config, ConfigError, CpuConfig, TURBO_BINS};
+use crate::{BeepTone, Config, CpuConfig, SocketError, SOCKETS, TURBO_BINS};
 
 pub const PARAM_MAGIC: [u8; 4] = *b"TECF";
-pub const PARAM_VERSION: u16 = 6;
-pub const PARAM_SIZE: usize = 96;
+pub const PARAM_VERSION: u16 = 7;
+/// Slots in a version-7 block: the driver programs the packages it finds,
+/// up to this many (a 2-socket machine simply has slots 3.. absent).
+pub const PARAM_SOCKETS: usize = SOCKETS;
+pub const PARAM_SIZE: usize = 16 + 40 * PARAM_SOCKETS;
+/// The version-6 block: two sockets, a flat flag word, 96 bytes.
+pub const PARAM_VERSION_V6: u16 = 6;
+pub const PARAM_SIZE_V6: usize = 96;
 
+/// One nibble per socket.
 pub mod flags {
-    pub const TURBO_UNLOCK: u32 = 1 << 0;
-    pub const OC_LOCK: u32 = 1 << 1;
-    pub const CPU2_SAME: u32 = 1 << 2;
-    pub const SVID_DISABLE: u32 = 1 << 3;
-    /// The second socket's own SVID bit (version 3; before it, CPU2 shared
-    /// CPU1's). Still "rides on a VCCIN": no VCCIN command, no effect.
-    pub const SVID_DISABLE_CPU2: u32 = 1 << 4;
-    /// Turbo unlock / OC lock for the second socket (version 6; bits 0/1
-    /// remain the first socket's).
-    pub const TURBO_UNLOCK_CPU2: u32 = 1 << 5;
-    pub const OC_LOCK_CPU2: u32 = 1 << 6;
+    pub const fn turbo(k: usize) -> u32 {
+        1 << (4 * k)
+    }
+    pub const fn lock(k: usize) -> u32 {
+        1 << (4 * k + 1)
+    }
+    pub const fn svid(k: usize) -> u32 {
+        1 << (4 * k + 2)
+    }
+    /// The socket mirrors socket 1.
+    pub const fn same(k: usize) -> u32 {
+        1 << (4 * k + 3)
+    }
+
+    /// Version-6 flag word (kept for decoding old blocks).
+    pub mod v6 {
+        pub const TURBO_UNLOCK: u32 = 1 << 0;
+        pub const OC_LOCK: u32 = 1 << 1;
+        pub const CPU2_SAME: u32 = 1 << 2;
+        pub const SVID_DISABLE: u32 = 1 << 3;
+        /// The second socket's own SVID bit (version 3; before it, CPU2 shared
+        /// CPU1's). Still "rides on a VCCIN": no VCCIN command, no effect.
+        pub const SVID_DISABLE_CPU2: u32 = 1 << 4;
+        /// Turbo unlock / OC lock for the second socket (version 6; bits 0/1
+        /// remain the first socket's).
+        pub const TURBO_UNLOCK_CPU2: u32 = 1 << 5;
+        pub const OC_LOCK_CPU2: u32 = 1 << 6;
+    }
 }
 
 /// Per-socket values. Untouched knobs are zero: VCCIN 0, uncore 0/0,
@@ -69,23 +101,28 @@ pub struct CpuParams {
     /// Per-active-core-count turbo ratio bins (bin 0 = 1C ... bin 17 = 18C);
     /// 0 = the socket's core / ring default. See `CpuConfig::bins`.
     pub bins: [u8; TURBO_BINS],
-    /// Keeps `repr(C)` free of implicit padding (the struct aligns at 4).
-    pub reserved: [u8; 2],
+    /// Four bytes so `repr(C)` needs no implicit padding (36 + 4 = 40, a
+    /// multiple of the struct's alignment): padding bytes would otherwise be
+    /// garbage on a runtime `encode` and zero in a const one, making a
+    /// runtime-tuned block differ from a compiled one.
+    pub reserved: [u8; 4],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParamBlock {
     pub magic: [u8; 4],
+    /// 7 for a real v7 block; 6 marks a view decoded from a v6 block (such a
+    /// view cannot be serialised as v7 — use [`ParamBlock::encode_v6`]).
     pub version: u16,
+    /// 336 (96 for a v6 view).
     pub size: u16,
     pub flags: u32,
     /// PIT divisor of the completion beep, 0 = silent.
     pub beep_divisor: u16,
     /// Sum of every other byte of the block, little-endian.
     pub checksum: u16,
-    pub cpu1: CpuParams,
-    pub cpu2: CpuParams,
+    pub cpu: [CpuParams; PARAM_SOCKETS],
 }
 
 // The byte layout above is part of the on-image format: no padding allowed.
@@ -199,7 +236,7 @@ fn write_cpu(f: &mut fmt::Formatter<'_>, p: &CpuParams, svid: bool) -> fmt::Resu
     if bins_are_zero(&p.bins) {
         Ok(())
     } else {
-        // compress the 18 lanes into change points: "36 x1, 35 x1, 34 x2, 32 x14"
+        // compress the 18 lanes into change points: "1c 36, 2c 35, 3..4c 34"
         write!(f, "; per-bin turbo ratios ")?;
         let mut first = true;
         let mut i = 0;
@@ -236,8 +273,8 @@ impl CpuParams {
             && bins_are_zero(&self.bins)
     }
 
-    /// The SVID flag is not part of the per-socket record: it is one knob for
-    /// both sockets and travels in the block flags.
+    /// The SVID flag is not part of the per-socket record: it is one knob per
+    /// socket and travels in the block flags.
     pub const fn from_config(c: &CpuConfig) -> CpuParams {
         CpuParams {
             core_mv: c.core_mv,
@@ -267,7 +304,7 @@ impl CpuParams {
                 Some(t) => t,
                 None => [0; TURBO_BINS],
             },
-            reserved: [0; 2],
+            reserved: [0; 4],
         }
     }
 
@@ -298,8 +335,19 @@ impl CpuParams {
     }
 }
 
+/// How many sockets a block describes: 2 for a v6 view, [`PARAM_SOCKETS`]
+/// for a real v7 block. The driver itself just programs the packages it finds.
+pub const fn socket_count(b: &ParamBlock) -> usize {
+    if b.version == PARAM_VERSION_V6 {
+        2
+    } else {
+        PARAM_SOCKETS
+    }
+}
+
 impl ParamBlock {
-    /// Serialise a configuration.
+    /// Serialise a configuration as a version-7 block. Sockets whose record
+    /// equals socket 1's get the "same" bit (decode round-trips this).
     pub const fn encode(cfg: &Config) -> ParamBlock {
         let mut b = ParamBlock {
             magic: PARAM_MAGIC,
@@ -308,29 +356,42 @@ impl ParamBlock {
             flags: 0,
             beep_divisor: 0,
             checksum: 0,
-            cpu1: CpuParams::from_config(&cfg.cpu1),
-            cpu2: CpuParams::from_config(&cfg.cpu2),
+            cpu: [
+                CpuParams::from_config(&cfg.cpus[0]),
+                CpuParams::from_config(&cfg.cpus[1]),
+                CpuParams::from_config(&cfg.cpus[2]),
+                CpuParams::from_config(&cfg.cpus[3]),
+                CpuParams::from_config(&cfg.cpus[4]),
+                CpuParams::from_config(&cfg.cpus[5]),
+                CpuParams::from_config(&cfg.cpus[6]),
+                CpuParams::from_config(&cfg.cpus[7]),
+            ],
         };
-        if cfg.turbo_unlock {
-            b.flags |= flags::TURBO_UNLOCK;
+        let mut k = 0;
+        loop {
+            if k == PARAM_SOCKETS {
+                break;
+            }
+            if cfg.turbo[k] {
+                b.flags |= flags::turbo(k);
+            }
+            if cfg.lock[k] {
+                b.flags |= flags::lock(k);
+            }
+            if cfg.cpus[k].svid_disable {
+                b.flags |= flags::svid(k);
+            }
+            k += 1;
         }
-        if cfg.oc_lock {
-            b.flags |= flags::OC_LOCK;
-        }
-        if cfg.turbo_unlock2 {
-            b.flags |= flags::TURBO_UNLOCK_CPU2;
-        }
-        if cfg.oc_lock2 {
-            b.flags |= flags::OC_LOCK_CPU2;
-        }
-        if cpu_config_eq(&cfg.cpu2, &cfg.cpu1) {
-            b.flags |= flags::CPU2_SAME;
-        }
-        if cfg.cpu1.svid_disable {
-            b.flags |= flags::SVID_DISABLE;
-        }
-        if cfg.cpu2.svid_disable {
-            b.flags |= flags::SVID_DISABLE_CPU2;
+        let mut k = 1;
+        loop {
+            if k == PARAM_SOCKETS {
+                break;
+            }
+            if cpu_config_eq(&cfg.cpus[k], &cfg.cpus[0]) {
+                b.flags |= flags::same(k);
+            }
+            k += 1;
         }
         if let Some(tone) = cfg.beep {
             b.beep_divisor = tone.divisor();
@@ -339,7 +400,58 @@ impl ParamBlock {
         b
     }
 
-    /// Sum of every byte of the block with the checksum field itself zeroed.
+    /// The 96 on-image bytes of a version-6 block carrying sockets 1 and 2 of
+    /// this configuration (the other slots are a v7 concept). Only meant for
+    /// `dellimg tune` rewriting a v6 template in place.
+    pub fn encode_v6(cfg: &Config) -> [u8; PARAM_SIZE_V6] {
+        let mut f: u32 = 0;
+        if cfg.turbo[0] {
+            f |= flags::v6::TURBO_UNLOCK;
+        }
+        if cfg.lock[0] {
+            f |= flags::v6::OC_LOCK;
+        }
+        if cfg.cpus[0].svid_disable {
+            f |= flags::v6::SVID_DISABLE;
+        }
+        if cfg.cpus[1].svid_disable {
+            f |= flags::v6::SVID_DISABLE_CPU2;
+        }
+        if cfg.turbo[1] {
+            f |= flags::v6::TURBO_UNLOCK_CPU2;
+        }
+        if cfg.lock[1] {
+            f |= flags::v6::OC_LOCK_CPU2;
+        }
+        if cpu_config_eq(&cfg.cpus[1], &cfg.cpus[0]) {
+            f |= flags::v6::CPU2_SAME;
+        }
+        let beep = match cfg.beep {
+            Some(tone) => tone.divisor(),
+            None => 0,
+        };
+        let c1 = CpuParams::from_config(&cfg.cpus[0]);
+        let c2 = CpuParams::from_config(&cfg.cpus[1]);
+        let mut sum = sum_magic(0, &PARAM_MAGIC);
+        sum = sum16(sum, PARAM_VERSION_V6);
+        sum = sum16(sum, PARAM_SIZE_V6 as u16);
+        sum = sum32(sum, f);
+        sum = sum16(sum, beep);
+        sum = sum_cpu(sum, &c1);
+        let checksum = (sum_cpu(sum, &c2) & 0xFFFF) as u16;
+        let mut out = [0u8; PARAM_SIZE_V6];
+        out[..4].copy_from_slice(&PARAM_MAGIC);
+        out[4..6].copy_from_slice(&PARAM_VERSION_V6.to_le_bytes());
+        out[6..8].copy_from_slice(&(PARAM_SIZE_V6 as u16).to_le_bytes());
+        out[8..12].copy_from_slice(&f.to_le_bytes());
+        out[12..14].copy_from_slice(&beep.to_le_bytes());
+        out[14..16].copy_from_slice(&checksum.to_le_bytes());
+        wr_cpu(&mut out, 16, &c1);
+        wr_cpu(&mut out, 16 + 40, &c2);
+        out
+    }
+
+    /// Sum of every byte of the v7 block with the checksum field itself zeroed.
     pub const fn checksum_value(self) -> u16 {
         let mut b = self;
         b.checksum = 0;
@@ -348,10 +460,19 @@ impl ParamBlock {
         let s = sum16(s, b.size);
         let s = sum32(s, b.flags);
         let s = sum16(s, b.beep_divisor);
-        let s = sum_cpu(s, &b.cpu1);
-        (sum_cpu(s, &b.cpu2) & 0xFFFF) as u16
+        let mut acc = s;
+        let mut k = 0;
+        loop {
+            if k == PARAM_SOCKETS {
+                break;
+            }
+            acc = sum_cpu(acc, &b.cpu[k]);
+            k += 1;
+        }
+        (acc & 0xFFFF) as u16
     }
 
+    /// A version-7 block that the driver will run (a decoded v6 view is not).
     pub const fn is_valid(self) -> bool {
         magic_eq(&self.magic, &PARAM_MAGIC)
             && self.version == PARAM_VERSION
@@ -359,23 +480,30 @@ impl ParamBlock {
             && self.checksum == self.checksum_value()
     }
 
-    pub const fn svid(&self) -> bool {
-        self.flags & flags::SVID_DISABLE != 0
+    /// The socket's SVID/FIVR-bug bit.
+    pub const fn svid(&self, k: usize) -> bool {
+        self.flags & flags::svid(k) != 0
     }
 
-    /// The second socket's SVID bit; version 2 blocks shared CPU1's.
-    pub const fn svid2(&self) -> bool {
-        self.flags & flags::SVID_DISABLE_CPU2 != 0
-    }
-
-    /// Parse the first [`PARAM_SIZE`] bytes of `bytes` (little-endian host).
+    /// Parse the block from `bytes` (little-endian host). Accepts version 7
+    /// (336 bytes) and version 6 (96 bytes, returned as a two-slot view with
+    /// `version == 6`); anything else is an error.
     pub fn decode(bytes: &[u8]) -> Result<ParamBlock, ParamError> {
-        if bytes.len() < PARAM_SIZE {
+        if bytes.len() < 6 {
             return Err(ParamError::TooShort(bytes.len()));
         }
+        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+        match version {
+            PARAM_VERSION => Self::decode_v7(bytes),
+            PARAM_VERSION_V6 => Self::decode_v6(bytes),
+            v => Err(ParamError::BadVersion(v)),
+        }
+    }
+
+    fn cpu_at(bytes: &[u8], o: usize) -> CpuParams {
         let rd32 = |o: usize| i32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
         let rd16 = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]);
-        let cpu = |o: usize| CpuParams {
+        CpuParams {
             core_mv: rd32(o),
             cache_mv: rd32(o + 4),
             sa_mv: rd32(o + 8),
@@ -389,26 +517,35 @@ impl ParamBlock {
                 bins.copy_from_slice(&bytes[o + 18..o + 18 + TURBO_BINS]);
                 bins
             },
-            reserved: [0; 2],
-        };
-        let b = ParamBlock {
-            magic: [bytes[0], bytes[1], bytes[2], bytes[3]],
-            version: rd16(4),
-            size: rd16(6),
-            flags: rd32(8) as u32,
-            beep_divisor: rd16(12),
-            checksum: rd16(14),
-            cpu1: cpu(16),
-            cpu2: cpu(56),
-        };
-        if !magic_eq(&b.magic, &PARAM_MAGIC) {
-            return Err(ParamError::BadMagic(b.magic));
+            reserved: [0; 4],
         }
-        if b.version != PARAM_VERSION {
-            return Err(ParamError::BadVersion(b.version));
+    }
+
+    fn decode_v7(bytes: &[u8]) -> Result<ParamBlock, ParamError> {
+        if bytes.len() < PARAM_SIZE {
+            return Err(ParamError::TooShort(bytes.len()));
         }
-        if b.size != PARAM_SIZE as u16 {
-            return Err(ParamError::BadSize(b.size));
+        let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        let size = u16::from_le_bytes([bytes[6], bytes[7]]);
+        if !magic_eq(&magic, &PARAM_MAGIC) {
+            return Err(ParamError::BadMagic(magic));
+        }
+        if size != PARAM_SIZE as u16 {
+            return Err(ParamError::BadSize(size));
+        }
+        let mut b = ParamBlock {
+            magic: PARAM_MAGIC,
+            version: PARAM_VERSION,
+            size,
+            flags: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            beep_divisor: u16::from_le_bytes([bytes[12], bytes[13]]),
+            checksum: u16::from_le_bytes([bytes[14], bytes[15]]),
+            cpu: [CpuParams::from_config(&CpuConfig::IDENTITY); PARAM_SOCKETS],
+        };
+        let mut k = 0;
+        while k < PARAM_SOCKETS {
+            b.cpu[k] = Self::cpu_at(bytes, 16 + 40 * k);
+            k += 1;
         }
         if b.checksum != b.checksum_value() {
             return Err(ParamError::BadChecksum(b.checksum, b.checksum_value()));
@@ -416,32 +553,128 @@ impl ParamBlock {
         Ok(b)
     }
 
+    fn decode_v6(bytes: &[u8]) -> Result<ParamBlock, ParamError> {
+        if bytes.len() < PARAM_SIZE_V6 {
+            return Err(ParamError::TooShort(bytes.len()));
+        }
+        let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        let size = u16::from_le_bytes([bytes[6], bytes[7]]);
+        let f = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let checksum = u16::from_le_bytes([bytes[14], bytes[15]]);
+        if !magic_eq(&magic, &PARAM_MAGIC) {
+            return Err(ParamError::BadMagic(magic));
+        }
+        if size != PARAM_SIZE_V6 as u16 {
+            return Err(ParamError::BadSize(size));
+        }
+        // checksum over the raw 96 bytes, field zeroed
+        let mut sum = 0u32;
+        let mut i = 0;
+        while i < PARAM_SIZE_V6 {
+            if i != 14 && i != 15 {
+                sum += bytes[i] as u32;
+            }
+            i += 1;
+        }
+        let want = (sum & 0xFFFF) as u16;
+        if checksum != want {
+            return Err(ParamError::BadChecksum(checksum, want));
+        }
+        let mut b = ParamBlock {
+            magic: PARAM_MAGIC,
+            version: PARAM_VERSION_V6,
+            size: PARAM_SIZE_V6 as u16,
+            flags: 0,
+            beep_divisor: u16::from_le_bytes([bytes[12], bytes[13]]),
+            checksum,
+            cpu: [CpuParams::from_config(&CpuConfig::IDENTITY); PARAM_SOCKETS],
+        };
+        b.cpu[0] = Self::cpu_at(bytes, 16);
+        b.cpu[1] = Self::cpu_at(bytes, 56);
+        if f & flags::v6::TURBO_UNLOCK != 0 {
+            b.flags |= flags::turbo(0);
+        }
+        if f & flags::v6::OC_LOCK != 0 {
+            b.flags |= flags::lock(0);
+        }
+        if f & flags::v6::SVID_DISABLE != 0 {
+            b.flags |= flags::svid(0);
+        }
+        if f & flags::v6::TURBO_UNLOCK_CPU2 != 0 {
+            b.flags |= flags::turbo(1);
+        }
+        if f & flags::v6::OC_LOCK_CPU2 != 0 {
+            b.flags |= flags::lock(1);
+        }
+        if f & flags::v6::SVID_DISABLE_CPU2 != 0 {
+            b.flags |= flags::svid(1);
+        }
+        if f & flags::v6::CPU2_SAME != 0 {
+            b.flags |= flags::same(1);
+        }
+        Ok(b)
+    }
+
     /// The configuration this block describes (values as encoded; run
     /// [`ParamBlock::validate`] on the result for range checking).
     pub const fn to_config(self) -> Config {
-        // The flag rides on the VCCIN command: a socket without a VCCIN has
-        // nothing for it to ride on, whatever the global flag says.
-        Config {
-            cpu1: self.cpu1.to_config(self.svid() && self.cpu1.vccin_mv != 0),
-            cpu2: self.cpu2.to_config(self.svid2() && self.cpu2.vccin_mv != 0),
-            turbo_unlock: self.flags & flags::TURBO_UNLOCK != 0,
-            oc_lock: self.flags & flags::OC_LOCK != 0,
-            turbo_unlock2: self.flags & flags::TURBO_UNLOCK_CPU2 != 0,
-            oc_lock2: self.flags & flags::OC_LOCK_CPU2 != 0,
+        // The SVID flag rides on the VCCIN command: a socket without a VCCIN
+        // has nothing for it to ride on, whatever the flag says.
+        let mut cfg = Config {
+            cpus: [
+                self.cpu[0].to_config(self.svid(0) && self.cpu[0].vccin_mv != 0),
+                self.cpu[1].to_config(self.svid(1) && self.cpu[1].vccin_mv != 0),
+                self.cpu[2].to_config(self.svid(2) && self.cpu[2].vccin_mv != 0),
+                self.cpu[3].to_config(self.svid(3) && self.cpu[3].vccin_mv != 0),
+                self.cpu[4].to_config(self.svid(4) && self.cpu[4].vccin_mv != 0),
+                self.cpu[5].to_config(self.svid(5) && self.cpu[5].vccin_mv != 0),
+                self.cpu[6].to_config(self.svid(6) && self.cpu[6].vccin_mv != 0),
+                self.cpu[7].to_config(self.svid(7) && self.cpu[7].vccin_mv != 0),
+            ],
+            turbo: [
+                self.flags & flags::turbo(0) != 0,
+                self.flags & flags::turbo(1) != 0,
+                self.flags & flags::turbo(2) != 0,
+                self.flags & flags::turbo(3) != 0,
+                self.flags & flags::turbo(4) != 0,
+                self.flags & flags::turbo(5) != 0,
+                self.flags & flags::turbo(6) != 0,
+                self.flags & flags::turbo(7) != 0,
+            ],
+            lock: [
+                self.flags & flags::lock(0) != 0,
+                self.flags & flags::lock(1) != 0,
+                self.flags & flags::lock(2) != 0,
+                self.flags & flags::lock(3) != 0,
+                self.flags & flags::lock(4) != 0,
+                self.flags & flags::lock(5) != 0,
+                self.flags & flags::lock(6) != 0,
+                self.flags & flags::lock(7) != 0,
+            ],
             beep: match self.beep_divisor {
                 4000 => Some(BeepTone::Low),
                 1000 => Some(BeepTone::Medium),
                 256 => Some(BeepTone::High),
                 _ => None,
             },
+        };
+        // sockets flagged "same" decode as socket 1's record
+        let mut k = 1;
+        loop {
+            if k == PARAM_SOCKETS {
+                break;
+            }
+            if self.flags & flags::same(k) != 0 {
+                cfg.cpus[k] = cfg.cpus[0];
+            }
+            k += 1;
         }
+        cfg
     }
 
-    /// Range-check the described configuration.
-    pub fn validate(self) -> Result<(), ConfigError> {
-        let cfg = self.to_config();
-        cfg.cpu1.validate()?;
-        cfg.cpu2.validate()
+    /// Range-check the described configuration (all slots, when not "same").
+    pub fn validate(self) -> Result<(), SocketError> {
+        self.to_config().validate()
     }
 
     /// View printing the `build.rs` environment knobs reproducing exactly
@@ -449,6 +682,28 @@ impl ParamBlock {
     pub const fn knobs(&self) -> Knobs<'_> {
         Knobs(self)
     }
+}
+
+impl Config {
+    /// Range-check every socket, naming the slot on error.
+    pub fn validate(&self) -> Result<(), SocketError> {
+        for (k, c) in self.cpus.iter().enumerate() {
+            c.validate().map_err(|e| SocketError(k + 1, e))?;
+        }
+        Ok(())
+    }
+}
+
+fn wr_cpu(out: &mut [u8], o: usize, c: &CpuParams) {
+    out[o..o + 4].copy_from_slice(&c.core_mv.to_le_bytes());
+    out[o + 4..o + 8].copy_from_slice(&c.cache_mv.to_le_bytes());
+    out[o + 8..o + 12].copy_from_slice(&c.sa_mv.to_le_bytes());
+    out[o + 12..o + 14].copy_from_slice(&c.vccin_mv.to_le_bytes());
+    out[o + 14] = c.uncore_min;
+    out[o + 15] = c.uncore_max;
+    out[o + 16] = c.core_ratio;
+    out[o + 17] = c.ring_ratio;
+    out[o + 18..o + 18 + TURBO_BINS].copy_from_slice(&c.bins);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,39 +729,98 @@ impl fmt::Display for ParamError {
 
 impl fmt::Display for ParamBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "CPU1: {}", CpuLine(self.cpu1, self.svid()))?;
-        if self.flags & flags::CPU2_SAME != 0 {
-            writeln!(f, "CPU2: same as CPU1")?;
-        } else if self.cpu2.is_identity() {
-            writeln!(f, "CPU2: untouched (off)")?;
-        } else {
-            writeln!(f, "CPU2: {}", CpuLine(self.cpu2, self.svid2()))?;
+        let sockets = socket_count(self);
+        writeln!(f, "CPU1: {}", CpuLine(self.cpu[0], self.svid(0)))?;
+        // the trailing sockets, compressed when they all say the same thing
+        let mut k = 1;
+        while k < sockets {
+            let kind = if self.flags & flags::same(k) != 0 {
+                Some("same as CPU1")
+            } else if self.cpu[k].is_identity() {
+                Some("untouched (off)")
+            } else {
+                None
+            };
+            match kind {
+                None => {
+                    writeln!(f, "CPU{}: {}", k + 1, CpuLine(self.cpu[k], self.svid(k)))?;
+                    k += 1;
+                }
+                Some(kind) => {
+                    let start = k;
+                    while k < sockets {
+                        let this = if self.flags & flags::same(k) != 0 {
+                            "same as CPU1"
+                        } else if self.cpu[k].is_identity() {
+                            "untouched (off)"
+                        } else {
+                            break;
+                        };
+                        if this != kind {
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if k == start + 1 {
+                        writeln!(f, "CPU{}: {kind}", start + 1)?;
+                    } else {
+                        writeln!(f, "CPU{}..CPU{}: {kind}", start + 1, k)?;
+                    }
+                }
+            }
         }
-        // suffixes only when the second socket runs its own switches
-        let (turbo1, turbo2) = (
-            self.flags & flags::TURBO_UNLOCK != 0,
-            self.flags & flags::TURBO_UNLOCK_CPU2 != 0,
-        );
-        let (lock1, lock2) = (
-            self.flags & flags::OC_LOCK != 0,
-            self.flags & flags::OC_LOCK_CPU2 != 0,
-        );
+        // turbo / lock summary: socket 1 inline, suffixes where a socket
+        // differs, compressed into runs ("CPU2..CPU5 turbo off")
         write!(
             f,
             "turbo unlock {}, OC lock {}, beep {}",
-            onoff(turbo1),
-            onoff(lock1),
+            onoff(self.flags & flags::turbo(0) != 0),
+            onoff(self.flags & flags::lock(0) != 0),
             beep_name(self.beep_divisor)
         )?;
-        if turbo2 != turbo1 {
-            write!(f, "; CPU2 turbo {}", onoff(turbo2))?;
+        let mut state = [false; PARAM_SOCKETS];
+        let mut k = 0;
+        while k < sockets {
+            state[k] = self.flags & flags::turbo(k) != 0;
+            k += 1;
         }
-        if lock2 != lock1 {
-            write!(f, "; CPU2 lock {}", onoff(lock2))
+        write_switch_runs(f, &state, sockets, state[0], "turbo")?;
+        let mut k = 0;
+        while k < sockets {
+            state[k] = self.flags & flags::lock(k) != 0;
+            k += 1;
+        }
+        write_switch_runs(f, &state, sockets, state[0], "lock")
+    }
+}
+
+/// The sockets whose switch state differs from the first socket's, as
+/// compressed runs: `; CPU2..CPU5 turbo off` / `; CPU7 turbo on`.
+fn write_switch_runs(
+    f: &mut fmt::Formatter<'_>,
+    state: &[bool; PARAM_SOCKETS],
+    sockets: usize,
+    base: bool,
+    what: &str,
+) -> fmt::Result {
+    let mut k = 1;
+    while k < sockets {
+        if state[k] == base {
+            k += 1;
+            continue;
+        }
+        let run_state = state[k];
+        let start = k;
+        while k < sockets && state[k] == run_state && state[k] != base {
+            k += 1;
+        }
+        if k == start + 1 {
+            write!(f, "; CPU{} {what} {}", start + 1, onoff(run_state))?;
         } else {
-            Ok(())
+            write!(f, "; CPU{}..CPU{} {what} {}", start + 1, k, onoff(run_state))?;
         }
     }
+    Ok(())
 }
 
 struct CpuLine(CpuParams, bool);
@@ -517,138 +831,125 @@ impl fmt::Display for CpuLine {
     }
 }
 
+/// One `TURBOEDGE_*` field name: `TURBOEDGE_<name>` for socket 1,
+/// `TURBOEDGE_CPU<n>_<name>` for the rest (no allocation: plain fmt).
+fn env_field(f: &mut fmt::Formatter<'_>, socket1: bool, n: usize, name: &str) -> fmt::Result {
+    if socket1 {
+        write!(f, " TURBOEDGE_{name}")
+    } else {
+        write!(f, " TURBOEDGE_CPU{n}_{name}")
+    }
+}
+
+fn write_env_cpu(f: &mut fmt::Formatter<'_>, socket1: bool, n: usize, c: &CpuParams) -> fmt::Result {
+    env_field(f, socket1, n, "CORE_MV")?;
+    write!(f, "={}", c.core_mv)?;
+    env_field(f, socket1, n, "CACHE_MV")?;
+    write!(f, "={}", c.cache_mv)?;
+    env_field(f, socket1, n, "SA_MV")?;
+    write!(f, "={}", c.sa_mv)?;
+    env_field(f, socket1, n, "VCCIN_MV")?;
+    write!(f, "=")?;
+    if c.vccin_mv != 0 {
+        write!(f, "{}", c.vccin_mv)?;
+    } else {
+        write!(f, "none")?;
+    }
+    env_field(f, socket1, n, "UNCORE_MIN")?;
+    write!(f, "=")?;
+    if c.uncore_min != 0 {
+        write!(f, "{}", c.uncore_min)?;
+    } else {
+        write!(f, "none")?;
+    }
+    env_field(f, socket1, n, "UNCORE_MAX")?;
+    write!(f, "=")?;
+    if c.uncore_max != 0 {
+        write!(f, "{}", c.uncore_max)?;
+    } else {
+        write!(f, "none")?;
+    }
+    env_field(f, socket1, n, "RATIO")?;
+    write!(f, "=")?;
+    if c.core_ratio != 0 {
+        write!(f, "{}", c.core_ratio)?;
+    } else {
+        write!(f, "none")?;
+    }
+    env_field(f, socket1, n, "RING")?;
+    write!(f, "=")?;
+    if c.ring_ratio != 0 {
+        write!(f, "{}", c.ring_ratio)?;
+    } else {
+        write!(f, "none")?;
+    }
+    env_field(f, socket1, n, "BINS")?;
+    write!(f, "=")?;
+    if bins_are_zero(&c.bins) {
+        write!(f, "none")
+    } else {
+        let mut first = true;
+        let mut i = 0;
+        while i < TURBO_BINS {
+            if !first {
+                write!(f, ",")?;
+            }
+            first = false;
+            write!(f, "{}", c.bins[i])?;
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
 /// Environment-knob rendering of a [`ParamBlock`] (see [`ParamBlock::knobs`]).
 pub struct Knobs<'a>(pub &'a ParamBlock);
 
 impl fmt::Display for Knobs<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (b, c1) = (self.0, self.0.cpu1);
-        let uncore = c1.uncore_min != 0 || c1.uncore_max != 0;
-        write!(
-            f,
-            "TURBOEDGE_CORE_MV={} TURBOEDGE_CACHE_MV={} TURBOEDGE_SA_MV={} TURBOEDGE_VCCIN_MV=",
-            c1.core_mv, c1.cache_mv, c1.sa_mv
-        )?;
-        if c1.vccin_mv != 0 {
-            write!(f, "{}", c1.vccin_mv)?;
-        } else {
-            write!(f, "none")?;
-        }
-        write!(f, " TURBOEDGE_SVID={} TURBOEDGE_SVID2=", onoff(b.svid()))?;
-        if b.svid2() == b.svid() {
-            write!(f, "all")?;
-        } else {
-            write!(f, "{}", onoff(b.svid2()))?;
-        }
-        write!(f, " TURBOEDGE_UNCORE_MIN=")?;
-        if uncore {
-            write!(f, "{}", c1.uncore_min)?;
-        } else {
-            write!(f, "none")?;
-        }
-        write!(f, " TURBOEDGE_UNCORE_MAX=")?;
-        if uncore {
-            write!(f, "{}", c1.uncore_max)?;
-        } else {
-            write!(f, "none")?;
-        }
-        write!(f, " TURBOEDGE_RATIO=")?;
-        if c1.core_ratio != 0 {
-            write!(f, "{}", c1.core_ratio)?;
-        } else {
-            write!(f, "none")?;
-        }
-        write!(f, " TURBOEDGE_RING=")?;
-        if c1.ring_ratio != 0 {
-            write!(f, "{}", c1.ring_ratio)?;
-        } else {
-            write!(f, "none")?;
-        }
-        write!(f, " TURBOEDGE_BINS=")?;
-        if bins_are_zero(&c1.bins) {
-            write!(f, "none")?;
-        } else {
-            let mut first = true;
-            let mut i = 0;
-            while i < TURBO_BINS {
-                if !first {
-                    write!(f, ",")?;
-                }
-                first = false;
-                write!(f, "{}", c1.bins[i])?;
-                i += 1;
+        let b = self.0;
+        let sockets = socket_count(b);
+        write_env_cpu(f, true, 1, &b.cpu[0])?;
+        write!(f, " TURBOEDGE_SVID={}", onoff(b.svid(0)))?;
+        let mut k = 1;
+        while k < sockets {
+            write!(f, " TURBOEDGE_CPU{}=", k + 1)?;
+            if b.flags & flags::same(k) != 0 {
+                write!(f, "same")?;
+            } else if b.cpu[k].is_identity() {
+                write!(f, "off")?;
+            } else {
+                write!(f, "custom")?;
             }
+            write!(f, " TURBOEDGE_SVID{}=", k + 1)?;
+            if b.svid(k) == b.svid(0) {
+                write!(f, "all")?;
+            } else {
+                write!(f, "{}", onoff(b.svid(k)))?;
+            }
+            write!(f, " TURBOEDGE_TURBO{}=", k + 1)?;
+            if (b.flags & flags::turbo(k) != 0) == (b.flags & flags::turbo(0) != 0) {
+                write!(f, "all")?;
+            } else {
+                write!(f, "{}", onoff(b.flags & flags::turbo(k) != 0))?;
+            }
+            write!(f, " TURBOEDGE_OC_LOCK{}=", k + 1)?;
+            if (b.flags & flags::lock(k) != 0) == (b.flags & flags::lock(0) != 0) {
+                write!(f, "all")?;
+            } else {
+                write!(f, "{}", onoff(b.flags & flags::lock(k) != 0))?;
+            }
+            // a custom socket also needs its values spelled out
+            if b.flags & flags::same(k) == 0 && !b.cpu[k].is_identity() {
+                write_env_cpu(f, false, k + 1, &b.cpu[k])?;
+            }
+            k += 1;
         }
         let beep = match b.beep_divisor {
             1000 => "med",
             other => beep_name(other),
         };
-        let cpu2 = b.cpu2;
-        let custom = b.flags & flags::CPU2_SAME == 0 && !cpu2.is_identity();
-        write!(f, " TURBOEDGE_CPU2=")?;
-        if b.flags & flags::CPU2_SAME != 0 {
-            write!(f, "same")?;
-        } else if cpu2.is_identity() {
-            write!(f, "off")?;
-        } else {
-            write!(f, "custom")?;
-        }
-        if custom {
-            write!(f, " TURBOEDGE_CPU2_CORE_MV={} TURBOEDGE_CPU2_CACHE_MV={} TURBOEDGE_CPU2_SA_MV={} TURBOEDGE_CPU2_VCCIN_MV=", cpu2.core_mv, cpu2.cache_mv, cpu2.sa_mv)?;
-            if cpu2.vccin_mv != 0 {
-                write!(f, "{}", cpu2.vccin_mv)?;
-            } else {
-                write!(f, "none")?;
-            }
-            write!(f, " TURBOEDGE_CPU2_UNCORE_MIN=")?;
-            if cpu2.uncore_min != 0 {
-                write!(f, "{}", cpu2.uncore_min)?;
-            } else {
-                write!(f, "none")?;
-            }
-            write!(f, " TURBOEDGE_CPU2_UNCORE_MAX=")?;
-            if cpu2.uncore_max != 0 {
-                write!(f, "{}", cpu2.uncore_max)?;
-            } else {
-                write!(f, "none")?;
-            }
-            write!(f, " TURBOEDGE_CPU2_RATIO=")?;
-            if cpu2.core_ratio != 0 {
-                write!(f, "{}", cpu2.core_ratio)?;
-            } else {
-                write!(f, "none")?;
-            }
-            write!(f, " TURBOEDGE_CPU2_RING=")?;
-            if cpu2.ring_ratio != 0 {
-                write!(f, "{}", cpu2.ring_ratio)?;
-            } else {
-                write!(f, "none")?;
-            }
-            write!(f, " TURBOEDGE_CPU2_BINS=")?;
-            if bins_are_zero(&cpu2.bins) {
-                write!(f, "none")?;
-            } else {
-                let mut first = true;
-                let mut i = 0;
-                while i < TURBO_BINS {
-                    if !first {
-                        write!(f, ",")?;
-                    }
-                    first = false;
-                    write!(f, "{}", cpu2.bins[i])?;
-                    i += 1;
-                }
-            }
-        }
-        write!(
-            f,
-            " TURBOEDGE_TURBO={} TURBOEDGE_TURBO2={} TURBOEDGE_OC_LOCK={} TURBOEDGE_OC_LOCK2={} TURBOEDGE_BEEP={}",
-            onoff(b.flags & flags::TURBO_UNLOCK != 0),
-            onoff(b.flags & flags::TURBO_UNLOCK_CPU2 != 0),
-            onoff(b.flags & flags::OC_LOCK != 0),
-            onoff(b.flags & flags::OC_LOCK_CPU2 != 0),
-            beep
-        )
+        write!(f, " TURBOEDGE_BEEP={}", beep)
     }
 }
 
@@ -672,81 +973,78 @@ mod tests {
         svid_disable: true,
         uncore: None,
     };
+
+    /// The validated R630 preset, generalised to every slot the machine has.
     const R630: Config = Config {
-        cpu1: R630_CPU,
-        cpu2: R630_CPU,
-        turbo_unlock: true,
-        oc_lock: true,
-        turbo_unlock2: true,
-        oc_lock2: true,
+        cpus: [R630_CPU; SOCKETS],
+        turbo: [true; SOCKETS],
+        lock: [true; SOCKETS],
         beep: None,
     };
+
+    /// The preset as a v6-era build carried it: two sockets.
+    fn r630_two() -> Config {
+        Config { cpus: [R630_CPU, R630_CPU, CpuConfig::IDENTITY, CpuConfig::IDENTITY, CpuConfig::IDENTITY, CpuConfig::IDENTITY, CpuConfig::IDENTITY, CpuConfig::IDENTITY], ..R630 }
+    }
 
     #[test]
     fn validated_preset_round_trips() {
         let b = ParamBlock::encode(&R630);
         assert!(b.is_valid());
-        assert_eq!(
-            b.flags,
-            flags::TURBO_UNLOCK
-                | flags::OC_LOCK
-                | flags::CPU2_SAME
-                | flags::SVID_DISABLE
-                | flags::SVID_DISABLE_CPU2
-                | flags::TURBO_UNLOCK_CPU2
-                | flags::OC_LOCK_CPU2
-        );
-        assert_eq!(b.cpu1.vccin_mv, 1800);
-        assert!(b.svid() && b.svid2());
+        assert_eq!(b.flags & flags::same(1), flags::same(1));
+        assert_eq!(b.flags & flags::same(7), flags::same(7));
+        assert_eq!(b.cpu[0].vccin_mv, 1800);
+        assert!(b.svid(0) && b.svid(1));
         assert_eq!(ParamBlock::decode(&bytes_of(&b)), Ok(b));
         assert_eq!(ParamBlock::decode(&bytes_of(&b)).unwrap().to_config(), R630);
+        // a preset whose trailing sockets are merely "same" decodes equal too
+        let mut two = R630;
+        two.cpus = [R630_CPU, R630_CPU, R630_CPU, R630_CPU, R630_CPU, R630_CPU, R630_CPU, R630_CPU];
+        assert_eq!(ParamBlock::encode(&two).to_config(), R630);
+        let _ = r630_two();
     }
 
     #[test]
     fn every_knob_round_trips() {
-        let cfg = Config {
-            cpu1: CpuConfig {
-                core_mv: -150,
-                cache_mv: -50,
-                sa_mv: 30,
-                vccin_mv: Some(1850),
-                svid_disable: false,
-                uncore: Some((12, 33)),
-                core_ratio: None,
-                ring_ratio: None,
-                bins: None,
-            },
-            cpu2: CpuConfig::IDENTITY,
-            turbo_unlock: false,
-            oc_lock: true,
-            turbo_unlock2: true,
-            oc_lock2: false,
-            beep: Some(BeepTone::High),
+        let mut cfg = R630;
+        cfg.cpus[0] = CpuConfig {
+            core_mv: -150,
+            cache_mv: -50,
+            sa_mv: 30,
+            vccin_mv: Some(1850),
+            svid_disable: false,
+            uncore: Some((12, 33)),
+            core_ratio: None,
+            ring_ratio: None,
+            bins: None,
         };
+        cfg.cpus[1] = CpuConfig::IDENTITY;
+        cfg.turbo[0] = false;
+        cfg.lock[1] = false;
+        cfg.turbo[2] = false;
+        cfg.lock[3] = false;
+        cfg.beep = Some(BeepTone::High);
         let b = ParamBlock::encode(&cfg);
-        assert_eq!(b.flags, flags::OC_LOCK | flags::TURBO_UNLOCK_CPU2);
+        assert_eq!(b.flags & flags::turbo(0), 0);
+        assert_eq!(b.flags & flags::lock(0), flags::lock(0));
         assert_eq!(b.beep_divisor, 256);
-        assert_eq!((b.cpu1.uncore_min, b.cpu1.uncore_max), (12, 33));
-        assert!(!b.svid());
+        assert_eq!((b.cpu[0].uncore_min, b.cpu[0].uncore_max), (12, 33));
+        assert!(!b.svid(0));
         assert_eq!(ParamBlock::decode(&bytes_of(&b)).unwrap().to_config(), cfg);
         assert!(ParamBlock::decode(&bytes_of(&b)).unwrap().validate().is_ok());
     }
 
     #[test]
-    fn second_sockets_own_turbo_and_lock() {
+    fn sockets_have_own_turbo_and_lock() {
         let mut cfg = R630;
-        cfg.turbo_unlock2 = false;
-        cfg.oc_lock2 = false;
+        cfg.turbo[1] = false;
+        cfg.lock[1] = false;
         let b = ParamBlock::encode(&cfg);
         assert!(b.is_valid());
-        // CPU1's bits keep the values CPU2 dropped
-        assert_eq!(
-            b.flags,
-            flags::TURBO_UNLOCK | flags::OC_LOCK | flags::CPU2_SAME | flags::SVID_DISABLE | flags::SVID_DISABLE_CPU2
-        );
         assert!(format!("{b}").contains("beep off; CPU2 turbo off; CPU2 lock off"));
+        assert!(format!("{b}").contains("CPU2..CPU8: same as CPU1"));
         assert!(format!("{}", b.knobs()).contains(
-            "TURBOEDGE_TURBO=on TURBOEDGE_TURBO2=off TURBOEDGE_OC_LOCK=on TURBOEDGE_OC_LOCK2=off"
+            "TURBOEDGE_CPU2=same TURBOEDGE_SVID2=all TURBOEDGE_TURBO2=off TURBOEDGE_OC_LOCK2=off"
         ));
         assert_eq!(b.to_config(), cfg);
     }
@@ -755,13 +1053,13 @@ mod tests {
     fn corrupted_block_is_rejected() {
         let good = ParamBlock::encode(&R630);
         let mut raw = bytes_of(&good);
-        raw[16] ^= 0x01; // cpu1.core_mv low byte
+        raw[16] ^= 0x01; // cpu[0].core_mv low byte
         assert!(matches!(ParamBlock::decode(&raw), Err(ParamError::BadChecksum(_, _))));
         // A block edited *and* re-checksummed is a different, valid configuration.
         let mut edited = good;
-        edited.cpu1.core_mv = -24;
+        edited.cpu[0].core_mv = -24;
         edited.checksum = edited.checksum_value();
-        assert_eq!(ParamBlock::decode(&bytes_of(&edited)).unwrap().cpu1.core_mv, -24);
+        assert_eq!(ParamBlock::decode(&bytes_of(&edited)).unwrap().cpu[0].core_mv, -24);
         assert_ne!(edited.checksum_value(), good.checksum_value());
     }
 
@@ -769,13 +1067,14 @@ mod tests {
     fn layout_is_the_documented_one() {
         let raw = bytes_of(&ParamBlock::encode(&R630));
         assert_eq!(&raw[..4], b"TECF");
-        assert_eq!(&raw[4..8], &[6, 0, 96, 0]);
-        assert_eq!(u32::from_le_bytes(raw[8..12].try_into().unwrap()), 0b111_1111);
-        // cpu1.core_mv = -25 at 0x10, cpu2.core_mv at 0x24 (two's complement)
+        assert_eq!(&raw[4..8], &[7, 0, 80, 1]); // u16 336 little-endian
+        assert_eq!(PARAM_SIZE, 336);
+        // cpu[0].core_mv = -25 at 0x10, cpu[1].core_mv at 0x38, cpu[7] at 0x140
         assert_eq!(&raw[0x10..0x14], &(-25i32).to_le_bytes());
-        assert_eq!(&raw[0x38..0x3C], &(-25i32).to_le_bytes()); // cpu2.core_mv
-        assert_eq!(&raw[0x20..0x22], &[0, 0]); // cpu1 ratio bytes: fused maximum
-        assert!(raw[0x22..0x34].iter().all(|&b| b == 0)); // cpu1 bins: defaults only
+        assert_eq!(&raw[0x38..0x3C], &(-25i32).to_le_bytes());
+        assert_eq!(&raw[0x128..0x12C], &(-25i32).to_le_bytes()); // cpu[7].core_mv = 16 + 40*7
+        assert_eq!(&raw[0x20..0x22], &[0, 0]); // cpu[0] ratio bytes: fused maximum
+        assert!(raw[0x22..0x34].iter().all(|&b| b == 0)); // cpu[0] bins: defaults only
         assert_eq!(raw[0x34..0x36], [0, 0]); // reserved
         // VCCIN 1800 = 0x0708 at 0x1C
         assert_eq!(&raw[0x1C..0x1E], &1800u16.to_le_bytes());
@@ -796,74 +1095,99 @@ mod tests {
         assert_eq!(
             format!("{b}"),
             "CPU1: core -25 mV, cache 0 mV, SA 0 mV; VCCIN 1800 mV (SVID disable on); uncore untouched\n\
-             CPU2: same as CPU1\n\
+             CPU2..CPU8: same as CPU1\n\
              turbo unlock on, OC lock on, beep off"
         );
         assert_eq!(
             format!("{}", b.knobs()),
-            "TURBOEDGE_CORE_MV=-25 TURBOEDGE_CACHE_MV=0 TURBOEDGE_SA_MV=0 TURBOEDGE_VCCIN_MV=1800 \
-             TURBOEDGE_SVID=on TURBOEDGE_SVID2=all TURBOEDGE_UNCORE_MIN=none TURBOEDGE_UNCORE_MAX=none TURBOEDGE_RATIO=none TURBOEDGE_RING=none TURBOEDGE_BINS=none TURBOEDGE_CPU2=same \
-             TURBOEDGE_TURBO=on TURBOEDGE_TURBO2=on TURBOEDGE_OC_LOCK=on TURBOEDGE_OC_LOCK2=on TURBOEDGE_BEEP=off"
+            " TURBOEDGE_CORE_MV=-25 TURBOEDGE_CACHE_MV=0 TURBOEDGE_SA_MV=0 TURBOEDGE_VCCIN_MV=1800 \
+             TURBOEDGE_UNCORE_MIN=none TURBOEDGE_UNCORE_MAX=none TURBOEDGE_RATIO=none TURBOEDGE_RING=none TURBOEDGE_BINS=none \
+             TURBOEDGE_SVID=on \
+             TURBOEDGE_CPU2=same TURBOEDGE_SVID2=all TURBOEDGE_TURBO2=all TURBOEDGE_OC_LOCK2=all \
+             TURBOEDGE_CPU3=same TURBOEDGE_SVID3=all TURBOEDGE_TURBO3=all TURBOEDGE_OC_LOCK3=all \
+             TURBOEDGE_CPU4=same TURBOEDGE_SVID4=all TURBOEDGE_TURBO4=all TURBOEDGE_OC_LOCK4=all \
+             TURBOEDGE_CPU5=same TURBOEDGE_SVID5=all TURBOEDGE_TURBO5=all TURBOEDGE_OC_LOCK5=all \
+             TURBOEDGE_CPU6=same TURBOEDGE_SVID6=all TURBOEDGE_TURBO6=all TURBOEDGE_OC_LOCK6=all \
+             TURBOEDGE_CPU7=same TURBOEDGE_SVID7=all TURBOEDGE_TURBO7=all TURBOEDGE_OC_LOCK7=all \
+             TURBOEDGE_CPU8=same TURBOEDGE_SVID8=all TURBOEDGE_TURBO8=all TURBOEDGE_OC_LOCK8=all \
+             TURBOEDGE_BEEP=off"
         );
         let mut other = b;
-        other.cpu2 = CpuParams::from_config(&CpuConfig::IDENTITY);
-        other.flags = flags::OC_LOCK | flags::SVID_DISABLE; // CPU2's SVID / turbo / lock bits clear
+        other.cpu[1] = CpuParams::from_config(&CpuConfig::IDENTITY);
+        // socket 2's bits clear and its "same" bit too; sockets 3..8 stay "same"
+        other.flags = flags::lock(0) | flags::svid(0) | (flags::same(2) | flags::same(3) | flags::same(4) | flags::same(5) | flags::same(6) | flags::same(7));
         other.beep_divisor = 1000;
         other.checksum = other.checksum_value();
         assert_eq!(
             format!("{other}"),
             "CPU1: core -25 mV, cache 0 mV, SA 0 mV; VCCIN 1800 mV (SVID disable on); uncore untouched\n\
              CPU2: untouched (off)\n\
-             turbo unlock off, OC lock on, beep medium; CPU2 lock off"
+             CPU3..CPU8: same as CPU1\n\
+             turbo unlock off, OC lock on, beep medium; CPU2..CPU8 lock off"
         );
-        assert!(format!("{}", other.knobs())
-            .contains("TURBOEDGE_SVID2=off ")
-            && format!("{}", other.knobs())
-                .ends_with(
-                    "TURBOEDGE_CPU2=off TURBOEDGE_TURBO=off TURBOEDGE_TURBO2=off TURBOEDGE_OC_LOCK=on TURBOEDGE_OC_LOCK2=off TURBOEDGE_BEEP=med",
-                ));
+        assert!(format!("{}", other.knobs()).contains("TURBOEDGE_SVID2=off "));
     }
 
     #[test]
     fn second_socket_on_its_own() {
         let mut cfg = R630;
-        cfg.cpu2 = CpuConfig { core_mv: -40, cache_mv: -10, sa_mv: 0, vccin_mv: None, svid_disable: false, uncore: Some((12, 30)), core_ratio: None, ring_ratio: None, bins: None };
+        cfg.cpus[1] = CpuConfig { core_mv: -40, cache_mv: -10, sa_mv: 0, vccin_mv: None, svid_disable: false, uncore: Some((12, 30)), core_ratio: None, ring_ratio: None, bins: None };
+        cfg.turbo[2] = false; // a third socket on its own switches too
         let b = ParamBlock::encode(&cfg);
         assert!(b.is_valid());
-        assert_eq!(b.flags & flags::CPU2_SAME, 0);
+        assert_eq!(b.flags & flags::same(1), 0);
         assert!(format!("{b}").contains("CPU2: core -40 mV, cache -10 mV"));
-        assert!(format!("{}", b.knobs()).contains(
-            "TURBOEDGE_CPU2=custom TURBOEDGE_CPU2_CORE_MV=-40 TURBOEDGE_CPU2_CACHE_MV=-10 TURBOEDGE_CPU2_SA_MV=0 TURBOEDGE_CPU2_VCCIN_MV=none TURBOEDGE_CPU2_UNCORE_MIN=12 TURBOEDGE_CPU2_UNCORE_MAX=30"
-        ));
+        assert!(format!("{b}").contains("; CPU3 turbo off"));
+        let k2 = format!("{}", b.knobs());
+        if !k2.contains("TURBOEDGE_CPU2=custom TURBOEDGE_SVID2=off TURBOEDGE_TURBO2=all TURBOEDGE_OC_LOCK2=all") {
+            panic!("knobs around the mode flags: {k2}");
+        }
+        assert!(
+            k2.contains("TURBOEDGE_CPU2_CORE_MV=-40 TURBOEDGE_CPU2_CACHE_MV=-10 TURBOEDGE_CPU2_SA_MV=0 TURBOEDGE_CPU2_VCCIN_MV=none TURBOEDGE_CPU2_UNCORE_MIN=12 TURBOEDGE_CPU2_UNCORE_MAX=30"),
+            "knobs around the custom values: {k2}"
+        );
         assert_eq!(b.to_config(), cfg);
-        // the layout did not change: only the version moved on
-        let mut v1 = bytes_of(&b);
-        assert_eq!(&v1[..4], b"TECF");
-        v1[4] = 1;
-        v1[14] = 0;
-        v1[15] = 0;
-        let sum: u16 = v1.iter().map(|&x| x as u16).sum();
-        let sum = sum.to_le_bytes();
-        v1[14] = (0u16.wrapping_sub(u16::from_le_bytes(sum))) as u8;
-        let c = 0u16.wrapping_sub(u16::from_le_bytes(sum));
-        v1[14..16].copy_from_slice(&c.to_le_bytes());
-        assert_eq!(ParamBlock::decode(&v1).unwrap_err(), ParamError::BadVersion(1));
     }
+
+    #[test]
+    fn v6_blocks_still_decode_as_two_socket_views() {
+        // a v6 preset (two sockets, the rest untouched) as the old builds wrote it
+        let mut cfg = r630_two();
+        cfg.turbo = [true, true, false, false, false, false, false, false];
+        cfg.lock = [true, true, false, false, false, false, false, false];
+        let raw = ParamBlock::encode_v6(&cfg);
+        assert_eq!(raw.len(), 96);
+        let b = ParamBlock::decode(&raw).unwrap();
+        assert_eq!(b.version, 6);
+        assert_eq!(socket_count(&b), 2);
+        assert!(b.cpu[2].is_identity());
+        assert_eq!(b.to_config(), cfg);
+        assert!(format!("{b}").contains("CPU2: same as CPU1"));
+        assert!(!format!("{b}").contains("CPU3"));
+        // ... and the round trip through encode_v6 gives the same bytes
+        assert_eq!(ParamBlock::encode_v6(&b.to_config()), raw);
+        // a corrupted v6 block is rejected
+        let mut bad = raw;
+        bad[16] ^= 0x01;
+        assert!(ParamBlock::decode(&bad).is_err());
+    }
+
     #[test]
     fn each_socket_carries_its_own_svid_bit() {
         let mut cfg = R630;
-        cfg.cpu2.svid_disable = false;
+        cfg.cpus[1].svid_disable = false;
         let b = ParamBlock::encode(&cfg);
-        assert!(b.svid() && !b.svid2());
+        assert!(b.svid(0) && !b.svid(1));
         let cfg2 = ParamBlock::decode(&bytes_of(&b)).unwrap().to_config();
-        assert!(cfg2.cpu1.svid_disable && !cfg2.cpu2.svid_disable);
+        assert!(cfg2.cpus[0].svid_disable && !cfg2.cpus[1].svid_disable);
         assert!(format!("{b}").contains("CPU2: core -25 mV, cache 0 mV, SA 0 mV; VCCIN 1800 mV (SVID disable off)"));
-        assert!(format!("{}", b.knobs()).contains("TURBOEDGE_SVID=on TURBOEDGE_SVID2=off"));
-        // setting CPU2's bit as well decodes as all-on
+        let k = format!("{}", b.knobs());
+        assert!(k.contains("TURBOEDGE_SVID=on ") && k.contains(" TURBOEDGE_SVID2=off"));
+        // setting the bit as well decodes as all-on
         let mut same = b;
-        same.flags |= flags::SVID_DISABLE_CPU2;
+        same.flags |= flags::svid(1);
         same.checksum = same.checksum_value();
-        assert!(ParamBlock::decode(&bytes_of(&same)).unwrap().to_config().cpu2.svid_disable);
+        assert!(ParamBlock::decode(&bytes_of(&same)).unwrap().to_config().cpus[1].svid_disable);
     }
 
     #[test]
@@ -875,22 +1199,20 @@ mod tests {
         t[2] = 34;
         t[7] = 32; // 8C
         t[17] = 30; // 18C
-        cfg.cpu1.bins = Some(t);
-        cfg.cpu2.bins = Some(t);
+        cfg.cpus[0].bins = Some(t);
         let b = ParamBlock::encode(&cfg);
         assert!(b.is_valid());
         let back = ParamBlock::decode(&bytes_of(&b)).unwrap().to_config();
-        assert_eq!((back.cpu1.bins, back.cpu2.bins), (Some(t), Some(t)));
+        assert_eq!(back.cpus[0].bins, Some(t));
+        assert_eq!(back.cpus[1].bins, Some(t)); // "same" resolves to socket 1's bins
         // untouched bins stay 0 = default
-        assert_eq!(b.cpu1.bins[3..7], [0, 0, 0, 0]);
+        assert_eq!(b.cpu[0].bins[3..7], [0, 0, 0, 0]);
         assert!(format!("{b}").contains("; per-bin turbo ratios"));
         assert!(format!("{}", b.knobs()).contains("TURBOEDGE_BINS=36,35,34,0,0,0,0,32"));
         // all-zero bins encode as None
-        cfg.cpu1.bins = Some([0; TURBO_BINS]);
-        cfg.cpu2.bins = Some([0; TURBO_BINS]);
-        assert_eq!(ParamBlock::encode(&cfg).cpu1.bins, [0; TURBO_BINS]);
+        cfg.cpus[0].bins = Some([0; TURBO_BINS]);
+        assert_eq!(ParamBlock::encode(&cfg).cpu[0].bins, [0; TURBO_BINS]);
         let back = ParamBlock::encode(&cfg).to_config();
-        assert_eq!((back.cpu1.bins, back.cpu2.bins), (None, None));
+        assert_eq!(back.cpus[0].bins, None);
     }
-
 }

@@ -7,6 +7,11 @@
 //!   TURBOEDGE_CORE_MV=-30 TURBOEDGE_UNCORE_MIN=12 TURBOEDGE_UNCORE_MAX=33 \
 //!   cargo build --release
 //!
+//! Sockets 2..=8 mirror socket 1 until addressed (`TURBOEDGE_CPUk same|off|
+//! custom` with its own `TURBOEDGE_CPUk_*` values; `TURBOEDGE_SVIDk`,
+//! `TURBOEDGE_TURBOk` and `TURBOEDGE_OC_LOCKk` default to `all` = follow
+//! socket 1). Slots 3.. simply stay absent on a 2-socket machine.
+//!
 //! The finished configuration is also what the driver exports as its `TECF`
 //! parameter block (`turboedge_core::params`), so `dellimg params` can read a
 //! driver back and print exactly the knobs shown here.
@@ -107,29 +112,35 @@ fn main() {
         "TURBOEDGE_SA_MV",
         "TURBOEDGE_VCCIN_MV",
         "TURBOEDGE_SVID",
-        "TURBOEDGE_SVID2",
         "TURBOEDGE_UNCORE_MIN",
         "TURBOEDGE_UNCORE_MAX",
         "TURBOEDGE_RATIO",
         "TURBOEDGE_RING",
         "TURBOEDGE_BINS",
-        "TURBOEDGE_CPU2",
-        "TURBOEDGE_CPU2_CORE_MV",
-        "TURBOEDGE_CPU2_CACHE_MV",
-        "TURBOEDGE_CPU2_SA_MV",
-        "TURBOEDGE_CPU2_VCCIN_MV",
-        "TURBOEDGE_CPU2_UNCORE_MIN",
-        "TURBOEDGE_CPU2_UNCORE_MAX",
-        "TURBOEDGE_CPU2_RATIO",
-        "TURBOEDGE_CPU2_RING",
-        "TURBOEDGE_CPU2_BINS",
         "TURBOEDGE_TURBO",
-        "TURBOEDGE_TURBO2",
         "TURBOEDGE_OC_LOCK",
-        "TURBOEDGE_OC_LOCK2",
         "TURBOEDGE_BEEP",
     ] {
         println!("cargo::rerun-if-env-changed={key}");
+    }
+    for k in 2..=8 {
+        for key in [
+            "",
+            "_CORE_MV",
+            "_CACHE_MV",
+            "_SA_MV",
+            "_VCCIN_MV",
+            "_UNCORE_MIN",
+            "_UNCORE_MAX",
+            "_RATIO",
+            "_RING",
+            "_BINS",
+        ] {
+            println!("cargo::rerun-if-env-changed=TURBOEDGE_CPU{k}{key}");
+        }
+        println!("cargo::rerun-if-env-changed=TURBOEDGE_SVID{k}");
+        println!("cargo::rerun-if-env-changed=TURBOEDGE_TURBO{k}");
+        println!("cargo::rerun-if-env-changed=TURBOEDGE_OC_LOCK{k}");
     }
 
     println!("cargo::rustc-env=TURBOEDGE_CORE_MV={}", checked("TURBOEDGE_CORE_MV", env_or("TURBOEDGE_CORE_MV", "-25"), -1000, 1000));
@@ -140,12 +151,6 @@ fn main() {
     // The SVID flag rides on the VCCIN command: without a VCCIN there is nothing to ride on.
     let svid = if vccin == "none" { "0".to_string() } else { choice("TURBOEDGE_SVID", "on", &[("on", "1"), ("off", "0")]) };
     println!("cargo::rustc-env=TURBOEDGE_SVID={svid}");
-    // The second socket's own SVID bit; `all` follows TURBOEDGE_SVID.
-    let svid2 = match env_or("TURBOEDGE_SVID2", "all").as_str() {
-        "all" => svid.clone(),
-        v => choice("TURBOEDGE_SVID2", v, &[("on", "1"), ("off", "0")]),
-    };
-    println!("cargo::rustc-env=TURBOEDGE_SVID2={svid2}");
     println!("cargo::rustc-env=TURBOEDGE_UNCORE_MIN={}", checked_opt("TURBOEDGE_UNCORE_MIN", "none", 8, 63));
     println!("cargo::rustc-env=TURBOEDGE_UNCORE_MAX={}", checked_opt("TURBOEDGE_UNCORE_MAX", "none", 8, 63));
     // All-core / ring ratio requests; none = the fused maximum (the unlock).
@@ -154,32 +159,58 @@ fn main() {
     // Per-bin turbo ratios, up to 18 comma-separated values (1C.., trailing
     // bins inherit the last value given; 0 in between = the default).
     println!("cargo::rustc-env=TURBOEDGE_BINS={}", checked_bins("TURBOEDGE_BINS"));
-    let cpu2 = choice("TURBOEDGE_CPU2", "same", &[("same", "same"), ("off", "off"), ("custom", "custom")]);
-    println!("cargo::rustc-env=TURBOEDGE_CPU2={cpu2}");
-    // The second socket's own values, for TURBOEDGE_CPU2=custom (SVID is shared).
-    println!("cargo::rustc-env=TURBOEDGE_CPU2_CORE_MV={}", checked("TURBOEDGE_CPU2_CORE_MV", env_or("TURBOEDGE_CPU2_CORE_MV", "0"), -1000, 1000));
-    println!("cargo::rustc-env=TURBOEDGE_CPU2_CACHE_MV={}", checked("TURBOEDGE_CPU2_CACHE_MV", env_or("TURBOEDGE_CPU2_CACHE_MV", "0"), -1000, 1000));
-    println!("cargo::rustc-env=TURBOEDGE_CPU2_SA_MV={}", checked("TURBOEDGE_CPU2_SA_MV", env_or("TURBOEDGE_CPU2_SA_MV", "0"), -1000, 1000));
-    println!("cargo::rustc-env=TURBOEDGE_CPU2_VCCIN_MV={}", checked_opt("TURBOEDGE_CPU2_VCCIN_MV", "none", 1000, 2500));
-    println!("cargo::rustc-env=TURBOEDGE_CPU2_UNCORE_MIN={}", checked_opt("TURBOEDGE_CPU2_UNCORE_MIN", "none", 8, 63));
-    println!("cargo::rustc-env=TURBOEDGE_CPU2_UNCORE_MAX={}", checked_opt("TURBOEDGE_CPU2_UNCORE_MAX", "none", 8, 63));
-    println!("cargo::rustc-env=TURBOEDGE_CPU2_RATIO={}", checked_opt("TURBOEDGE_CPU2_RATIO", "none", 8, 120));
-    println!("cargo::rustc-env=TURBOEDGE_CPU2_RING={}", checked_opt("TURBOEDGE_CPU2_RING", "none", 8, 120));
-    println!("cargo::rustc-env=TURBOEDGE_CPU2_BINS={}", checked_bins("TURBOEDGE_CPU2_BINS"));
     let turbo = choice("TURBOEDGE_TURBO", "on", &[("on", "1"), ("off", "0")]);
     println!("cargo::rustc-env=TURBOEDGE_TURBO={turbo}");
-    // The second socket's own switches; `all` follows the first socket's.
-    let turbo2 = match env_or("TURBOEDGE_TURBO2", "all").as_str() {
-        "all" => turbo.clone(),
-        v => choice("TURBOEDGE_TURBO2", v, &[("on", "1"), ("off", "0")]),
-    };
-    println!("cargo::rustc-env=TURBOEDGE_TURBO2={turbo2}");
     let lock = choice("TURBOEDGE_OC_LOCK", "on", &[("on", "1"), ("off", "0")]);
     println!("cargo::rustc-env=TURBOEDGE_OC_LOCK={lock}");
-    let lock2 = match env_or("TURBOEDGE_OC_LOCK2", "all").as_str() {
-        "all" => lock.clone(),
-        v => choice("TURBOEDGE_OC_LOCK2", v, &[("on", "1"), ("off", "0")]),
-    };
-    println!("cargo::rustc-env=TURBOEDGE_OC_LOCK2={lock2}");
+
+    // Sockets 2..=8. `all` on SVIDk/TURBOk/LOCKk resolves to socket 1's value.
+    for k in 2..=8 {
+        let key = |suffix: &str| format!("TURBOEDGE_CPU{k}{suffix}");
+        let mode = choice(&key(""), "same", &[("same", "same"), ("off", "off"), ("custom", "custom")]);
+        println!("cargo::rustc-env=TURBOEDGE_CPU{k}={mode}");
+        println!(
+            "cargo::rustc-env=TURBOEDGE_CPU{k}_CORE_MV={}",
+            checked(&key("_CORE_MV"), env_or(&key("_CORE_MV"), "0"), -1000, 1000)
+        );
+        println!(
+            "cargo::rustc-env=TURBOEDGE_CPU{k}_CACHE_MV={}",
+            checked(&key("_CACHE_MV"), env_or(&key("_CACHE_MV"), "0"), -1000, 1000)
+        );
+        println!(
+            "cargo::rustc-env=TURBOEDGE_CPU{k}_SA_MV={}",
+            checked(&key("_SA_MV"), env_or(&key("_SA_MV"), "0"), -1000, 1000)
+        );
+        println!(
+            "cargo::rustc-env=TURBOEDGE_CPU{k}_VCCIN_MV={}",
+            checked_opt(&key("_VCCIN_MV"), "none", 1000, 2500)
+        );
+        println!(
+            "cargo::rustc-env=TURBOEDGE_CPU{k}_UNCORE_MIN={}",
+            checked_opt(&key("_UNCORE_MIN"), "none", 8, 63)
+        );
+        println!(
+            "cargo::rustc-env=TURBOEDGE_CPU{k}_UNCORE_MAX={}",
+            checked_opt(&key("_UNCORE_MAX"), "none", 8, 63)
+        );
+        println!("cargo::rustc-env=TURBOEDGE_CPU{k}_RATIO={}", checked_opt(&key("_RATIO"), "none", 8, 120));
+        println!("cargo::rustc-env=TURBOEDGE_CPU{k}_RING={}", checked_opt(&key("_RING"), "none", 8, 120));
+        println!("cargo::rustc-env=TURBOEDGE_CPU{k}_BINS={}", checked_bins(&key("_BINS")));
+        let svid_k = match env_or(&format!("TURBOEDGE_SVID{k}"), "all").as_str() {
+            "all" => svid.clone(),
+            v => choice(&format!("TURBOEDGE_SVID{k}"), v, &[("on", "1"), ("off", "0")]),
+        };
+        println!("cargo::rustc-env=TURBOEDGE_SVID{k}={svid_k}");
+        let turbo_k = match env_or(&format!("TURBOEDGE_TURBO{k}"), "all").as_str() {
+            "all" => turbo.clone(),
+            v => choice(&format!("TURBOEDGE_TURBO{k}"), v, &[("on", "1"), ("off", "0")]),
+        };
+        println!("cargo::rustc-env=TURBOEDGE_TURBO{k}={turbo_k}");
+        let lock_k = match env_or(&format!("TURBOEDGE_OC_LOCK{k}"), "all").as_str() {
+            "all" => lock.clone(),
+            v => choice(&format!("TURBOEDGE_OC_LOCK{k}"), v, &[("on", "1"), ("off", "0")]),
+        };
+        println!("cargo::rustc-env=TURBOEDGE_OC_LOCK{k}={lock_k}");
+    }
     println!("cargo::rustc-env=TURBOEDGE_BEEP={}", choice("TURBOEDGE_BEEP", "off", &[("low", "4000"), ("med", "1000"), ("high", "256"), ("off", "0")]));
 }
