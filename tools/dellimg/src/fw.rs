@@ -28,6 +28,10 @@ pub fn ap_startup_intact(img: &[u8], outer_off: usize) -> bool {
 /// How the 16 MB image is mapped in the FIT entry addresses (0xFFD78C60 = offset 0xD78C60).
 pub const FLASH_BASE: u32 = 0xFF00_0000;
 pub const MICROCODE_SCAN: Range<usize> = 0xC0_0000..0xF9_0000;
+/// The Haswell-EP CPUID family whose flash patches must go for the unlock:
+/// 306F2 = production stepping, 306F3/306F4 = ES/QS steppings (the same
+/// gate the driver and freecableguy/v3x4 accept).
+pub const HASWELL_EP_CPUIDS: [u32; 3] = [0x306F2, 0x306F3, 0x306F4];
 pub const FIT_SCAN_START: usize = 0xF0_0000;
 /// Dell `.hdr` payload: a "$RBU" header (0x54 bytes on every 13G package),
 /// then the BIOS image, then a trailer.

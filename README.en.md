@@ -4,7 +4,7 @@
 
 **🚀 The first publicly available turbo-unlock patch for Dell PowerEdge servers** (all-core unlock/undervolt for PowerEdge × Xeon E5 v3 — no public solution existed before)
 
-**All-core turbo unlock, FIVR/SVID undervolt and uncore tuning for Intel Xeon E5 v3 (Haswell-EP, CPUID 0x306F2) on Dell PowerEdge 13G servers — R430 / T430 / R630 / T630 / M630 / FC430 / FC630 / C4130 / C6320 and their siblings.**
+**All-core turbo unlock, FIVR/SVID undervolt and uncore tuning for Intel Xeon E5 v3 (Haswell-EP, CPUID 306F2/F3/F4 — production plus ES/QS steppings) on Dell PowerEdge 13G servers — R430 / T430 / R630 / T630 / M630 / FC430 / FC630 / C4130 / C6320 and their siblings.**
 
 Scope: **the unlock/undervolt is 13G + E5 v3 only**. The 12G (Rx20) and 11G (Rx10) images do not get the unlock — `dellimg` only inserts `NvmExpressDxe` into them (legacy BIOS with the EFIL UEFI compatibility layer, nothing overclocking-related).
 
@@ -23,13 +23,13 @@ A clean-room Rust rewrite of the closed-source `ser8989` DXETurboHack driver (S3
 | `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, the `TECF` parameter-block format — 24 unit tests aligned to hardware-validated builds |
 | `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Up to 8 independently parameterized sockets, **no ConOut by design**, MP-Services-only DEPEX |
 | `src/turboedge-efi` | UEFI Shell application: runtime tuning and per-socket diagnostics from a USB stick |
-| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official packages, insert `NvmExpressDxe` / driver FFS files, erase the 306F2 microcode and repair the FIT, `bake`/`tune`/`verify` — 26 unit tests |
+| `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official packages, insert `NvmExpressDxe` / driver FFS files, erase the 306F2 microcode and repair the FIT, `bake`/`tune`/`verify` — 27 unit tests |
 | `tools/nvmexpressdxe` | `NvmExpressDxe` driver variants selectable through `dellimg --nvme` ([provenance](tools/nvmexpressdxe/README.md)) |
 
 ## Quick start
 
 ```bash
-# host-side unit tests: 24 in turboedge-core, 26 in dellimg
+# host-side unit tests: 24 in turboedge-core, 27 in dellimg
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -51,9 +51,9 @@ The default build in `dist/` (identical sources give identical bytes; a driver b
 
 | file | sha256 |
 |---|---|
-| `turboedge-dxe.efi` | `66157585295e8267ae00639ed16a04c0cc7473a6511a1fe66fc306012c262175` |
-| `turboedge-dxe.ffs` | `b729b51dcf890048cb15e8dc1cd547ae9bf0c9a8e350cf342732c9d45e066f1d` |
-| `turboedge.efi` | `eeb83ebc8b0b1a87b74adcc2854b39782640007b0b19ff3e2323846013cc4574` |
+| `turboedge-dxe.efi` | `17dc94f2551c58c22944ee6d1f25506a83c4d239e5a9e4ab0cc0ca06dab7b439` |
+| `turboedge-dxe.ffs` | `8958a3998be45ede4c17d111390a29e6743a480ac39ac6e31ac7756365f04814` |
+| `turboedge.efi` | `8ba6a6eb515ac2f959dfd15e7c994fe12ef29982bc7aa0e9cdc8eab6556c3e8a` |
 
 ### Driver parameters
 
@@ -91,7 +91,7 @@ A knob without a socket number applies to socket 1, and every socket not address
 | `--nvme 5\|4\|small\|min` | insert that `NvmExpressDxe` variant; any `NvmExpressDxe` already in the image is removed first |
 | `--nvme-fv <N>` / `--ffs-fv <N>` | volumes receiving `--nvme` / `--ffs` (13G: compressed DXE volumes 1/2 + outer FV 0; 12G/11G: the embedded DXE volume 1) |
 | `--ffs <path>` | insert a driver FFS; an existing TurboEdge DXE is listed with its parameters and replaced after a prompt |
-| `--fit-patch` | 13G: erase the 306F2 microcode + repair the FIT (implied by `--ffs`) |
+| `--fit-patch` | 13G: erase the Haswell-EP-family microcodes (306F2/F3/F4) + repair the FIT (implied by `--ffs`) |
 | `--brand` / `--no-brand` | the POST banner's model line changes `PowerEdge` to `TurboEdge` — same length, in place, **on by default** (see [docs/faq.md](docs/faq.md)) |
 | `--hdr-out <path>` | also write the `$RBU` `.hdr` wrapper (Dell's signature becomes invalid; flash the raw image) |
 | `--yes` | answer the overwrite prompt with yes (for scripts) |

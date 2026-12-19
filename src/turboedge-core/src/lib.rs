@@ -33,8 +33,11 @@ pub const MSR_TURBO_RATIO_LIMIT_SECONDARY: u32 = 0x1AE;
 pub const MSR_TURBO_RATIO_ACTIVATION: u32 = 0x1AF;
 pub const MSR_UNCORE_RATIO_LIMIT: u32 = 0x620;
 
-/// The only CPUID (family 6, model 0x3F, stepping 2) this exploit supports.
-pub const CPUID_HASWELL_EP_PRODUCTION: u32 = 0x306F2;
+/// The CPUIDs this exploit supports: `0x306F2` is the Haswell-EP production
+/// stepping; `0x306F3`/`0x306F4` are its ES/QS steppings — the same gate the
+/// freecableguy/v3x4 unlock accepts. Anything else (Broadwell `406F1`
+/// included) is refused.
+pub const CPUID_HASWELL_EP: [u32; 3] = [0x306F2, 0x306F3, 0x306F4];
 /// MSR_FLEX_RATIO bit 20: overclocking lock (sticky until reset).
 pub const OC_LOCK_BIT: u32 = 1 << 20;
 
@@ -448,11 +451,14 @@ impl fmt::Display for PreconditionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PreconditionError::WrongCpu { cpuid } => {
-                write!(f, "not the correct processor model (CPUID {cpuid:#x}, want {CPUID_HASWELL_EP_PRODUCTION:#x})")
+                write!(
+                    f,
+                    "not the correct processor model (CPUID {cpuid:#x}, want one of 306F2/306F3/306F4 — Haswell-EP production and ES/QS steppings)"
+                )
             }
             PreconditionError::MicrocodeLoaded { revision } => write!(
                 f,
-                "microcode update detected (IA32_BIOS_SIGN_ID rev {revision:#x}, want 0 — remove the 306F2 patch from flash)"
+                "microcode update detected (IA32_BIOS_SIGN_ID rev {revision:#x}, want 0 — remove the Haswell-EP patches from flash)"
             ),
             PreconditionError::OcLockSet => write!(
                 f,
@@ -464,7 +470,7 @@ impl fmt::Display for PreconditionError {
 
 /// Evaluate the three ser8989 preconditions from observed register values.
 pub fn check_preconditions(cpuid_eax1: u32, msr_8b_hi: u32, msr_194: u32) -> Result<(), PreconditionError> {
-    if cpuid_eax1 != CPUID_HASWELL_EP_PRODUCTION {
+    if !CPUID_HASWELL_EP.contains(&cpuid_eax1) {
         return Err(PreconditionError::WrongCpu { cpuid: cpuid_eax1 });
     }
     if msr_8b_hi != 0 {
@@ -652,7 +658,10 @@ mod tests {
 
     #[test]
     fn preconditions_match_ser8989() {
+        // the whole Haswell-EP family passes: production + ES/QS steppings
         assert_eq!(check_preconditions(0x306F2, 0, 0), Ok(()));
+        assert_eq!(check_preconditions(0x306F3, 0, 0), Ok(()));
+        assert_eq!(check_preconditions(0x306F4, 0, 0), Ok(()));
         assert_eq!(
             check_preconditions(0x406F1, 0, 0),
             Err(PreconditionError::WrongCpu { cpuid: 0x406F1 })
@@ -661,7 +670,7 @@ mod tests {
             check_preconditions(0x306F2, 0x24, 0),
             Err(PreconditionError::MicrocodeLoaded { revision: 0x24 })
         );
-        assert_eq!(check_preconditions(0x306F2, 0, 1 << 20), Err(PreconditionError::OcLockSet));
+        assert_eq!(check_preconditions(0x306F4, 0, 1 << 20), Err(PreconditionError::OcLockSet));
     }
 
     #[test]

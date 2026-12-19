@@ -75,8 +75,8 @@ transforms:
                          after existing files); a TurboEdge DXE already in the
                          image is reported with its parameters and replaced
   --ffs-fv <N>           volume receiving --ffs (default 2 on 13G, 1 on EFI)
-  --fit-patch            erase the 306F2 microcode + repair the FIT (implied
-                         by --ffs; 13G images only)
+  --fit-patch            erase the Haswell-EP-family microcodes (306F2/F3/F4)
+                         + repair the FIT (implied by --ffs; 13G images only)
   --brand / --no-brand   the model strings in the platform table (the source
                          of the POST banner line next to the BIOS version and
                          the iDRAC IP) change \"PowerEdge\" to \"TurboEdge\"
@@ -495,12 +495,17 @@ fn cmd_image(a: &Args) -> i32 {
     if !is_efi && (a.ffs.is_some() || a.fit_patch) {
         let AnyImage::Gen13(im) = &mut image else { unreachable!() };
         match fit_patch(&mut im.img) {
-            Ok(FitOutcome::Erased { rev, off, size, fit_off, entry }) => {
-                println!("--fit-patch: erased the 306F2 microcode (rev {rev:#x}) at {off:#x} ({size:#x} bytes), removed FIT entry {entry} in the FIT at {fit_off:#x}");
+            Ok(FitOutcome::Erased { patches, fit_off }) => {
+                for p in &patches {
+                    println!(
+                        "--fit-patch: erased the {:#x} microcode (rev {:#x}) at {:#x} ({:#x} bytes), removed FIT entry {} in the FIT at {fit_off:#x}",
+                        p.cpuid, p.rev, p.off, p.size, p.entry
+                    );
+                }
                 changed = true;
             }
             Ok(FitOutcome::AlreadyAbsent) => println!(
-                "--fit-patch: ALREADY DONE - the 306F2 microcode is absent and no FIT entry refers to it (erased by an earlier run, or never present); FIT untouched"
+                "--fit-patch: ALREADY DONE - no Haswell-EP (306F2/F3/F4) microcode is present and no FIT entry refers to one (erased by an earlier run, or never present); FIT untouched"
             ),
             Err(e) => die(format!("--fit-patch: {e}")),
         }

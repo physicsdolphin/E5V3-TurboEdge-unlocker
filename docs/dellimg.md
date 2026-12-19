@@ -38,7 +38,7 @@ dellimg verify <image.bin>...
 | `--nvme-fv <N>` | 接收 `--nvme` 的卷（默认 1）。13G 镜像：1、2、… 是压缩 DXE 卷，0 是外层 FV；12G/11G EFIL 镜像：1、… 是内嵌 DXE 卷（通常只有卷 1） |
 | `--ffs <path>` | 把驱动 FFS 插入 `--ffs-fv`（放在已有文件之后的自由空间）。镜像里已有 TurboEdge DXE 时：先列出其参数，确认后替换（`--yes` 跳过询问）。13G 上隐含 `--fit-patch` |
 | `--ffs-fv <N>` | 接收 `--ffs` 的卷（13G 默认 2，EFIL 默认 1） |
-| `--fit-patch` | 擦除 306F2 微码 + 修复 FIT 表（仅 13G；`--ffs` 隐含此步）。这是唯一的永久 flash 改动，刷回官方镜像即还原 |
+| `--fit-patch` | 擦除 Haswell-EP 家族微码（306F2 量产步进 + 306F3/F4 ES/QS 步进）+ 修复 FIT 表（仅 13G；`--ffs` 隐含此步）。这是唯一的永久 flash 改动，刷回官方镜像即还原。406F1（Broadwell）补丁不动——那是 v4 应急亮机的机制 |
 | `--brand` / `--no-brand` | 平台表（`DpiPlatformIdPei`，POST 横幅行——与 BIOS 版本、iDRAC IP 同行显示——的字符串来源）里 `PowerEdge` → `TurboEdge`：等长原位覆写，**默认开启**；`--no-brand` 保持原样。其余任何模块的字符串一律不动（PK 证书里的 ASCII "Dell UEFI PK PowerEdge" 也不碰） |
 | `--hdr-out <path>` | 额外写出改后的 `$RBU` `.hdr` 包装（原始头 + 改后镜像 + 原始尾）。**Dell 签名失效**——请刷裸镜像，别指望厂商升级流程接受 `.hdr`。需要输入本身带 `$RBU` 包装 |
 | `--nvme-dir <dir>` | `NvmExpressDxe` 变体目录。默认自动发现：当前目录或可执行文件上溯路径里的 `tools/nvmexpressdxe`（即仓库布局） |

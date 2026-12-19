@@ -691,7 +691,7 @@ fn socket_diagnostics(out: &mut Out, idx: usize) {
 
     out.str("  CPUID(1).EAX : 0x");
     out.u32_hex(cpuid);
-    out.str(if cpuid == turboedge_core::CPUID_HASWELL_EP_PRODUCTION { "" } else { "  (NOT Haswell-EP 306F2!)" });
+    out.str(if turboedge_core::CPUID_HASWELL_EP.contains(&cpuid) { "" } else { "  (NOT Haswell-EP 306F2/F3/F4!)" });
     out.str("\n  microcode rev : 0x");
     out.u32_hex(uc_rev);
     out.str(if uc_rev == 0 { " (base ROM — exploit-ready)" } else { " (patch loaded — REMOVE 306F2 from flash)" });

@@ -4,7 +4,7 @@
 
 **🚀 全网首发 Dell 服务器鸡血补丁**（Dell PowerEdge × Xeon E5 v3 的全核解锁/降压，此前无公开可用方案）
 
-**Intel Xeon E5 v3（Haswell-EP，CPUID 0x306F2）在 Dell PowerEdge 13G 服务器上的全核倍频解锁、FIVR/SVID 降压与 uncore 调节 —— R430 / T430 / R630 / T630 / M630 / FC430 / FC630 / C4130 / C6320 及同门机型。**
+**Intel Xeon E5 v3（Haswell-EP，CPUID 306F2/F3/F4——量产步进 + ES/QS 步进）在 Dell PowerEdge 13G 服务器上的全核倍频解锁、FIVR/SVID 降压与 uncore 调节 —— R430 / T430 / R630 / T630 / M630 / FC430 / FC630 / C4130 / C6320 及同门机型。**
 
 范围说明：**解锁/降压仅适用于 13G + E5 v3**。12G（Rx20）/ 11G（Rx10）不参与解锁与降压——`dellimg` 对它们只做 `NvmExpressDxe` 插入（老式 BIOS + EFIL UEFI 兼容层，与超频无关）。
 
@@ -23,13 +23,13 @@
 | `src/turboedge-core` | `no_std` 协议库：OC mailbox 命令、电压/SVID 编码、MSR 计划、前条件检查、`TECF` 参数块格式——24 个单元测试对齐真机验证过的载荷 |
 | `src/turboedge-dxe` | UEFI boot-service 驱动，BIOS 注入用的 FFS 载荷。最多 8 路独立参数、**设计上不碰 ConOut**、DEPEX 仅依赖 MP Services |
 | `src/turboedge-efi` | UEFI Shell 应用：从 U 盘做运行时调参与逐路诊断 |
-| `tools/dellimg` | 跨平台 Rust 镜像管线，单一二进制：读官方升级包、提取镜像、插入 `NvmExpressDxe` / 驱动 FFS、擦除 306F2 微码并修复 FIT、`bake`/`tune`/`verify`——26 个单元测试 |
+| `tools/dellimg` | 跨平台 Rust 镜像管线，单一二进制：读官方升级包、提取镜像、插入 `NvmExpressDxe` / 驱动 FFS、擦除 306F2 微码并修复 FIT、`bake`/`tune`/`verify`——27 个单元测试 |
 | `tools/nvmexpressdxe` | 供 `dellimg --nvme` 选择的 `NvmExpressDxe` 驱动变体（[出处说明](tools/nvmexpressdxe/README.md)） |
 
 ## 快速开始
 
 ```bash
-# 宿主机单元测试：turboedge-core 24 个，dellimg 26 个
+# 宿主机单元测试：turboedge-core 24 个，dellimg 27 个
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -51,9 +51,9 @@ $d verify r630.bin r430.bin
 
 | 文件 | sha256 |
 |---|---|
-| `turboedge-dxe.efi` | `66157585295e8267ae00639ed16a04c0cc7473a6511a1fe66fc306012c262175` |
-| `turboedge-dxe.ffs` | `b729b51dcf890048cb15e8dc1cd547ae9bf0c9a8e350cf342732c9d45e066f1d` |
-| `turboedge.efi` | `eeb83ebc8b0b1a87b74adcc2854b39782640007b0b19ff3e2323846013cc4574` |
+| `turboedge-dxe.efi` | `17dc94f2551c58c22944ee6d1f25506a83c4d239e5a9e4ab0cc0ca06dab7b439` |
+| `turboedge-dxe.ffs` | `8958a3998be45ede4c17d111390a29e6743a480ac39ac6e31ac7756365f04814` |
+| `turboedge.efi` | `8ba6a6eb515ac2f959dfd15e7c994fe12ef29982bc7aa0e9cdc8eab6556c3e8a` |
 
 ### 驱动参数
 
@@ -91,7 +91,7 @@ $d tune dist/turboedge-dxe.ffs my-driver.ffs -- core -50 cache -30 ...       # �
 | `--nvme 5\|4\|small\|min` | 插入该 `NvmExpressDxe` 变体；镜像里已有的 `NvmExpressDxe` 先移除 |
 | `--nvme-fv <N>` / `--ffs-fv <N>` | 接收 `--nvme` / `--ffs` 的卷（13G：压缩 DXE 卷 1/2 + 外层 FV 0；12G/11G：内嵌 DXE 卷 1） |
 | `--ffs <path>` | 插入驱动 FFS；已有 TurboEdge DXE 会列出参数并经确认后替换 |
-| `--fit-patch` | 13G：擦 306F2 微码 + 修 FIT（`--ffs` 隐含） |
+| `--fit-patch` | 13G：擦 Haswell-EP 家族微码（306F2/F3/F4）+ 修 FIT（`--ffs` 隐含） |
 | `--brand` / `--no-brand` | POST 横幅型号行 `PowerEdge` → `TurboEdge`，等长原位、**默认开启**（见 [docs/faq.md](docs/faq.md)） |
 | `--hdr-out <path>` | 同时写 `$RBU` `.hdr` 包装（Dell 签名失效，请刷裸镜像） |
 | `--yes` | 脚本模式自动确认覆盖 |

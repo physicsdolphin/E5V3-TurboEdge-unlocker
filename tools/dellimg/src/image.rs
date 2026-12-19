@@ -645,42 +645,72 @@ impl NvmeSet {
 // ---------------------------------------------------------------------------
 
 pub enum FitOutcome {
-    Erased { rev: u32, off: usize, size: usize, fit_off: usize, entry: usize },
-    /// Nothing to do: the image never carried the patch, or a previous run
-    /// erased it.
+    /// The Haswell-EP family patches found and erased (one record per patch,
+    /// ascending flash order), with the FIT they were dropped from.
+    Erased { patches: Vec<ErasedPatch>, fit_off: usize },
+    /// Nothing to do: the image never carried the patches, or a previous run
+    /// erased them.
     AlreadyAbsent,
 }
 
-/// Erase the 306F2 microcode and drop its FIT entry. Never touches anything
-/// when the microcode is already gone (a repeated `--fit-patch`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ErasedPatch {
+    pub cpuid: u32,
+    pub rev: u32,
+    pub off: usize,
+    pub size: usize,
+    /// The FIT entry index (in the original table) that pointed here.
+    pub entry: usize,
+}
+
+/// Erase every Haswell-EP family microcode patch (306F2 production plus the
+/// 306F3/306F4 ES/QS steppings — the same CPUID gate the driver and
+/// freecableguy/v3x4 accept) and drop their FIT entries. A matching patch
+/// left in flash loads on that stepping and blocks the OC mailbox, so all
+/// three have to go. Never touches anything when none are present (a
+/// repeated `--fit-patch`).
 pub fn fit_patch(img: &mut [u8]) -> Result<FitOutcome, String> {
-    let Some(uc) = list_microcodes(img).into_iter().find(|m| m.cpuid == 0x306F2) else {
+    let patches: Vec<_> = list_microcodes(img)
+        .into_iter()
+        .filter(|m| crate::fw::HASWELL_EP_CPUIDS.contains(&m.cpuid))
+        .collect();
+    if patches.is_empty() {
         return Ok(FitOutcome::AlreadyAbsent);
-    };
-    let fit_off = find_fit(img).ok_or("306F2 microcode present but no FIT table found")?;
+    }
+    let fit_off = find_fit(img).ok_or("Haswell-EP microcode present but no FIT table found")?;
     let n = img[fit_off + 8] as usize;
     let mut table = img[fit_off..fit_off + 16 * n].to_vec();
-    let mut removed = None;
-    for i in 1..n {
+    // drop every FIT entry that targets a family patch; bottom-up so the
+    // earlier indices survive the drains
+    let mut removed: Vec<ErasedPatch> = Vec::new();
+    for i in (1..n).rev() {
         let e = i * 16;
-        if fit_target(rd64(&table, e)) == uc.off {
+        let target = fit_target(rd64(&table, e));
+        if let Some(p) = patches.iter().find(|p| p.off == target) {
+            removed.push(ErasedPatch { cpuid: p.cpuid, rev: p.rev, off: p.off, size: p.size, entry: i });
             table.drain(e..e + 16);
-            removed = Some(i);
-            break;
         }
     }
-    let removed = removed.ok_or("306F2 microcode present but no FIT entry points at it")?;
-    table[8] = (n - 1) as u8;
+    if removed.len() != patches.len() {
+        return Err("Haswell-EP microcode present but some patches have no FIT entry pointing at them".into());
+    }
+    removed.reverse(); // report in original (ascending) entry order
+    table[8] = (n - removed.len()) as u8;
     table[15] = 0; // header checksum byte (offset 15); balances the whole table
     let sum: u64 = table.iter().map(|b| *b as u64).sum();
     table[15] = (0u64.wrapping_sub(sum) & 0xFF) as u8;
     let tlen = table.len();
     img[fit_off..fit_off + tlen].copy_from_slice(&table);
-    img[fit_off + tlen..fit_off + tlen + 16].fill(0); // the vacated entry slot
+    img[fit_off + tlen..fit_off + tlen + 16 * removed.len()].fill(0); // the vacated entry slots
     let check: u64 = img[fit_off..fit_off + 16 * n].iter().map(|b| *b as u64).sum();
     assert_eq!(check & 0xFF, 0, "FIT checksum");
-    img[uc.off..uc.off + uc.size].fill(0xFF);
-    Ok(FitOutcome::Erased { rev: uc.rev, off: uc.off, size: uc.size, fit_off, entry: removed })
+    let mut out = Vec::new();
+    for p in &patches {
+        img[p.off..p.off + p.size].fill(0xFF);
+        out.push(*removed.iter().find(|r| r.off == p.off).unwrap());
+    }
+    out.sort_by_key(|p| p.off);
+    Ok(FitOutcome::Erased { patches: out, fit_off })
 }
 
 #[cfg(test)]
@@ -891,7 +921,10 @@ mod tests {
         assert_eq!(list_microcodes(&img).len(), 1);
 
         match fit_patch(&mut img).unwrap() {
-            FitOutcome::Erased { rev, off, entry, .. } => assert_eq!((rev, off, entry), (0x49, uc, 1)),
+            FitOutcome::Erased { patches, .. } => {
+                assert_eq!(patches.len(), 1);
+                assert_eq!((patches[0].cpuid, patches[0].rev, patches[0].off, patches[0].entry), (0x306F2, 0x49, uc, 1));
+            }
             FitOutcome::AlreadyAbsent => panic!("expected the microcode to be erased"),
         }
         assert!(img[uc..uc + 0x8000].iter().all(|&b| b == 0xFF));
@@ -902,6 +935,53 @@ mod tests {
         assert_eq!(img[fit + 8], 2);
         assert!(img[fit + 32..fit + 48].iter().all(|&b| b == 0));
         // a repeated --fit-patch has nothing to do and changes nothing
+        let before = img.clone();
+        assert!(matches!(fit_patch(&mut img).unwrap(), FitOutcome::AlreadyAbsent));
+        assert_eq!(img, before);
+    }
+
+    /// The whole family goes: a 306F2 and a 306F4 patch (the ES/QS stepping)
+    /// with their own FIT entries — and a 406F1 Broadwell patch that must
+    /// stay (v4 CPUs boot stock for emergency recovery).
+    #[test]
+    fn fit_patch_erases_the_whole_haswell_ep_family_but_touches_broadwell() {
+        let mut img = vec![0xFFu8; IMAGE_SIZE];
+        let (uc2, uc4, ub, fit) = (0xD0_0000usize, 0xD4_0000usize, 0xD8_0000usize, 0xF9_A000usize);
+        for (off, cpuid) in [(uc2, 0x306F2u32), (uc4, 0x306F4), (ub, 0x406F1)] {
+            img[off..off + 0x8000].fill(0);
+            img[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
+            img[off + 4..off + 8].copy_from_slice(&0x49u32.to_le_bytes());
+            img[off + 12..off + 16].copy_from_slice(&cpuid.to_le_bytes());
+            img[off + 20..off + 24].copy_from_slice(&1u32.to_le_bytes());
+            img[off + 32..off + 36].copy_from_slice(&0x8000u32.to_le_bytes());
+        }
+        img[fit..fit + 64].fill(0);
+        img[fit..fit + 8].copy_from_slice(b"_FIT_   ");
+        img[fit + 8] = 4;
+        img[fit + 12..fit + 15].copy_from_slice(&[0x00, 0x01, 0x80]);
+        for (i, off) in [uc2, uc4, ub].into_iter().enumerate() {
+            let e = 16 * (i + 1);
+            img[fit + e..fit + e + 8].copy_from_slice(&((FLASH_BASE as u64) + off as u64).to_le_bytes());
+            img[fit + e + 14] = FIT_TYPE_MICROCODE;
+        }
+        let sum: u64 = img[fit..fit + 64].iter().map(|&b| b as u64).sum();
+        img[fit + 15] = (0u64.wrapping_sub(sum) & 0xFF) as u8;
+
+        match fit_patch(&mut img).unwrap() {
+            FitOutcome::Erased { patches, .. } => {
+                assert_eq!(patches.iter().map(|p| p.cpuid).collect::<Vec<_>>(), vec![0x306F2, 0x306F4]);
+                assert_eq!(patches.iter().map(|p| p.entry).collect::<Vec<_>>(), vec![1, 2]);
+            }
+            FitOutcome::AlreadyAbsent => panic!("expected both family patches to be erased"),
+        }
+        assert!(img[uc2..uc2 + 0x8000].iter().all(|&b| b == 0xFF));
+        assert!(img[uc4..uc4 + 0x8000].iter().all(|&b| b == 0xFF));
+        // the Broadwell patch survives untouched
+        assert!(img[ub..ub + 0x8000].iter().any(|&b| b == 0x49));
+        // its FIT entry stays; both family entries are gone
+        let entries = fit_entries(&img);
+        assert_eq!(entries, vec![(1, FIT_TYPE_MICROCODE, ub)]);
+        assert!(fit_checksum_ok(&img));
         let before = img.clone();
         assert!(matches!(fit_patch(&mut img).unwrap(), FitOutcome::AlreadyAbsent));
         assert_eq!(img, before);

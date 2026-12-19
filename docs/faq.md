@@ -4,7 +4,7 @@
 
 ## 工作原理：微码补丁与 OC mailbox
 
-Haswell-EP 内置基础微码 ROM；BIOS 还会从 flash 加载一份补丁（306F2），它——除其他作用外——堵住了超频 mailbox 的口子。若 306F2 补丁不在 flash/FIT 里，CPU 跑基础 ROM 微码（`IA32_BIOS_SIGN_ID` 读到 0），OC mailbox（MSR 0x150）接受电压/倍频命令，且 MSR 0x194 bit 20（OC lock）未被固件置位。驱动从 mailbox 读每路的最大倍频，编程 Core/Cache/SA 电压偏移、固定 VCCIN（± SVID 遥测 "FIVR bug" 位）、uncore 倍频窗口（MSR 0x620），把最大倍频复制进 MSR 0x1AD/0x1AE 并在 0x1AF 置激活信号量，然后按配置决定是否设 OC lock。除微码删除外一切皆易失、重启即清零；306F2 删除是唯一的永久 flash 改动，刷回官方镜像即可还原。
+Haswell-EP 内置基础微码 ROM；BIOS 还会从 flash 加载一份补丁（306F2），它——除其他作用外——堵住了超频 mailbox 的口子。若 306F2 补丁不在 flash/FIT 里，CPU 跑基础 ROM 微码（`IA32_BIOS_SIGN_ID` 读到 0），OC mailbox（MSR 0x150）接受电压/倍频命令，且 MSR 0x194 bit 20（OC lock）未被固件置位。驱动从 mailbox 读每路的最大倍频，编程 Core/Cache/SA 电压偏移、固定 VCCIN（± SVID 遥测 "FIVR bug" 位）、uncore 倍频窗口（MSR 0x620），把最大倍频复制进 MSR 0x1AD/0x1AE 并在 0x1AF 置激活信号量，然后按配置决定是否设 OC lock。除微码删除外一切皆易失、重启即清零；Haswell-EP 家族微码（306F2 量产 + 306F3/F4 ES/QS 步进）删除是唯一的永久 flash 改动，刷回官方镜像即可还原。
 
 参数块（`TECF` v7）带 8 路 slot：驱动开机经 MP Services 枚举在位 package 逐路编程（每路单独检查 OC lock）；2 路机器只有前两路在位，slot 3..8 自然闲置，行为与旧版双路驱动完全一致。
 
@@ -72,8 +72,8 @@ Dell 12G（Rx20，8 MiB 镜像）和 11G（Rx10，4 MiB 镜像）PowerEdge 的 B
 
 * 刷写有变砖风险。**修改过的 BIOS 无法通过 iDRAC 的固件校验**，厂商在线升级流程不会接受它：必须拆下主板，在背面找到 BIOS 芯片（SOP-16 封装），用 SPI 编程器（CH341A + 夹具）离线刷写。动手前对任何要刷的镜像跑 `dellimg verify`，并保留一份原始镜像备份。
 * 刷写失败的恢复路径：SPI 刷写不稳定救不回来时，除了用原始镜像备份重新编程器刷入之外，还可以从 **iDRAC 带外管理**重新刷新最新版官方 BIOS——iDRAC 的校验只认官方镜像，恰好可以用来救砖。
-* 降压过多导致死机的应急方案：换上一颗 E5 **v4** CPU 即可正常亮机——所有鸡血补丁都不影响 v4：被擦除的只是 306F2（v3）微码，v4 的 406F1 微码原样保留，注入的驱动检查 CPUID 后在 v4 上直接空操作。亮机之后刷回官方镜像，或改低降压参数重刷。
+* 降压过多导致死机的应急方案：换上一颗 E5 **v4** CPU 即可正常亮机——所有鸡血补丁都不影响 v4：被擦除的只是 Haswell-EP 家族（306F2/F3/F4）微码，v4 的 406F1 微码原样保留，注入的驱动检查 CPUID 后在 v4 上直接空操作。亮机之后刷回官方镜像，或改低降压参数重刷。
 * FIVR 偏移是易失的（重启即清零）；OC lock 在复位前保持。锁置位后，运行时调参器无法再编程倍频——重启重试。
 * FIVR "bug"（SVID 遥测屏蔽）只在 VCCIN 1800 mV 时生效；其他 VCCIN 值需要**完全断电**后生效，热重启不行。
 * Dell PowerEdge 不支持 S3 待机，因此故意不包含 ser8989 的 S3-resume DEPEX 路径。
-* 仅支持 E5 **v3** CPU。v4（Broadwell，406F1）不受底层硬件漏洞支持——驱动检查 CPUID 后会礼貌拒绝（这正是上一条 v4 应急亮机能工作的原因）。
+* 仅支持 E5 **v3** CPU（CPUID 306F2/F3/F4：量产与 ES/QS 步进都放行，门槛与 freecableguy/v3x4 一致）。v4（Broadwell，406F1）不受底层硬件漏洞支持——驱动检查 CPUID 后会礼貌拒绝（这正是上一条 v4 应急亮机能工作的原因）。
