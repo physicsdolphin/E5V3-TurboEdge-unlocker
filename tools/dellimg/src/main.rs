@@ -77,11 +77,11 @@ transforms:
   --ffs-fv <N>           volume receiving --ffs (default 2 on 13G, 1 on EFI)
   --fit-patch            erase the 306F2 microcode + repair the FIT (implied
                          by --ffs; 13G images only)
-  --brand / --no-brand   the boot/setup display strings \"PowerEdge\" become
-                         \"TurboEdge\" (same length, rewritten in place) — on
-                         by default; only the boot title and setup text
-                         modules are touched, the SMBIOS data, the product
-                         family table and the ME/ASF blob stay stock either way
+  --brand / --no-brand   the model strings in the platform table (the source
+                         of the POST banner line next to the BIOS version and
+                         the iDRAC IP) change \"PowerEdge\" to \"TurboEdge\"
+                         (same length, in place) — on by default; every other
+                         module keeps Dell's stock strings
   --hdr-out <path>       also write the modified $RBU .hdr wrapper (original
                          header + image + original trailer; Dell signature
                          becomes invalid). Needs an input package/.hdr with a
@@ -134,17 +134,12 @@ struct Args {
     brand_given: bool,
 }
 
-/// `--brand` touches only pure display strings. The boot/setup title lives in
-/// different modules per product line — in a GUID-named FFS on R630/T630
-/// class machines, in DellFirmwareManagementDxe elsewhere — plus the setup
-/// HII text. Deliberately untouched: the product-family table, the SMBIOS
-/// builder (Dell's own update packages match "PowerEdge" in the SMBIOS data)
-/// and the ME/ASF blob with its fixed-length OEM slots.
-const BRAND_MODULES: &[&str] = &[
-    "45024B26CB90B14A9A80C23328617A37",
-    "DellFirmwareManagementDxe",
-    "DellHiiSetup",
-];
+/// `--brand` touches exactly one module: DpiPlatformIdDxe, the product/
+/// platform table whose strings are the runtime source of the POST banner's
+/// model line (next to the BIOS version and the iDRAC IP) and of the SMBIOS
+/// product name. Everything else keeps Dell's stock strings — in particular
+/// the setup text, the SMBIOS builder and the ME/ASF blob.
+const BRAND_MODULES: &[&str] = &["1649B71E214FEC4DB2B0AEBE971F01B3"];
 
 fn val<'a>(av: &'a [String], i: &mut usize, flag: &str) -> &'a str {
     *i += 1;
