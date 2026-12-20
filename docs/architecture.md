@@ -150,7 +150,7 @@ OC mailbox 是 Haswell-EP 提供的一个经 MSR 0x150 访问的命令/数据接
 
 * 每条需要检查的命令在 `wrmsr(0x150, data, cmd)` 之后只做**一次**读回检查：读回值高 32 位的低字节 DL 为 0 表示成功；没有重试循环。ser8989 也是每条命令一次 `cmp dl, 0`。
 * `cmd 0x13`（VCCIN）从不检查状态。
-* 在 `src/turboedge-core` 中，命令序列被抽象成 `Step::Mailbox { cmd, data, check_status }`，由 `turboedge-dxe` / `turboedge-pei` / `turboedge-efi` 翻译为 `rdmsr`/`wrmsr`；27 个单元测试对齐真机验证过的载荷。
+* 在 `src/turboedge-core` 中，命令序列被抽象成 `Step::Mailbox { cmd, data, check_status }`，由 `turboedge-dxe` / `turboedge-pei` / `turboedge-efi` 翻译为 `rdmsr`/`wrmsr`；33 个单元测试对齐真机验证过的载荷与 INI 语法。
 * 实现顺序（每路）：先读 Core/Cache 最大倍频（`probe_steps`），再按配置生成 `program_steps`：Core 偏移、Cache 偏移、SA 偏移、VCCIN、uncore、Turbo 倍频 MSR、OC lock。
 
 **例子：** 读取 Core 最大倍频写入 `MSR 0x150` 的 EDX=`0x8000_0001`、EAX=0；读回 `EAX[7:0]` 为最大倍频（例如 33）。之后对 Core 设置 −25 mV 就是写 EDX=`0x8000_0011`、EAX=`voltage_payload(-25) | 33`（即 `0xFCC0_0000 | 33`）。
@@ -392,11 +392,13 @@ MP Services 标准 EDK2 vtable 布局（DXE EFI_MP_SERVICES_PROTOCOL）：+0x00 
 
 ### 10.3 共享核心库与 UEFI Shell 应用
 
-* `src/turboedge-core`：`no_std` 纯逻辑协议库，包含 OC mailbox 命令编码、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验；前端只在 `run_steps` 中把它们翻译成真实 `rdmsr`/`wrmsr`，因此硬件序列可在宿主机单元测试（27 个测试，对齐真机验证过的载荷）。
-* `src/turboedge-efi`：UEFI Shell 应用 `turboedge.efi`（从 Release 下载或本地构建；`dist/` 只是本地工作/构建目录，仓库不提交），在控制台已初始化的 Shell 环境运行，安全地打印诊断并做运行时调参：
-  * `turboedge` / `turboedge info`：逐路诊断转储；
-  * `turboedge apply <params...>`：对 socket 编程（参数词表与 `bake/tune` 相同，例如 `turboedge apply core -30 vccin 1800 svid on uncore 12 33 turbo on lock on`）；
+* `src/turboedge-core`：`no_std` 纯逻辑协议库，包含 OC mailbox 命令编码、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验，以及 `\turbo-unlock.ini` 解析器（`ini` 模块，UTF-8/注释/`key = value`/`[cpuN]` 节/全多路参数与 `chain_target`、`chain_target_disk`）；前端只在 `run_steps` 中把它们翻译成真实 `rdmsr`/`wrmsr`，因此硬件序列与 INI 语法可在宿主机单元测试（33 个测试，对齐真机验证过的载荷与解析规则）。
+* `src/turboedge-efi`：UEFI Shell 应用 `turboedge.efi`（从 Release 下载或本地构建；`dist/` 只是本地工作/构建目录，仓库不提交），在控制台已初始化的 Shell 环境运行，也可改名放在 `\EFI\BOOT\BOOTX64.EFI` 由固件直接启动：
+  * `turboedge`（无参数，或 `turboedge apply` 无参数）：从**自身所在卷的根目录**读取 `\turbo-unlock.ini`（经 LoadedImage 的 DeviceHandle 打开 SimpleFileSystem）；按文件把全部多路参数（`core/cache/sa/vccin/svid/uncore/ratio/ring/bins/turbo/lock`、`beep`；裸键作用于全部 8 路 slot，`core2` 等后缀或 `[cpu1]..[cpu8]` 节单独指定一路）一次性编程，然后按 nv-uefi-unlocker 的顺序 chainload OS loader：`chain_target` 钉死路径 → 固件 BootOrder（跳过 BootCurrent 与本卷）→ 内置候选（`bootmgfw`、各 Linux shim/grub 等）→ 其他卷上的通用 `\EFI\BOOT\BOOTX64.EFI`；`LoadImage` 使用卷设备路径 + FilePath 节点拼出的完整路径，`StartImage` 交棒。文件中无 `\turbo-unlock.ini` 时退回逐路诊断转储；`chainload = off` 只执行参数、留在 Shell。
+  * `turboedge info`：仅逐路诊断转储（不读 INI、不 chainload）；
+  * `turboedge apply <params...>`：命令行参数直接编程，不 chainload（参数词表与 `bake/tune` 相同，例如 `turboedge apply core -30 vccin 1800 svid on uncore 12 33 turbo on lock on`）；
   * `turboedge help`：帮助。
+  * INI 解析规则与 nv-uefi-unlocker 的 `tx.ini` 同风格：UTF-8（接受 UTF-8 BOM、拒绝 UTF-16 BOM）、CRLF/LF/CR、`#`/`;` 注释、`key = value`；语法/取值/重复键错误整份拒绝（不写入任何硬件），未知键警告并忽略；`svid = on` 未显式给 `vccin` 时自动补 1800 mV（立即生效的 FIVR bug 点）；模板见 `docs/turbo-unlock.ini`。
   * 它复用同一 `turboedge-core` 序列与前条件；在 OC_LOCK 置位后无法再改倍频/电压（第 8 节）。
 
 ## 11. PEI 模块架构

@@ -215,6 +215,14 @@ $d params turboedge-dxe.ffs
 
 完整参数表、值域、默认值与典型工作流见 [dellimg.md](dellimg.md)；参数块布局见 [architecture.md](architecture.md) 第 13 节。
 
+### `turbo-unlock.ini` 是什么？`turboedge.efi` 会自动启动系统吗？
+
+**一句话：** `turboedge.efi` 无参数启动时会读取自身所在卷根目录的 `\turbo-unlock.ini`，一次性执行其中全部多路参数，然后按 nv-uefi-unlocker 的顺序用 `LoadImage/StartImage` chainload OS loader；没有 INI 时退回逐路诊断。
+
+* 模板与语法见 [turbo-unlock.ini](turbo-unlock.ini) 与 [getting-started.md](getting-started.md) 第 11 节；支持全部参数（`core/cache/sa/vccin/svid/uncore/ratio/ring/bins/turbo/lock/beep`），裸键作用于全部 8 路 slot，`core2` 等后缀或 `[cpu1]..[cpu8]` 节按路覆盖；`svid = on` 未显式给 `vccin` 自动补 1800 mV。
+* `chainload = on`（默认）时执行完依次尝试 `chain_target` 钉死路径 → 固件 BootOrder → 内置 `bootmgfw`/Linux 候选 → 其他卷上的通用 `\EFI\BOOT\BOOTX64.EFI`；`chainload = off` 留在 Shell；`turboedge info` 只诊断，`turboedge apply <params...>` 只命令行编程、不 chainload。
+* 解析/取值/重复键错误整份拒绝（不写入任何硬件）；未知键警告后忽略。INI 模式与 DXE 共用相同前条件：CPUID 306F2/F3/F4、微码 rev 0、MSR 0x194 bit20 为 0；其中只擦微码的镜像在 Shell 时刻的 OC lock 状态需先用 `turboedge info` 确认。
+
 ### `svid on` 会自动设置 1800 mV 吗？
 
 **一句话：** 会——`svid` 位挂在该路 VCCIN 命令上；若 `svid on` 的路没有显式给 `vccin`，会自动配验证过的 1800 mV，除非点名了它的 `vccin`。

@@ -17,7 +17,8 @@ Current release: [v0.2.0](https://github.com/physicsdolphin/E5V3-TurboEdge-unloc
 * `dellimg-x86_64-pc-windows-msvc.zip`, `dellimg-x86_64-unknown-linux-musl.zip` (`dellimg` executable)
 * `turboedge-dxe.efi`, `turboedge-dxe.ffs` (default DXE driver, R630 baseline preset)
 * `turboedge-pei.efi`, `turboedge-pei.ffs` (optional IA32 PEI module)
-* `turboedge.efi` (UEFI Shell runtime tool)
+* `turboedge.efi` (UEFI runtime tool: same-volume `\turbo-unlock.ini` full multi-socket execution + OS chainload; also Shell diagnostics/CLI tuning)
+* `turbo-unlock.ini` (same-volume root INI template)
 * `SHA256SUMS.txt` (SHA-256 of all release assets)
 
 The v0.2.0 assets were rebuilt and re-uploaded in place to include the 18-channel `bins` fix; use the currently published assets and verify them against `SHA256SUMS.txt`, not obsolete v0.1.0 checksums or artifacts. Download, extraction and verification steps are in [docs/getting-started.en.md](docs/getting-started.en.md) Section 7.1; the repository does not commit a `dist/` directory — it is only a local working/build directory.
@@ -28,7 +29,7 @@ The v0.2.0 assets were rebuilt and re-uploaded in place to include the 18-channe
 * **FIVR/SVID voltage control**: Core, Cache and SA voltage offsets; fixed VCCIN; per-socket SVID-telemetry ("FIVR bug") disable bit; per-socket OC lock.
 * **Uncore tuning**: per-socket uncore (ring/cache domain) ratio window (MSR 0x620).
 * **Multi-socket support**: one driver/core library for up to 8 sockets (2-way / 4-way / 8-way boards); the `TECF` v7 parameter block has 8 socket slots, programmed per package present at boot.
-* **Runtime tooling**: the `turboedge.efi` UEFI Shell application for runtime tuning and per-socket diagnostics from a USB stick.
+* **Runtime tooling with INI/chainload**: the `turboedge.efi` UEFI Shell application for runtime tuning and per-socket diagnostics from a USB stick; it also reads an optional `\turbo-unlock.ini` from the root of its own volume (UTF-8, every multi-socket knob — bare keys cover all 8 socket slots, `core2`-style suffixes or `[cpuN]` sections address one socket), applies all entries, then chainloads the OS with `LoadImage/StartImage` (`chain_target` / `chain_target_disk`, firmware BootOrder, built-in bootmgfw/Linux candidates and the generic `BOOTX64.EFI` fallback, mirroring nv-uefi-unlocker; `chainload = off` tunes only). Template: [docs/turbo-unlock.ini](docs/turbo-unlock.ini).
 * **Pure-Rust BIOS image pipeline `dellimg`**: read official packages / `.hdr` / raw images, insert `NvmExpressDxe` / driver FFS files, erase the Haswell-EP-family microcode and repair the FIT, optionally rename the POST banner `PowerEdge` → `TurboEdge`, and run `bake`/`tune`/`pack`/`pack-pei`/`params`/`info`/`verify`.
 * **NVMe boot support (13G / 12G / 11G)**: the stock BIOS does not support booting from arbitrary NVMe drives; `dellimg --nvme` inserts `NvmExpressDxe` into 13G images or into the EFIL UEFI compatibility layer of 12G/11G legacy BIOSes to boot natively from PCIe NVMe drives (on 13G it can be combined with the unlock driver; 12G/11G do not get the unlock/undervolt).
 * **Non-Dell X99 platforms**: the same `turboedge-dxe.ffs` driver works on X99 (injected manually into the DXE volume; normal-boot unlock); the separately delivered `turboedge-pei.ffs` (IA32 PEIM, injected into the PEI volume) re-applies the parameters in the PEI phase on every boot, S3 resume included, and can be used to cover S3 resume (or on its own); both are outside the Dell image pipeline.
@@ -59,7 +60,7 @@ The evidence levels are strictly distinct and must not be conflated:
 | Real hardware validation | Dell R730 (dual E5-2643 v3, BIOS 2.19.0); Dell R720 (12G) | Two driver campaigns; per-core-count turbo bins, per-socket SVID disable + fixed VCCIN, independent per-socket uncore windows and a core voltage offset were all confirmed from the OS; the R720 NVMe insertion image was flashed and is running | Other models and BIOS versions are not hardware-verified by this |
 | 13G firmware pipeline validation | 167 BIOS versions across the 13G product lines | Static firmware analysis, image transformation, integrity verification and golden-image byte checks (including the full `--nvme 5 --ffs` pipeline), **167 / 167** passed | **Does not mean 167 physical machines were tested** |
 | 11G/12G firmware pipeline validation | 200 BIOS packages / 123 unique images across the 11G/12G product lines | NVMe driver insertion and structural integrity verification, **200 / 200** passed | **Does not mean Turbo Unlock works on these machines** |
-| Unit and structural verification | 27 `turboedge-core` unit tests, 30 `dellimg` unit tests, `TECF` v7 structural tests, PEI build / FFS / parameter pipeline | Static and unit-level checks, recorded separately from hardware validation | Does not establish real-machine behavior or S3 resume |
+| Unit and structural verification | 33 `turboedge-core` unit tests (including the `turbo-unlock.ini` parser), 30 `dellimg` unit tests, `TECF` v7 structural tests, PEI build / FFS / parameter pipeline | Static and unit-level checks, recorded separately from hardware validation | Does not establish real-machine behavior or S3 resume |
 
 Hardware details:
 
@@ -124,10 +125,10 @@ Chinese is the primary documentation language; `docs/architecture.en.md`, `docs/
 
 | Component | What it is |
 |---|---|
-| `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, the `TECF` parameter-block format — 27 unit tests aligned to hardware-validated builds |
+| `src/turboedge-core` | `no_std` protocol library: OC-mailbox commands, voltage/SVID encodings, MSR plans, precondition checks, the `TECF` parameter-block format and the `\turbo-unlock.ini` parser — 33 unit tests aligned to hardware-validated builds and INI grammar |
 | `src/turboedge-dxe` | UEFI boot-service driver, the FFS payload for BIOS injection. Up to 8 independently parameterized sockets, **no ConOut by design**, MP-Services-only DEPEX |
 | `src/turboedge-pei` | UEFI PEI module (**IA32** PEIM, aimed at non-Dell boards with 32-bit PEI cores; optional): re-applies the parameters on every boot, S3 resume included — the piece that closes the gap where a DXE driver is never dispatched after waking from sleep (the fix discussed in [v3x4 #9](https://github.com/freecableguy/v3x4/issues/9); a clean-room rewrite of ser8989's `S3TurboHack`, analysis in [docs/ser8989-re.md](docs/ser8989-re.md) §10); non-Dell X99 boards can also use `turboedge-dxe` |
-| `src/turboedge-efi` | UEFI Shell application: runtime tuning and per-socket diagnostics from a USB stick |
+| `src/turboedge-efi` | UEFI Shell application: runtime tuning and per-socket diagnostics from a USB stick, same-volume `\turbo-unlock.ini` full execution and `LoadImage/StartImage` OS chainload |
 | `tools/dellimg` | cross-platform Rust image pipeline, one binary: read the official packages, extract images, insert `NvmExpressDxe` / driver FFS files, erase the 306F2/F3/F4 microcodes and repair the FIT, `bake` (with `--pei`)/`tune`/`pack`/`pack-pei`/`params`/`info`/`verify` — 30 unit tests |
 | `tools/nvmexpressdxe` | `NvmExpressDxe` driver variants selectable through `dellimg --nvme` ([provenance](tools/nvmexpressdxe/README.md)) |
 

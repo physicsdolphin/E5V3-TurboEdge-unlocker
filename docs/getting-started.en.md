@@ -211,7 +211,8 @@ The current Release is [v0.2.0](https://github.com/physicsdolphin/E5V3-TurboEdge
 | `dellimg-x86_64-unknown-linux-musl.zip` | Linux `dellimg` |
 | `turboedge-dxe.efi`, `turboedge-dxe.ffs` | Default DXE driver (**hardware-validated R630 baseline preset**) |
 | `turboedge-pei.efi`, `turboedge-pei.ffs` | Optional IA32 PEI module (non-Dell boards / S3-resume coverage) |
-| `turboedge.efi` | UEFI Shell runtime tool |
+| `turboedge.efi` | UEFI runtime tool: same-volume `\turbo-unlock.ini` full multi-socket execution + OS chainload; Shell diagnostics and CLI tuning |
+| `turbo-unlock.ini` | Same-volume root INI template |
 | `SHA256SUMS.txt` | SHA-256 of all release assets |
 
 The v0.2.0 assets were rebuilt and re-uploaded in place to include the 18-channel `bins` fix; use the currently published assets, not obsolete v0.1.0 checksums or artifacts. **SHA-256 verification is required:** check downloaded files against `SHA256SUMS.txt` in the release before use; do not use artifacts whose hash does not match.
@@ -260,9 +261,10 @@ grep -E ' (dellimg-x86_64-unknown-linux-musl\.zip|turboedge-dxe\.ffs)$' SHA256SU
 | `dellimg-x86_64-unknown-linux-musl.zip` | `ae3ea57d7f9e417ce93111a42dcb5a0b3703f222eb29ec61a457e984ba411e0d` |
 | `turboedge-dxe.efi` | `610cb25324696e99b7ee646fc5c18072c7587eb5d30abd298ba98b35b553d5be` |
 | `turboedge-dxe.ffs` | `28dc05a1bd7069d029e167fbbab3f4480c1ca4c1f26534436c13186f52e12b74` |
-| `turboedge.efi` | `0d3bb9ee83bec080e9d22de38a1615114941763800c80661d607cf7b3a71c3b8` |
+| `turboedge.efi` | `4e2dc71f2632bccec56494337a7d60d3f6e7ea9fc1cfc7a9d7fd9089dddfe9bd` |
 | `turboedge-pei.efi` | `75ea708521fb7f845133b3a26dc22d4686391088d758b2be053914e5003f7dd1` |
 | `turboedge-pei.ffs` | `457ab9eee1edcf6c776e9d70f88a5674fd8dc7056556c62ef20f41c5e1d138fd` |
+| `turbo-unlock.ini` | `8aa642ebeb423996b6a4bed3895ef70f26f6634699654edcbde0186cc4e74735` |
 
 Identical source always yields identical bytes; a driver with other parameters differs by exactly the parameter block + an 8-byte timestamp. The prebuilt `turboedge-dxe.ffs` carries only the default R630 parameters; for custom parameters use `tune` (no compiler) or `bake` in Section 7.3.
 
@@ -271,7 +273,7 @@ Identical source always yields identical bytes; a driver with other parameters d
 Requires a Rust toolchain (`cargo` / `rustup`). Run the following Bash commands (Linux / Git Bash; on Windows use Git Bash or the corresponding PowerShell commands) from the repository root:
 
 ```bash
-# Host unit tests: 27 in turboedge-core, 30 in dellimg
+# Host unit tests: 33 in turboedge-core, 30 in dellimg
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -499,7 +501,11 @@ $d params r630.bin
    * If an uncore window is set, confirm the uncore/ring frequency stays within the window (it may downclock at idle);
    * Use monitoring tools to confirm Core/Cache/SA voltage offsets, VCCIN, and SVID behavior;
    * Example on the hardware validation machine: R730 dual E5-2643 v3 (BIOS 2.19.0), per-core-count turbo bins CPU1 37/37/36/36/35/35, CPU2 34/34/33/33/32/32, per-socket SVID masking + per-socket fixed VCCIN, independent per-socket uncore windows (one pinned at 30, the other 10..35 and still downclocking at idle), and a core voltage offset — all confirmed in the OS.
-4. **UEFI Shell runtime tool**: `turboedge.efi` (download from the Release, or use the local build output) can be run from a USB stick in the UEFI Shell for runtime tuning and per-socket diagnostics; the command set and parameter syntax are the same as the `turboedge` Shell application (`turboedge` / `turboedge info` / `turboedge apply <params...>` / `turboedge help`); see [dellimg.en.md](dellimg.en.md) for the parameter table.
+4. **UEFI runtime tool / `\turbo-unlock.ini` / OS chainload**: `turboedge.efi` (download from the Release, or use the local build output) runs in the UEFI Shell for runtime tuning and per-socket diagnostics, and can also be renamed to `\EFI\BOOT\BOOTX64.EFI` and started directly by firmware:
+   * **Same-volume root `\turbo-unlock.ini`**: put `turboedge.efi` and the template [turbo-unlock.ini](turbo-unlock.ini) at the root of the same volume (USB root). Running `turboedge.efi` with no arguments (or `turboedge.efi apply` with no parameters) reads the file, programs every multi-socket setting in it, then chainloads the OS (`LoadImage/StartImage`) in nv-uefi-unlocker order: pinned `chain_target` → firmware BootOrder → built-in candidates (Windows `bootmgfw`, Ubuntu/Fedora/Debian/Arch shim/grub, …) → generic `\EFI\BOOT\BOOTX64.EFI` on another volume. Without the file it falls back to the per-socket diagnostics (the old behavior).
+   * **INI grammar**: UTF-8 (BOM accepted, UTF-16 BOM refused), CRLF/LF/CR, `#`/`;` comment lines, `key = value`; all parameters are supported: `core/cache/sa`, `vccin`, `svid`, `uncore`, `ratio`, `ring`, `bins`, `turbo`, `lock`, `beep`, plus `chainload`, `chain_target`, `chain_target_disk`. Bare keys cover all 8 socket slots (only present packages are programmed); `core2`, `uncore2`, `turbo2` suffixes or `[cpu1]`..`[cpu8]` sections target one socket. `svid = on` without an explicit `vccin` auto-selects 1800 mV (the immediate-effect FIVR-bug point). Syntax/value/duplicate-key errors refuse the whole file (no hardware write); unknown keys warn and are ignored. `chainload = off` keeps the INI flow in the shell.
+   * **Commands**: `turboedge.efi info` is diagnostics only; `turboedge.efi apply <params...>` programs from the command line only (no chainload); `turboedge.efi help` prints help. The parameter vocabulary is the same as `bake/tune` (see [dellimg.en.md](dellimg.en.md)).
+   * **Validation status**: the INI parser has host unit tests; same-volume INI loading, precondition refusal and the `LoadImage/StartImage` chainload round trip were smoke-tested under QEMU/OVMF; real-machine validation is still pending (especially shell vs non-shell launch and multi-volume chainload targets).
 5. **Runtime limitations**:
    * FIVR offsets are volatile (cleared on reboot); OC lock persists until reset; once the lock is set, a runtime tuner can no longer program ratios/voltage — reboot to retry.
    * The FIVR "bug" (SVID telemetry masking) only takes effect at VCCIN 1800 mV; other VCCIN values require a **full power-off** to take effect — a warm reboot does not work.

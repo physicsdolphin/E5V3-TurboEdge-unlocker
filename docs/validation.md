@@ -13,7 +13,7 @@
 | **真机硬件验证** | Dell PowerEdge R730（双 E5-2643 v3，BIOS 2.19.0）；Dell PowerEdge R720（12G，NVMe 插入镜像） | 实际机器上启动、OS 内确认参数生效（R730）；R720 镜像实机刷写运行 | 不代表其他机型、其他 BIOS 版本或 4/8 路机已被真机验证 |
 | **13G 固件管线验证** | Dell 13G 产品线 167 个 BIOS 版本 | 静态固件分析、镜像变换、完整性校验、金标准镜像逐字节核对（完整管线 `--nvme 5 --ffs`）：**167 / 167** 通过 | **不代表 167 台物理机器被测试**；不是运行追踪，不能证明每个版本的运行时行为 |
 | **11G/12G 固件管线验证** | Dell 11G/12G 产品线 200 个 BIOS 包（123 个唯一镜像） | NVMe 驱动插入与结构完整性验证：**200 / 200** 通过；R720 2.9.0 / R420 2.9.0 金标准逐字节核对 | **不代表 Turbo Unlock 在这些机器上可用**（12G/11G 不参与解锁/降压，NVMe 功能与超频无关）；不代表 200 台机器实测 |
-| **单元与结构验证** | `turboedge-core` 27 个单元测试、`dellimg` 30 个单元测试、`TECF` v7 参数块结构测试、PEI 构建 / FFS 容器 / 参数管线 | 代码级协议编码/步骤/校验和/参数块/镜像布局的静态一致性；测试向量对齐真机验证过的载荷 | 不代表真机硬件行为，不代表 PEI 真机 S3 resume 已实测，不代表 4/8 路多路枚举已实测 |
+| **单元与结构验证** | `turboedge-core` 33 个单元测试（含 `turbo-unlock.ini` 解析器）、`dellimg` 30 个单元测试、`TECF` v7 参数块结构测试、PEI 构建 / FFS 容器 / 参数管线 | 代码级协议编码/步骤/校验和/参数块/镜像布局的静态一致性；测试向量对齐真机验证过的载荷 | 不代表真机硬件行为，不代表 PEI 真机 S3 resume 已实测，不代表 4/8 路多路枚举已实测 |
 | **静态固件引用分析** | 13G 167 个版本中模块的 MSR 引用指纹；12G/11G 的 EFIL/DXEMain 结构 | 哪些模块在代码里出现 `wrmsr`/`rdmsr` 及相关 MSR 立即数 | 不是运行追踪，**不属于硬件测试**；不能证明运行时先后顺序或是否撤销解锁 |
 
 ## 2. 硬件验证机器
@@ -101,16 +101,16 @@ DXE 双路驱动是严格超集（CPU2 载荷由处理器数量逻辑门控，�
 
 ### 5.1 `turboedge-core` 与单元测试
 
-* `turboedge-core` 为 `no_std` 纯逻辑库，包含 OC mailbox 命令、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验和；**27 个单元测试**对齐真机验证过的载荷。
+* `turboedge-core` 为 `no_std` 纯逻辑库，包含 OC mailbox 命令、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验和，以及 `\turbo-unlock.ini` 解析器；**33 个单元测试**对齐真机验证过的载荷与 INI 解析规则。
 * 关键断言示例（见 [ser8989-re.md](ser8989-re.md) §5 与核心库测试）：`offset_quanta(-25) = -832`、`-30 = -992`、`-50 = -1664`、`-60 = -1984`、`-70 = -2304`、`-90 = -2976`、`-100 = -3296`；`voltage_payload(-25) = 0xFCC0_0000`、`-30 = 0xFC20_0000`、`-100 = 0xF320_0000`；`svid_quanta(1800) = 1855 (0x73F)`、`1850 = 1907 (0x773)`；`vccin_payload(1800, true) = 0x8000_073F`；`uncore_dword(12, 33) = 0x0000_0C21`、`(29,29) = 0x1D1D`、`(33,33) = 0x2121`；`replicate_ratio(33) = 0x2121_2121`。
 * `bins` 的 18 通道拆分有 3 个专用测试：`bins_msr_values_split_the_18_channels_across_three_msrs`（1C–8C → `0x1AD`、9C–16C → `0x1AE`、17C/18C → `0x1AF`）、`flat_bins_reproduce_the_ser8989_replication_bit_for_bit`（平坦表与 ser8989 逐位一致）与 `per_bin_table_reaches_the_9c_18c_msrs`（显式逐档表确实写入 `0x1AE`/`0x1AF`）。
-* 步骤模型：最坏情况 9 步（3 个偏移 + VCCIN + uncore + 3 个 turbo MSR + OC lock），`MAX_STEPS = 9`。`cargo xt` 实际运行核心库 27 个测试通过（`dellimg` 30 个测试也通过）。
+* 步骤模型：最坏情况 9 步（3 个偏移 + VCCIN + uncore + 3 个 turbo MSR + OC lock），`MAX_STEPS = 9`。`cargo xt` 实际运行核心库 33 个测试通过（`dellimg` 30 个测试也通过）。
 
 ### 5.2 `turboedge-dxe` 与 UEFI Shell 应用
 
 * `turboedge-dxe` 在 R730 真机验证（见第 3.3 节）：逐核心数倍频档位 CPU1 `37/37/36/36/35/35`、CPU2 `34/34/33/33/32/32`，单路 SVID 屏蔽 + 单路固定 VCCIN，双路独立 uncore 窗口（一路 30，另一路 10..35 可闲时降频），核心电压偏置，均在 OS 内确认。
 * 设计约束验证/落实：不碰 ConOut、DEPEX 仅 MP Services、失败返回 `EFI_SUCCESS`、每路单独检查 OC lock、参数块损坏即空操作。
-* UEFI Shell 应用 `turboedge.efi` 提供运行时调参与逐路诊断（`turboedge` / `turboedge info` / `turboedge apply <params...>` / `turboedge help`）；它不在本次硬件验证结果之外额外宣称新硬件验证。
+* UEFI Shell 应用 `turboedge.efi` 提供运行时调参与逐路诊断（`turboedge` / `turboedge info` / `turboedge apply <params...>` / `turboedge help`），并可读取同卷根目录 `\turbo-unlock.ini` 一次性执行全部多路参数，随后用 `LoadImage/StartImage` chainload 操作系统（`chain_target`/`chain_target_disk` 钉死、固件 BootOrder、内置 bootmgfw/Linux 候选、通用 `BOOTX64.EFI` 回退）。INI 语法与 `bins`/多路语义由宿主机单元测试覆盖；同卷 INI 读取、前条件拒绝与 chainload 回环在 QEMU/OVMF 冒烟验证通过；**真机上的 Shell/非 Shell 启动与 chainload 目标尚未做硬件验证**，不额外宣称新硬件验证。
 
 ### 5.3 参数块与多路
 
@@ -131,9 +131,10 @@ DXE 双路驱动是严格超集（CPU2 载荷由处理器数量逻辑门控，�
 |---|---|
 | `turboedge-dxe.efi` | `610cb25324696e99b7ee646fc5c18072c7587eb5d30abd298ba98b35b553d5be` |
 | `turboedge-dxe.ffs` | `28dc05a1bd7069d029e167fbbab3f4480c1ca4c1f26534436c13186f52e12b74` |
-| `turboedge.efi` | `0d3bb9ee83bec080e9d22de38a1615114941763800c80661d607cf7b3a71c3b8` |
+| `turboedge.efi` | `4e2dc71f2632bccec56494337a7d60d3f6e7ea9fc1cfc7a9d7fd9089dddfe9bd` |
 | `turboedge-pei.efi` | `75ea708521fb7f845133b3a26dc22d4686391088d758b2be053914e5003f7dd1` |
 | `turboedge-pei.ffs` | `457ab9eee1edcf6c776e9d70f88a5674fd8dc7056556c62ef20f41c5e1d138fd` |
+| `turbo-unlock.ini` | `8aa642ebeb423996b6a4bed3895ef70f26f6634699654edcbde0186cc4e74735` |
 
 ## 6. 13G 产品线验证（167 版本）
 

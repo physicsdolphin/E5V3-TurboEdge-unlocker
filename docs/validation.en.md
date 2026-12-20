@@ -13,7 +13,7 @@ See [architecture.en.md](architecture.en.md) for mechanism principles; see [gett
 | **Real hardware validation** | Dell PowerEdge R730 (dual E5-2643 v3, BIOS 2.19.0); Dell PowerEdge R720 (12G, NVMe insertion image) | Boot on actual machines, parameters confirmed effective from within the OS (R730); R720 image flashed and running on real hardware | Does not mean other models, other BIOS versions, or 4-/8-way machines have been hardware-validated |
 | **13G firmware pipeline validation** | 167 BIOS versions across the Dell 13G product line | Static firmware analysis, image transformation, integrity verification, byte-for-byte golden-image verification (full pipeline `--nvme 5 --ffs`): **167 / 167** passed | **Does not mean 167 physical machines were tested**; not a runtime trace, cannot prove the runtime behavior of each version |
 | **11G/12G firmware pipeline validation** | 200 BIOS packages (123 unique images) across the Dell 11G/12G product lines | NVMe driver insertion and structural integrity verification: **200 / 200** passed; byte-for-byte golden-image verification for R720 2.9.0 / R420 2.9.0 | **Does not mean Turbo Unlock works on these machines** (12G/11G do not participate in unlock/undervolt; NVMe functionality is unrelated to overclocking); does not mean 200 machines were tested |
-| **Unit and structural validation** | 27 `turboedge-core` unit tests, 30 `dellimg` unit tests, `TECF` v7 parameter-block structural tests, PEI build / FFS container / parameter pipeline | Code-level static consistency of protocol encoding/steps/checksums/parameter blocks/image layout; test vectors aligned with hardware-validated payloads | Does not represent real hardware behavior, does not mean PEI real-machine S3 resume has been tested, does not mean 4-/8-way multi-socket enumeration has been tested |
+| **Unit and structural validation** | 33 `turboedge-core` unit tests (including the `turbo-unlock.ini` parser), 30 `dellimg` unit tests, `TECF` v7 parameter-block structural tests, PEI build / FFS container / parameter pipeline | Code-level static consistency of protocol encoding/steps/checksums/parameter blocks/image layout; test vectors aligned with hardware-validated payloads | Does not represent real hardware behavior, does not mean PEI real-machine S3 resume has been tested, does not mean 4-/8-way multi-socket enumeration has been tested |
 | **Static firmware reference analysis** | MSR reference fingerprints of modules in the 167 13G versions; EFIL/DXEMain structure of 12G/11G | Which modules contain `wrmsr`/`rdmsr` and related MSR immediates in their code | Not a runtime trace, **not a hardware test**; cannot prove runtime ordering or whether the unlock is reverted |
 
 ## 2. Hardware validation machines
@@ -101,16 +101,16 @@ The DXE dual-socket driver is a strict superset (the CPU2 payload is gated by pr
 
 ### 5.1 `turboedge-core` and unit tests
 
-* `turboedge-core` is a `no_std` pure-logic library containing the OC mailbox commands, voltage/SVID quantization, MSR step plans, precondition checks, and the `TECF` parameter-block format and checksums; **27 unit tests** align with the hardware-validated payloads.
+* `turboedge-core` is a `no_std` pure-logic library containing the OC mailbox commands, voltage/SVID quantization, MSR step plans, precondition checks, and the `TECF` parameter-block format and checksums, and the `\turbo-unlock.ini` parser; **33 unit tests** align with the hardware-validated payloads and INI parser rules.
 * Example key assertions (see [ser8989-re.md](ser8989-re.md) §5 and the core library tests): `offset_quanta(-25) = -832`, `-30 = -992`, `-50 = -1664`, `-60 = -1984`, `-70 = -2304`, `-90 = -2976`, `-100 = -3296`; `voltage_payload(-25) = 0xFCC0_0000`, `-30 = 0xFC20_0000`, `-100 = 0xF320_0000`; `svid_quanta(1800) = 1855 (0x73F)`, `1850 = 1907 (0x773)`; `vccin_payload(1800, true) = 0x8000_073F`; `uncore_dword(12, 33) = 0x0000_0C21`, `(29,29) = 0x1D1D`, `(33,33) = 0x2121`; `replicate_ratio(33) = 0x2121_2121`.
 * The 18-channel split of `bins` has 3 dedicated tests: `bins_msr_values_split_the_18_channels_across_three_msrs` (1C–8C → `0x1AD`, 9C–16C → `0x1AE`, 17C/18C → `0x1AF`), `flat_bins_reproduce_the_ser8989_replication_bit_for_bit` (the flat table matches ser8989 bit for bit) and `per_bin_table_reaches_the_9c_18c_msrs` (an explicit per-bin table really writes `0x1AE`/`0x1AF`).
-* Step model: worst case 9 steps (3 offsets + VCCIN + uncore + 3 turbo MSRs + OC lock), `MAX_STEPS = 9`. `cargo xt` actually runs the core library's 27 tests and passes (`dellimg`'s 30 tests also pass).
+* Step model: worst case 9 steps (3 offsets + VCCIN + uncore + 3 turbo MSRs + OC lock), `MAX_STEPS = 9`. `cargo xt` actually runs the core library's 33 tests and passes (`dellimg`'s 30 tests also pass).
 
 ### 5.2 `turboedge-dxe` and the UEFI Shell application
 
 * `turboedge-dxe` was validated on real R730 hardware (see Section 3.3): per-core-count ratio bins CPU1 `37/37/36/36/35/35`, CPU2 `34/34/33/33/32/32`, per-socket SVID disable + per-socket fixed VCCIN, independent dual-socket uncore windows (one at 30, the other at 10..35 with idle downclocking), core voltage offset, all confirmed from within the OS.
 * Design constraints verified/implemented: does not touch ConOut, DEPEX depends only on MP Services, failures return `EFI_SUCCESS`, OC lock checked separately per socket, corrupted parameter block is a no-op.
-* The UEFI Shell application `turboedge.efi` provides runtime tuning and per-socket diagnostics (`turboedge` / `turboedge info` / `turboedge apply <params...>` / `turboedge help`); it makes no additional hardware-validation claims beyond the results in this validation.
+* The UEFI Shell application `turboedge.efi` provides runtime tuning and per-socket diagnostics (`turboedge` / `turboedge info` / `turboedge apply <params...>` / `turboedge help`), and reads a same-volume root `\turbo-unlock.ini` to apply every multi-socket setting and then chainload the OS with `LoadImage/StartImage` (`chain_target`/`chain_target_disk` pins, firmware BootOrder, built-in bootmgfw/Linux candidates, generic `BOOTX64.EFI` fallback). The INI grammar and multi-socket semantics are covered by host unit tests; same-volume INI loading, precondition refusal and the chainload round trip passed a QEMU/OVMF smoke test; **shell/non-shell launch and chainload targets have not been hardware-validated on real machines**, and no additional hardware-validation claims are made.
 
 ### 5.3 Parameter block and multi-socket
 
@@ -131,9 +131,10 @@ SHA-256 of the default builds (identical sources always produce identical bytes;
 |---|---|
 | `turboedge-dxe.efi` | `610cb25324696e99b7ee646fc5c18072c7587eb5d30abd298ba98b35b553d5be` |
 | `turboedge-dxe.ffs` | `28dc05a1bd7069d029e167fbbab3f4480c1ca4c1f26534436c13186f52e12b74` |
-| `turboedge.efi` | `0d3bb9ee83bec080e9d22de38a1615114941763800c80661d607cf7b3a71c3b8` |
+| `turboedge.efi` | `4e2dc71f2632bccec56494337a7d60d3f6e7ea9fc1cfc7a9d7fd9089dddfe9bd` |
 | `turboedge-pei.efi` | `75ea708521fb7f845133b3a26dc22d4686391088d758b2be053914e5003f7dd1` |
 | `turboedge-pei.ffs` | `457ab9eee1edcf6c776e9d70f88a5674fd8dc7056556c62ef20f41c5e1d138fd` |
+| `turbo-unlock.ini` | `8aa642ebeb423996b6a4bed3895ef70f26f6634699654edcbde0186cc4e74735` |
 
 ## 6. 13G product-line validation (167 versions)
 

@@ -215,6 +215,14 @@ $d params turboedge-dxe.ffs
 
 For the full parameter table, value ranges, defaults, and typical workflows see [dellimg.en.md](dellimg.en.md); for the parameter block layout see Section 13 of [architecture.en.md](architecture.en.md).
 
+### What is `turbo-unlock.ini`? Will `turboedge.efi` boot the OS automatically?
+
+**In one sentence:** Started with no arguments, `turboedge.efi` reads `\turbo-unlock.ini` from the root of its own volume, applies every multi-socket setting in it, then chainloads the OS loader with `LoadImage/StartImage` in nv-uefi-unlocker order; without the file it falls back to per-socket diagnostics.
+
+* Template and grammar: [turbo-unlock.ini](turbo-unlock.ini) and Section 11 of [getting-started.en.md](getting-started.en.md); all parameters are supported (`core/cache/sa/vccin/svid/uncore/ratio/ring/bins/turbo/lock/beep`), bare keys cover all 8 socket slots, `core2` suffixes or `[cpu1]..[cpu8]` sections override per socket; `svid = on` without an explicit `vccin` auto-selects 1800 mV.
+* With `chainload = on` (default) it tries the pinned `chain_target` path → firmware BootOrder → built-in `bootmgfw`/Linux candidates → generic `\EFI\BOOT\BOOTX64.EFI` on another volume; `chainload = off` stays in the shell; `turboedge info` is diagnostics only, `turboedge apply <params...>` programs from the command line without chainload.
+* Syntax/value/duplicate-key errors refuse the whole file (no hardware write); unknown keys warn and are ignored. INI mode shares the DXE preconditions: CPUID 306F2/F3/F4, microcode rev 0, MSR 0x194 bit20 == 0; the OC-lock state at shell time on a microcode-only BIOS should be checked first with `turboedge info`.
+
 ### Does `svid on` automatically set 1800 mV?
 
 **In one sentence:** Yes—the `svid` bit rides on that socket's VCCIN command; if a socket with `svid on` has not been explicitly given `vccin`, it automatically configures the validated 1800 mV, unless its `vccin` is explicitly named.

@@ -209,7 +209,8 @@ FIVR "bug"（SVID 遥测屏蔽）只在 VCCIN **1800 mV** 时生效；其他 VCC
 | `dellimg-x86_64-unknown-linux-musl.zip` | Linux 版 `dellimg` |
 | `turboedge-dxe.efi`、`turboedge-dxe.ffs` | 默认 DXE 驱动（**真机验证过的 R630 基线预设**） |
 | `turboedge-pei.efi`、`turboedge-pei.ffs` | 可选 IA32 PEI 模块（非 Dell 主板 / 覆盖 S3 resume） |
-| `turboedge.efi` | UEFI Shell 运行时工具 |
+| `turboedge.efi` | UEFI 运行时工具：同卷 `\turbo-unlock.ini` 全多路执行 + OS chainload；Shell 诊断与命令行调参 |
+| `turbo-unlock.ini` | 同卷根目录 INI 模板 |
 | `SHA256SUMS.txt` | 全部发布资产的 SHA-256 |
 
 v0.2.0 资产已原位重建并重新上传以包含 18 通道 `bins` 修复；请使用当前发布资产，不要使用 v0.1.0 的旧校验和或产物。**必须校验 SHA-256：** 使用前用发布资产中的 `SHA256SUMS.txt` 核对下载文件；哈希不匹配的产物不要使用。
@@ -258,9 +259,10 @@ grep -E ' (dellimg-x86_64-unknown-linux-musl\.zip|turboedge-dxe\.ffs)$' SHA256SU
 | `dellimg-x86_64-unknown-linux-musl.zip` | `ae3ea57d7f9e417ce93111a42dcb5a0b3703f222eb29ec61a457e984ba411e0d` |
 | `turboedge-dxe.efi` | `610cb25324696e99b7ee646fc5c18072c7587eb5d30abd298ba98b35b553d5be` |
 | `turboedge-dxe.ffs` | `28dc05a1bd7069d029e167fbbab3f4480c1ca4c1f26534436c13186f52e12b74` |
-| `turboedge.efi` | `0d3bb9ee83bec080e9d22de38a1615114941763800c80661d607cf7b3a71c3b8` |
+| `turboedge.efi` | `4e2dc71f2632bccec56494337a7d60d3f6e7ea9fc1cfc7a9d7fd9089dddfe9bd` |
 | `turboedge-pei.efi` | `75ea708521fb7f845133b3a26dc22d4686391088d758b2be053914e5003f7dd1` |
 | `turboedge-pei.ffs` | `457ab9eee1edcf6c776e9d70f88a5674fd8dc7056556c62ef20f41c5e1d138fd` |
+| `turbo-unlock.ini` | `8aa642ebeb423996b6a4bed3895ef70f26f6634699654edcbde0186cc4e74735` |
 
 相同源码必得相同字节；带其他参数的驱动恰好只差参数块 + 8 字节时间戳。预编译 `turboedge-dxe.ffs` 只携带默认 R630 参数；需要自定义参数时用第 7.3 节的 `tune`（无需编译器）或 `bake`。
 
@@ -269,7 +271,7 @@ grep -E ' (dellimg-x86_64-unknown-linux-musl\.zip|turboedge-dxe\.ffs)$' SHA256SU
 需要 Rust 工具链（`cargo` / `rustup`）。在仓库根目录执行以下 Bash 命令（Linux / Git Bash；Windows 可在 Git Bash 中执行，或使用对应的 PowerShell 命令）：
 
 ```bash
-# 宿主机单元测试：turboedge-core 27 个，dellimg 30 个
+# 宿主机单元测试：turboedge-core 33 个，dellimg 30 个
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -497,7 +499,11 @@ $d params r630.bin
    * 如设置了 uncore 窗口，确认 uncore/ring 频率在窗口内（空闲时可降频）；
    * 用监测工具确认 Core/Cache/SA 电压偏移、VCCIN、SVID 行为；
    * 真机验证机上的实例：R730 双 E5-2643 v3（BIOS 2.19.0）逐核心数倍频档位 CPU1 37/37/36/36/35/35、CPU2 34/34/33/33/32/32，单路 SVID 屏蔽 + 单路固定 VCCIN，双路独立 uncore 窗口（一路钉死 30，另一路 10..35 仍可闲时降频），以及核心电压偏置，全部在 OS 内确认生效。
-4. **UEFI Shell 运行时工具**：`turboedge.efi`（从 Release 下载，或本地构建输出）可从 U 盘在 UEFI Shell 中做运行时调参与逐路诊断；命令集与参数语法同 `turboedge` Shell 应用（`turboedge` / `turboedge info` / `turboedge apply <params...>` / `turboedge help`），具体参数表见 [dellimg.md](dellimg.md)。
+4. **UEFI 运行时工具 / `\turbo-unlock.ini` / OS chainload**：`turboedge.efi`（从 Release 下载，或本地构建输出）可在 UEFI Shell 中做运行时调参与逐路诊断，也可改名放到 `\EFI\BOOT\BOOTX64.EFI` 由固件直接启动：
+   * **同卷根目录 `\turbo-unlock.ini`**：把 `turboedge.efi` 与模板 [turbo-unlock.ini](turbo-unlock.ini) 放在同一卷根目录（U 盘根目录）。无参数运行 `turboedge.efi`（或 `turboedge.efi apply` 无参数）会读取该文件，按其中的全部多路参数编程，然后按 nv-uefi-unlocker 的顺序 chainload 操作系统（`LoadImage/StartImage`）：`chain_target` 钉死路径 → 固件 BootOrder → 内置候选（Windows `bootmgfw`、Ubuntu/Fedora/Debian/Arch 等 shim/grub）→ 其他卷上的通用 `\EFI\BOOT\BOOTX64.EFI`。找不到 `\turbo-unlock.ini` 时退回逐路诊断（与旧行为一致）。
+   * **INI 语法**：UTF-8（接受 BOM、拒绝 UTF-16 BOM）、CRLF/LF/CR、`#`/`;` 注释、`key = value`；支持全部参数：`core/cache/sa`、`vccin`、`svid`、`uncore`、`ratio`、`ring`、`bins`、`turbo`、`lock`、`beep`，以及 `chainload`、`chain_target`、`chain_target_disk`。裸键作用于全部 8 路 slot（只编程在位 package）；`core2`、`uncore2`、`turbo2` 等后缀或 `[cpu1]`..`[cpu8]` 节可单独指定一路。`svid = on` 未显式给 `vccin` 时自动补 1800 mV（立即生效的 FIVR bug 点）。语法/取值/重复键错误会整份拒绝（不写入任何硬件），未知键仅警告忽略。`chainload = off` 让 INI 模式执行完留在 Shell。
+   * **命令**：`turboedge.efi info` 只做逐路诊断；`turboedge.efi apply <params...>` 只用命令行参数编程（不 chainload）；`turboedge.efi help` 显示帮助。参数词表与 `bake/tune` 相同（见 [dellimg.md](dellimg.md)）。
+   * **验证状态**：INI 解析器有宿主机单元测试；同卷 INI 读取、前条件拒绝与 `LoadImage/StartImage` chainload 回环已在 QEMU/OVMF 冒烟验证，真机验证仍待用户实测（尤其 Shell/非 Shell 启动方式与多卷 chainload 目标）。
 5. **运行时限制**：
    * FIVR 偏移是易失的（重启即清零）；OC lock 在复位前保持；锁置位后运行时调参器无法再编程倍频/电压——重启重试。
    * FIVR "bug"（SVID 遥测屏蔽）只在 VCCIN 1800 mV 时生效；其他 VCCIN 值需要**完全断电**后生效，热重启不行。

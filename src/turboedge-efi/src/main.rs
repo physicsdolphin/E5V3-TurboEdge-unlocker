@@ -7,28 +7,40 @@
 //!
 //! Command grammar (same vocabulary is planned for the future OS CLI):
 //!
-//!   turboedge                     diagnostics dump for every socket
-//!   turboedge info                same as above
+//!   turboedge                     with \turbo-unlock.ini on the same volume:
+//!                                 apply the file, then chainload the OS;
+//!                                 without the file: diagnostics dump
+//!   turboedge info                diagnostics dump for every socket
 //!   turboedge apply <params...>   program sockets, e.g.
 //!       turboedge apply core -30 vccin 1800 svid on uncore 12 33 turbo on lock on
+//!   turboedge apply               read \turbo-unlock.ini, apply it and hand off
 //!   turboedge help
 //!
-//! Parameter keys (bare form applies to both sockets, `1`/`2` suffixes target
-//! one): `core|cache|sa <mV>`, `vccin <mV|none>`, `svid on|off`,
-//! `uncore <min> <max>|none` (8..63), `ratio|ring <n|none>` (all-core / ring
-//! ratio instead of the fused maximum, 8..120), `bins <n,n,...|none>` (per-
-//! active-core-count ratios, 1C..: 1..=18 comma-separated values in one
-//! token, trailing bins inherit the last, 0 = default; the `svid`/`ratio`/
-//! `ring`/`bins`/`turbo`/`lock` keys also take `1`/`2` suffixes), `turbo
-//! on|off` (per-socket unlock), `lock on|off` (per-socket OC lock),
+//! Parameter keys (bare form applies to every socket, a `1`..`8` suffix
+//! targets one socket): `core|cache|sa <mV>`, `vccin <mV|none>`,
+//! `svid on|off`, `uncore <min> <max>|none` (8..63), `ratio|ring <n|none>`
+//! (all-core / ring ratio instead of the fused maximum, 8..120),
+//! `bins <n,n,...|none>` (per-active-core-count ratios, 1C..: 1..=18
+//! comma-separated values, trailing bins inherit the last, 0 = default),
+//! `turbo on|off` (per-socket unlock), `lock on|off` (per-socket OC lock),
 //! `beep low|med|high|off`.
+//!
+//! `\turbo-unlock.ini` is read from the root of the volume this image was
+//! started from (see `turboedge_core::ini` and docs/turbo-unlock.ini for the
+//! grammar). After a successful INI apply the app scans SimpleFileSystem
+//! volumes and chainloads the OS loader with LoadImage/StartImage — same
+//! flow as nv-uefi-unlocker, including `chain_target` / `chain_target_disk`
+//! pins, firmware BootOrder resolution, the built-in candidate list and the
+//! generic \EFI\BOOT\BOOTX64.EFI fallback.
 
 #![no_std]
 #![no_main]
 
 use core::ffi::c_void;
+use core::fmt::Write as _;
 
 use turboedge_core::arch::{cpuid_eax, pit_beep, rdmsr, wrmsr, wrmsr64};
+use turboedge_core::ini::{self, ChainTargetDisk, IniConfig};
 use turboedge_core::{
     check_preconditions, program_steps, probe_steps, BeepTone, Caps, ConfigError, CpuConfig,
     MAX_STEPS, MSR_BIOS_SIGN_ID, MSR_FLEX_RATIO, MSR_OC_MAILBOX, MSR_TURBO_RATIO_ACTIVATION,
@@ -43,6 +55,7 @@ use turboedge_core::{
 type Handle = *mut c_void;
 type Status = usize;
 const EFI_SUCCESS: Status = 0;
+const EFI_NOT_FOUND: Status = 0x8000_0000_0000_000E;
 
 #[repr(C)]
 pub struct SystemTable {
@@ -56,17 +69,36 @@ pub struct SystemTable {
     con_out: *mut c_void, // +0x40 — used here (Shell console exists)
     _standard_error_handle: Handle,
     _std_err: *mut c_void,
-    _runtime_services: *mut c_void,
+    runtime_services: *mut c_void,
     boot_services: *mut c_void, // +0x60
 }
 
+const BS_FREE_POOL: usize = 0x48;
 const BS_HANDLE_PROTOCOL: usize = 0x98;
+const BS_LOAD_IMAGE: usize = 0xC8;
+const BS_START_IMAGE: usize = 0xD0;
+const BS_LOCATE_HANDLE_BUFFER: usize = 0x138;
 const BS_LOCATE_PROTOCOL: usize = 0x140;
+const RT_GET_VARIABLE: usize = 0x48;
 const MP_GET_NUMBER_OF_PROCESSORS: usize = 0x00;
 const MP_GET_PROCESSOR_INFO: usize = 0x08;
 const MP_SWITCH_BSP: usize = 0x20;
 const MP_WHO_AM_I: usize = 0x30;
 const CONOUT_OUTPUT_STRING: usize = 0x08;
+
+// SimpleFileSystem / File / DevicePath protocol vtable offsets.
+const SFS_OPEN_VOLUME: usize = 0x08;
+const FILE_OPEN: usize = 0x08;
+const FILE_CLOSE: usize = 0x10;
+// EFI_FILE_PROTOCOL: Revision, Open, Close, Delete, Read, ...
+const FILE_READ: usize = 0x20;
+const FILE_MODE_READ: u64 = 0x1;
+
+const DP_TYPE_END: u8 = 0x7F;
+const DP_TYPE_MEDIA: u8 = 0x04;
+const DP_SUBTYPE_FILE: u8 = 0x04;
+const DP_SUBTYPE_HD: u8 = 0x01;
+const DP_END_ENTIRE: [u8; 4] = [0x7F, 0xFF, 0x04, 0x00];
 
 const MP_SERVICES_GUID: [u8; 16] = [
     0x05, 0xA6, 0xDD, 0x3F, 0x6E, 0xA7, 0x46, 0x4F, 0xAD, 0x29, 0x12, 0xF4, 0x53, 0x1B, 0x3D, 0x08,
@@ -74,6 +106,18 @@ const MP_SERVICES_GUID: [u8; 16] = [
 /// 5B1B31A1-9562-11d2-8E3F-00A0C969723B
 const LOADED_IMAGE_GUID: [u8; 16] = [
     0xA1, 0x31, 0x1B, 0x5B, 0x62, 0x95, 0xD2, 0x11, 0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B,
+];
+/// 964E5B22-6459-11D2-8E39-00A0C969723B — EFI_SIMPLE_FILE_SYSTEM_PROTOCOL
+const SIMPLE_FILE_SYSTEM_GUID: [u8; 16] = [
+    0x22, 0x5B, 0x4E, 0x96, 0x59, 0x64, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B,
+];
+/// 09576E91-6D3F-11D2-8E39-00A0C969723B — EFI_DEVICE_PATH_PROTOCOL
+const DEVICE_PATH_GUID: [u8; 16] = [
+    0x91, 0x6E, 0x57, 0x09, 0x3F, 0x6D, 0xD2, 0x11, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B,
+];
+/// 8BE4DF61-93CA-11D2-AA0D-00E098032B8C — EFI_GLOBAL_VARIABLE
+const GLOBAL_VARIABLE_GUID: [u8; 16] = [
+    0x61, 0xDF, 0xE4, 0x8B, 0xCA, 0x93, 0xD2, 0x11, 0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C,
 ];
 
 type HandleProtocolFn = unsafe extern "efiapi" fn(*mut c_void, *const u8, *mut *mut c_void) -> Status;
@@ -83,6 +127,17 @@ type GetProcessorInfoFn = unsafe extern "efiapi" fn(*mut c_void, usize, *mut Pro
 type SwitchBspFn = unsafe extern "efiapi" fn(*mut c_void, usize, u8) -> Status;
 type WhoAmIFn = unsafe extern "efiapi" fn(*mut c_void, *mut usize) -> Status;
 type OutputStringFn = unsafe extern "efiapi" fn(*mut c_void, *const u16) -> Status;
+type OpenVolumeFn = unsafe extern "efiapi" fn(*mut c_void, *mut *mut c_void) -> Status;
+type FileOpenFn = unsafe extern "efiapi" fn(*mut c_void, *mut *mut c_void, *const u16, u64, u64) -> Status;
+type FileReadFn = unsafe extern "efiapi" fn(*mut c_void, *mut usize, *mut u8) -> Status;
+type FileCloseFn = unsafe extern "efiapi" fn(*mut c_void) -> Status;
+type LocateHandleBufferFn = unsafe extern "efiapi" fn(u32, *const u8, *mut c_void, *mut usize, *mut *mut Handle) -> Status;
+type FreePoolFn = unsafe extern "efiapi" fn(*mut c_void) -> Status;
+type LoadImageFn =
+    unsafe extern "efiapi" fn(u8, Handle, *const u8, *const c_void, usize, *mut Handle) -> Status;
+type StartImageFn = unsafe extern "efiapi" fn(Handle, *mut usize, *mut *mut u16) -> Status;
+type GetVariableFn =
+    unsafe extern "efiapi" fn(*const u16, *const u8, *mut u32, *mut usize, *mut c_void) -> Status;
 
 unsafe fn vfn(ptr: *mut c_void, offset: usize) -> *mut c_void {
     unsafe { *(ptr as *mut u8).add(offset).cast::<*mut c_void>() }
@@ -153,10 +208,10 @@ impl Out {
             *slot = HEX[(v & 0xF) as usize];
             v >>= 4;
         }
-        for &d in &tmp[..digits] {
+        // tmp was filled low nibble first; print high nibble first.
+        for &d in tmp[..digits].iter().rev() {
             self.push(d);
         }
-        // the digits were produced low-first, tmp[..digits] now reads high-first
     }
 
     fn u32_hex(&mut self, v: u32) {
@@ -176,6 +231,713 @@ impl Out {
         unsafe { f(self.con_out, self.buf.as_ptr()) };
         self.len = 0;
     }
+}
+
+impl core::fmt::Write for Out {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.str(s);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Same-volume file access (INI) and OS chainload (nv-uefi-unlocker flow)
+// ---------------------------------------------------------------------------
+
+const MAX_VOLUMES: usize = 32;
+const MAX_DP_BYTES: usize = 2048;
+
+static mut INI_BUF: [u8; ini::MAX_RAW_BYTES] = [0; ini::MAX_RAW_BYTES];
+static mut BOOT_ORDER_BUF: [u8; 1024] = [0; 1024];
+static mut BOOT_OPT_BUF: [u8; 4096] = [0; 4096];
+
+/// Candidate OS loaders tried on every SimpleFileSystem volume, in the same
+/// priority order as nv-uefi-unlocker: Windows first, Linux distro loaders
+/// next; the generic removable-media default is handled separately last.
+const CANDIDATES: &[&str] = &[
+    "\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+    "\\EFI\\ubuntu\\shimx64.efi",
+    "\\EFI\\ubuntu\\grubx64.efi",
+    "\\EFI\\fedora\\shimx64.efi",
+    "\\EFI\\debian\\shimx64.efi",
+    "\\EFI\\arch\\grubx64.efi",
+    "\\EFI\\Manjaro\\grubx64.efi",
+    "\\EFI\\opensuse\\shimx64.efi",
+    "\\EFI\\grub\\grubx64.efi",
+    "\\EFI\\systemd\\systemd-bootx64.efi",
+    "\\EFI\\limine\\limine_x64.efi",
+    "\\EFI\\shim\\shimx64.efi",
+];
+const GENERIC_LAST: &str = "\\EFI\\BOOT\\BOOTX64.EFI";
+
+fn utf16_from_ascii(s: &str, out: &mut [u16]) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() + 1 > out.len() {
+        return None;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        if c == 0 || c > 0x7F {
+            return None;
+        }
+        out[i] = c as u16;
+    }
+    out[b.len()] = 0;
+    Some(b.len())
+}
+
+fn utf16_path_to_ascii(payload: &[u8], out: &mut [u8; 256]) -> Option<usize> {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    while i + 1 < payload.len() {
+        let c = u16::from_le_bytes([payload[i], payload[i + 1]]);
+        if c == 0 {
+            break;
+        }
+        if c < 0x20 || c >= 0x7F || n >= ini::MAX_CHAIN_TARGET {
+            return None;
+        }
+        out[n] = c as u8;
+        n += 1;
+        i += 2;
+    }
+    if n == 0 || out[0] != b'\\' {
+        return None;
+    }
+    Some(n)
+}
+
+unsafe fn loaded_image_ptr(image: Handle, st: *mut SystemTable) -> Option<*mut u8> {
+    let bs = unsafe { (*st).boot_services };
+    let handle_proto: HandleProtocolFn =
+        unsafe { core::mem::transmute(vfn(bs, BS_HANDLE_PROTOCOL)) };
+    let mut li: *mut c_void = core::ptr::null_mut();
+    let r = unsafe { handle_proto(image, LOADED_IMAGE_GUID.as_ptr(), &mut li) };
+    if r == EFI_SUCCESS && !li.is_null() {
+        Some(li.cast::<u8>())
+    } else {
+        None
+    }
+}
+
+unsafe fn image_device_handle(image: Handle, st: *mut SystemTable) -> Option<Handle> {
+    let li = unsafe { loaded_image_ptr(image, st) }?;
+    let dev = unsafe { *(li.add(0x18).cast::<Handle>()) };
+    if dev.is_null() {
+        None
+    } else {
+        Some(dev)
+    }
+}
+
+unsafe fn open_volume_root(device: Handle, st: *mut SystemTable) -> Option<*mut c_void> {
+    let bs = unsafe { (*st).boot_services };
+    let handle_proto: HandleProtocolFn =
+        unsafe { core::mem::transmute(vfn(bs, BS_HANDLE_PROTOCOL)) };
+    let mut sfs: *mut c_void = core::ptr::null_mut();
+    let r = unsafe { handle_proto(device, SIMPLE_FILE_SYSTEM_GUID.as_ptr(), &mut sfs) };
+    if r != EFI_SUCCESS || sfs.is_null() {
+        return None;
+    }
+    let open_volume: OpenVolumeFn = unsafe { core::mem::transmute(vfn(sfs, SFS_OPEN_VOLUME)) };
+    let mut root: *mut c_void = core::ptr::null_mut();
+    let r = unsafe { open_volume(sfs, &mut root) };
+    if r == EFI_SUCCESS && !root.is_null() {
+        Some(root)
+    } else {
+        None
+    }
+}
+
+unsafe fn file_open(root: *mut c_void, path: *const u16) -> Result<*mut c_void, Status> {
+    let open: FileOpenFn = unsafe { core::mem::transmute(vfn(root, FILE_OPEN)) };
+    let mut f: *mut c_void = core::ptr::null_mut();
+    let r = unsafe { open(root, &mut f, path, FILE_MODE_READ, 0) };
+    if r == EFI_SUCCESS && !f.is_null() {
+        Ok(f)
+    } else {
+        Err(r)
+    }
+}
+
+unsafe fn file_close(f: *mut c_void) {
+    let close: FileCloseFn = unsafe { core::mem::transmute(vfn(f, FILE_CLOSE)) };
+    let _ = unsafe { close(f) };
+}
+
+unsafe fn volume_file_exists(handle: Handle, st: *mut SystemTable, path: &str) -> bool {
+    let mut pbuf = [0u16; 128];
+    if utf16_from_ascii(path, &mut pbuf).is_none() {
+        return false;
+    }
+    let Some(root) = (unsafe { open_volume_root(handle, st) }) else {
+        return false;
+    };
+    let found = match unsafe { file_open(root, pbuf.as_ptr()) } {
+        Ok(f) => {
+            unsafe { file_close(f) };
+            true
+        }
+        Err(_) => false,
+    };
+    unsafe { file_close(root) };
+    found
+}
+
+unsafe fn volume_dp(handle: Handle, st: *mut SystemTable) -> Option<*const u8> {
+    let bs = unsafe { (*st).boot_services };
+    let handle_proto: HandleProtocolFn =
+        unsafe { core::mem::transmute(vfn(bs, BS_HANDLE_PROTOCOL)) };
+    let mut dp: *mut c_void = core::ptr::null_mut();
+    let r = unsafe { handle_proto(handle, DEVICE_PATH_GUID.as_ptr(), &mut dp) };
+    if r == EFI_SUCCESS && !dp.is_null() {
+        Some(dp.cast::<u8>())
+    } else {
+        None
+    }
+}
+
+unsafe fn dp_total_len(ptr: *const u8) -> Option<usize> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut off = 0usize;
+    while off + 4 <= MAX_DP_BYTES {
+        let ty = unsafe { *ptr.add(off) };
+        let len = u16::from_le_bytes(unsafe { [*ptr.add(off + 2), *ptr.add(off + 3)] }) as usize;
+        if len < 4 || off + len > MAX_DP_BYTES {
+            return None;
+        }
+        off += len;
+        if ty == DP_TYPE_END {
+            return Some(off);
+        }
+    }
+    None
+}
+
+unsafe fn dp_slice<'a>(handle: Handle, st: *mut SystemTable) -> Option<&'a [u8]> {
+    let ptr = unsafe { volume_dp(handle, st) }?;
+    let len = unsafe { dp_total_len(ptr) }?;
+    Some(unsafe { core::slice::from_raw_parts(ptr, len) })
+}
+
+/// `base` (with END_ENTIRE) + FilePath(path) + END_ENTIRE into `out`.
+fn build_full_dp(base: &[u8], path: &str, out: &mut [u8]) -> Option<usize> {
+    if base.len() < 4 {
+        return None;
+    }
+    let end = base.len() - 4;
+    if &base[end..] != DP_END_ENTIRE.as_slice() {
+        return None;
+    }
+    let node_len = 4 + 2 * (path.len() + 1);
+    if node_len > u16::MAX as usize || end + node_len + 4 > out.len() {
+        return None;
+    }
+    out[..end].copy_from_slice(&base[..end]);
+    let mut o = end;
+    out[o] = DP_TYPE_MEDIA;
+    out[o + 1] = DP_SUBTYPE_FILE;
+    out[o + 2..o + 4].copy_from_slice(&(node_len as u16).to_le_bytes());
+    o += 4;
+    for b in path.bytes() {
+        out[o] = b;
+        out[o + 1] = 0;
+        o += 2;
+    }
+    out[o] = 0;
+    out[o + 1] = 0;
+    o += 2;
+    out[o..o + 4].copy_from_slice(&DP_END_ENTIRE);
+    Some(o + 4)
+}
+
+unsafe fn is_own_volume(image: Handle, st: *mut SystemTable, handle: Handle) -> bool {
+    let Some(li) = (unsafe { loaded_image_ptr(image, st) }) else {
+        return false;
+    };
+    let dev = unsafe { *(li.add(0x18).cast::<Handle>()) };
+    if dev == handle {
+        return true;
+    }
+    let fp = unsafe { *(li.add(0x20).cast::<*const u8>()) };
+    if fp.is_null() {
+        return false;
+    }
+    let mut off = 0usize;
+    let mut prefix = None;
+    while off + 4 <= MAX_DP_BYTES {
+        let ty = unsafe { *fp.add(off) };
+        let len = u16::from_le_bytes(unsafe { [*fp.add(off + 2), *fp.add(off + 3)] }) as usize;
+        if len < 4 || off + len > MAX_DP_BYTES {
+            break;
+        }
+        if ty == DP_TYPE_END {
+            break;
+        }
+        if ty == DP_TYPE_MEDIA && unsafe { *fp.add(off + 1) } == DP_SUBTYPE_FILE {
+            prefix = Some(off);
+            break;
+        }
+        off += len;
+    }
+    let Some(prefix_len) = prefix else {
+        return false;
+    };
+    if prefix_len == 0 {
+        return false;
+    }
+    let Some(vdp) = (unsafe { dp_slice(handle, st) }) else {
+        return false;
+    };
+    if vdp.len() < 4 || vdp.len() - 4 != prefix_len {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < prefix_len {
+        if unsafe { *fp.add(i) } != vdp[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// LoadImage/StartImage the loader at `path` on `vol`. Returns true when
+/// LoadImage + StartImage both returned success (control may also have
+/// passed to an OS loader that never returned).
+unsafe fn start_loader(
+    out: &mut Out,
+    st: *mut SystemTable,
+    image: Handle,
+    vol: Handle,
+    path: &str,
+) -> bool {
+    let Some(base) = (unsafe { dp_slice(vol, st) }) else {
+        out.str("CHAIN: volume has no device path\n");
+        return false;
+    };
+    let mut full = [0u8; 1024];
+    if build_full_dp(base, path, &mut full).is_none() {
+        out.str("CHAIN: device-path splice failed\n");
+        return false;
+    }
+    let bs = unsafe { (*st).boot_services };
+    let load: LoadImageFn = unsafe { core::mem::transmute(vfn(bs, BS_LOAD_IMAGE)) };
+    let mut child: Handle = core::ptr::null_mut();
+    let r = unsafe {
+        load(
+            0,
+            image,
+            full.as_ptr(),
+            core::ptr::null(),
+            0,
+            &mut child,
+        )
+    };
+    if r != EFI_SUCCESS || child.is_null() {
+        let _ = write!(out, "CHAIN: LoadImage failed (status 0x{:X})\n", r);
+        return false;
+    }
+    let start: StartImageFn = unsafe { core::mem::transmute(vfn(bs, BS_START_IMAGE)) };
+    let mut exit_size = 0usize;
+    let mut exit_data: *mut u16 = core::ptr::null_mut();
+    out.flush();
+    let r = unsafe { start(child, &mut exit_size, &mut exit_data) };
+    if r == EFI_SUCCESS {
+        out.str("CHAIN: loader returned success\n");
+        true
+    } else {
+        let _ = write!(out, "CHAIN: StartImage failed (status 0x{:X})\n", r);
+        false
+    }
+}
+
+unsafe fn enumerate_volumes(st: *mut SystemTable) -> ([Handle; MAX_VOLUMES], usize) {
+    let mut arr: [Handle; MAX_VOLUMES] = [core::ptr::null_mut(); MAX_VOLUMES];
+    let mut n = 0usize;
+    let bs = unsafe { (*st).boot_services };
+    let locate: LocateHandleBufferFn =
+        unsafe { core::mem::transmute(vfn(bs, BS_LOCATE_HANDLE_BUFFER)) };
+    let mut count = 0usize;
+    let mut buf: *mut Handle = core::ptr::null_mut();
+    let r = unsafe {
+        locate(
+            2, // ByProtocol
+            SIMPLE_FILE_SYSTEM_GUID.as_ptr(),
+            core::ptr::null_mut(),
+            &mut count,
+            &mut buf,
+        )
+    };
+    if r == EFI_SUCCESS && !buf.is_null() {
+        let slice = unsafe { core::slice::from_raw_parts(buf, count) };
+        for &h in slice {
+            if n < MAX_VOLUMES {
+                arr[n] = h;
+                n += 1;
+            }
+        }
+        let free: FreePoolFn = unsafe { core::mem::transmute(vfn(bs, BS_FREE_POOL)) };
+        let _ = unsafe { free(buf.cast()) };
+    }
+    (arr, n)
+}
+
+unsafe fn volume_matches_disk(handle: Handle, st: *mut SystemTable, sel: &ChainTargetDisk) -> bool {
+    let Some(dp) = (unsafe { dp_slice(handle, st) }) else {
+        return false;
+    };
+    ini::hd_node_matches(dp, sel)
+}
+
+fn hd_identity_matches(vol_dp: &[u8], opt_hd: &[u8]) -> bool {
+    if opt_hd.len() < 42 {
+        return false;
+    }
+    let mut off = 0usize;
+    while off + 4 <= vol_dp.len() {
+        let len = u16::from_le_bytes([vol_dp[off + 2], vol_dp[off + 3]]) as usize;
+        if len < 4 || off + len > vol_dp.len() {
+            break;
+        }
+        let ty = vol_dp[off];
+        let sub = vol_dp[off + 1];
+        if ty == DP_TYPE_END {
+            break;
+        }
+        if ty == DP_TYPE_MEDIA && sub == DP_SUBTYPE_HD && len >= 42 {
+            if &vol_dp[off + 4..off + 8] == &opt_hd[4..8]
+                && &vol_dp[off + 24..off + 40] == &opt_hd[24..40]
+                && vol_dp[off + 40] == opt_hd[40]
+                && vol_dp[off + 41] == opt_hd[41]
+            {
+                return true;
+            }
+        }
+        off += len;
+    }
+    false
+}
+
+fn boot_var_name(num: u16, out: &mut [u16; 12]) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out[0] = b'B' as u16;
+    out[1] = b'o' as u16;
+    out[2] = b'o' as u16;
+    out[3] = b't' as u16;
+    out[4] = HEX[((num >> 12) & 0xF) as usize] as u16;
+    out[5] = HEX[((num >> 8) & 0xF) as usize] as u16;
+    out[6] = HEX[((num >> 4) & 0xF) as usize] as u16;
+    out[7] = HEX[(num & 0xF) as usize] as u16;
+    out[8] = 0;
+}
+
+unsafe fn runtime_get_variable(
+    st: *mut SystemTable,
+    name: *const u16,
+    buf: &mut [u8],
+) -> Option<usize> {
+    let rt = unsafe { (*st).runtime_services };
+    if rt.is_null() {
+        return None;
+    }
+    let get: GetVariableFn = unsafe { core::mem::transmute(vfn(rt, RT_GET_VARIABLE)) };
+    let mut attrs: u32 = 0;
+    let mut size = buf.len();
+    let r = unsafe {
+        get(
+            name,
+            GLOBAL_VARIABLE_GUID.as_ptr(),
+            &mut attrs,
+            &mut size,
+            buf.as_mut_ptr().cast(),
+        )
+    };
+    if r == EFI_SUCCESS && size <= buf.len() {
+        Some(size)
+    } else {
+        None
+    }
+}
+
+/// Follow the firmware's BootOrder to its first resolvable OS loader on a
+/// volume, skipping BootCurrent and our own volume (same precedence as
+/// nv-uefi-unlocker's firmware-resolve pass).
+unsafe fn try_firmware_chainload(
+    out: &mut Out,
+    st: *mut SystemTable,
+    image: Handle,
+    volumes: &[Handle],
+    filter: &[bool],
+    use_filter: bool,
+) -> bool {
+    let mut order_name = [0u16; 12];
+    if utf16_from_ascii("BootOrder", &mut order_name).is_none() {
+        return false;
+    }
+    let order_buf = unsafe { &mut *core::ptr::addr_of_mut!(BOOT_ORDER_BUF) };
+    let Some(order_len) = (unsafe { runtime_get_variable(st, order_name.as_ptr(), order_buf) })
+    else {
+        return false;
+    };
+    let mut current_num: Option<u16> = None;
+    let mut cur_name = [0u16; 12];
+    if utf16_from_ascii("BootCurrent", &mut cur_name).is_some() {
+        let mut cur_buf = [0u8; 4];
+        if let Some(n) = unsafe { runtime_get_variable(st, cur_name.as_ptr(), &mut cur_buf) } {
+            if n >= 2 {
+                current_num = Some(u16::from_le_bytes([cur_buf[0], cur_buf[1]]));
+            }
+        }
+    }
+    let mut off = 0usize;
+    while off + 2 <= order_len {
+        let num = u16::from_le_bytes([order_buf[off], order_buf[off + 1]]);
+        off += 2;
+        if Some(num) == current_num {
+            continue;
+        }
+        let mut bname = [0u16; 12];
+        boot_var_name(num, &mut bname);
+        let opt_buf = unsafe { &mut *core::ptr::addr_of_mut!(BOOT_OPT_BUF) };
+        let Some(opt_len) = (unsafe { runtime_get_variable(st, bname.as_ptr(), opt_buf) }) else {
+            continue;
+        };
+        if opt_len < 6 {
+            continue;
+        }
+        let fplen = u16::from_le_bytes([opt_buf[4], opt_buf[5]]) as usize;
+        let mut p = 6usize;
+        let mut dp_start = None;
+        while p + 1 < opt_len {
+            let c = u16::from_le_bytes([opt_buf[p], opt_buf[p + 1]]);
+            p += 2;
+            if c == 0 {
+                dp_start = Some(p);
+                break;
+            }
+        }
+        let Some(dp_start) = dp_start else {
+            continue;
+        };
+        if fplen < 4 || dp_start + fplen > opt_len {
+            continue;
+        }
+        let dp = &opt_buf[dp_start..dp_start + fplen];
+        let mut file_range: Option<(usize, usize)> = None;
+        let mut hd_range: Option<(usize, usize)> = None;
+        let mut noff = 0usize;
+        while noff + 4 <= dp.len() {
+            let len = u16::from_le_bytes([dp[noff + 2], dp[noff + 3]]) as usize;
+            if len < 4 || noff + len > dp.len() {
+                break;
+            }
+            let ty = dp[noff];
+            let sub = dp[noff + 1];
+            if ty == DP_TYPE_END {
+                break;
+            }
+            if ty == DP_TYPE_MEDIA && sub == DP_SUBTYPE_FILE && file_range.is_none() {
+                file_range = Some((noff, noff + len));
+            }
+            if ty == DP_TYPE_MEDIA && sub == DP_SUBTYPE_HD && hd_range.is_none() {
+                hd_range = Some((noff, noff + len));
+            }
+            noff += len;
+        }
+        let Some((fs, fe)) = file_range else {
+            continue;
+        };
+        if fe < fs + 4 {
+            continue;
+        }
+        let mut pbuf = [0u8; 256];
+        let Some(plen) = utf16_path_to_ascii(&dp[fs + 4..fe], &mut pbuf) else {
+            continue;
+        };
+        let Ok(path) = core::str::from_utf8(&pbuf[..plen]) else {
+            continue;
+        };
+        for (i, &vol) in volumes.iter().enumerate() {
+            if use_filter && !filter.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            if unsafe { is_own_volume(image, st, vol) } {
+                continue;
+            }
+            if let Some((hs, he)) = hd_range {
+                let Some(vdp) = (unsafe { dp_slice(vol, st) }) else {
+                    continue;
+                };
+                if !hd_identity_matches(vdp, &dp[hs..he]) {
+                    continue;
+                }
+            }
+            if unsafe { volume_file_exists(vol, st, path) } {
+                let _ = write!(out, "CHAIN-BOOT: Boot{:04X} -> {} (volume {})\n", num, path, i);
+                out.flush();
+                if unsafe { start_loader(out, st, image, vol, path) } {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Chainload the OS with the nv-uefi-unlocker precedence: pinned
+/// `chain_target` -> firmware BootOrder -> built-in candidate scan ->
+/// generic \EFI\BOOT\BOOTX64.EFI on another volume.
+fn cmd_chainload(
+    out: &mut Out,
+    st: *mut SystemTable,
+    image: Handle,
+    chain_target: Option<&str>,
+    chain_target_disk: Option<ChainTargetDisk>,
+) -> bool {
+    out.flush();
+    let (vols_arr, n) = unsafe { enumerate_volumes(st) };
+    if n == 0 {
+        out.str("CHAIN: no SimpleFileSystem volumes — cannot chainload\n");
+        return false;
+    }
+    let volumes = &vols_arr[..n];
+    let mut filter = [true; MAX_VOLUMES];
+    let mut use_filter = false;
+    if let Some(sel) = chain_target_disk {
+        let mut any = false;
+        for i in 0..n {
+            filter[i] = unsafe { volume_matches_disk(volumes[i], st, &sel) };
+            any |= filter[i];
+        }
+        if any {
+            use_filter = true;
+        } else {
+            out.str("CHAIN: chain_target_disk matched no volume — full scan\n");
+        }
+    }
+
+    if let Some(path) = chain_target {
+        out.str("CHAIN: trying pinned chain_target ");
+        out.str(path);
+        out.str("\n");
+        for i in 0..n {
+            if use_filter && !filter[i] {
+                continue;
+            }
+            if unsafe { volume_file_exists(volumes[i], st, path) } {
+                let _ = write!(out, "CHAIN: pinned loader found on volume {}\n", i);
+                if unsafe { start_loader(out, st, image, volumes[i], path) } {
+                    return true;
+                }
+            }
+        }
+        out.str("CHAIN: pinned target not found or failed — falling back\n");
+    }
+
+    if unsafe { try_firmware_chainload(out, st, image, volumes, &filter, use_filter) } {
+        return true;
+    }
+
+    for path in CANDIDATES {
+        for i in 0..n {
+            if use_filter && !filter[i] {
+                continue;
+            }
+            if unsafe { volume_file_exists(volumes[i], st, path) } {
+                let _ = write!(out, "CHAIN: trying {} on volume {}\n", path, i);
+                if unsafe { start_loader(out, st, image, volumes[i], path) } {
+                    return true;
+                }
+            }
+        }
+    }
+
+    for i in 0..n {
+        if use_filter && !filter[i] {
+            continue;
+        }
+        if unsafe { is_own_volume(image, st, volumes[i]) } {
+            continue;
+        }
+        if unsafe { volume_file_exists(volumes[i], st, GENERIC_LAST) } {
+            let _ = write!(out, "CHAIN: trying generic {} on volume {}\n", GENERIC_LAST, i);
+            if unsafe { start_loader(out, st, image, volumes[i], GENERIC_LAST) } {
+                return true;
+            }
+        }
+    }
+
+    out.str("CHAIN: no OS loader found — staying in shell\n");
+    false
+}
+
+enum IniRead {
+    Absent,
+    Failed { stage: &'static str, status: Status },
+    Content(usize),
+}
+
+unsafe fn read_same_volume_ini(image: Handle, st: *mut SystemTable) -> IniRead {
+    let Some(dev) = (unsafe { image_device_handle(image, st) }) else {
+        return IniRead::Absent;
+    };
+    let Some(root) = (unsafe { open_volume_root(dev, st) }) else {
+        return IniRead::Absent;
+    };
+    let mut pbuf = [0u16; 64];
+    if utf16_from_ascii(ini::INI_PATH, &mut pbuf).is_none() {
+        unsafe { file_close(root) };
+        return IniRead::Absent;
+    }
+    let f = match unsafe { file_open(root, pbuf.as_ptr()) } {
+        Ok(f) => f,
+        Err(e) => {
+            unsafe { file_close(root) };
+            if e == EFI_NOT_FOUND {
+                return IniRead::Absent;
+            }
+            return IniRead::Failed { stage: "open", status: e };
+        }
+    };
+    let read_fn: FileReadFn = unsafe { core::mem::transmute(vfn(f, FILE_READ)) };
+    let dst = core::ptr::addr_of_mut!(INI_BUF) as *mut u8;
+    let mut len = 0usize;
+    loop {
+        if len >= ini::MAX_RAW_BYTES {
+            let mut extra = 0u8;
+            let mut n = 1usize;
+            let r = unsafe { read_fn(f, &mut n, &mut extra) };
+            unsafe {
+                file_close(f);
+                file_close(root);
+            }
+            if r == EFI_SUCCESS && n > 0 {
+                return IniRead::Failed { stage: "size limit", status: ini::MAX_RAW_BYTES as Status };
+            }
+            return IniRead::Content(len);
+        }
+        let space = ini::MAX_RAW_BYTES - len;
+        let mut n = core::cmp::min(space, 512);
+        let r = unsafe { read_fn(f, &mut n, dst.add(len)) };
+        if r != EFI_SUCCESS {
+            unsafe {
+                file_close(f);
+                file_close(root);
+            }
+            return IniRead::Failed { stage: "read", status: r };
+        }
+        if n == 0 {
+            break;
+        }
+        len += n;
+    }
+    unsafe {
+        file_close(f);
+        file_close(root);
+    }
+    IniRead::Content(len)
 }
 
 // ---------------------------------------------------------------------------
@@ -868,20 +1630,95 @@ fn cmd_apply(out: &mut Out, st: *mut SystemTable, req: &ApplyRequest) {
     }
 }
 
+fn request_from_ini(cfg: &IniConfig<'_>) -> ApplyRequest {
+    let mut req = ApplyRequest::new();
+    for k in 0..8 {
+        req.sockets[k] = SocketCfg { cpu: cfg.sockets[k].cpu, present: cfg.sockets[k].present };
+        req.turbo[k] = cfg.sockets[k].turbo;
+        req.lock[k] = cfg.sockets[k].lock;
+    }
+    req.beep = cfg.beep;
+    req
+}
+
+/// Default boot-app flow: read `\turbo-unlock.ini` from our own volume,
+/// apply every entry, then chainload the OS. Without the file, behave like
+/// the historical diagnostics command.
+fn cmd_ini(out: &mut Out, st: *mut SystemTable, image: Handle) {
+    match unsafe { read_same_volume_ini(image, st) } {
+        IniRead::Absent => {
+            out.str("INI: ");
+            out.str(ini::INI_PATH);
+            out.str(" not found — showing diagnostics\n");
+            cmd_info(out, st);
+        }
+        IniRead::Failed { stage, status } => {
+            out.str("INI: read failed (");
+            out.str(stage);
+            out.str(") status 0x");
+            out.u64_hex(status as u64);
+            out.str("\n");
+        }
+        IniRead::Content(len) => {
+            let raw = unsafe {
+                core::slice::from_raw_parts(core::ptr::addr_of!(INI_BUF) as *const u8, len)
+            };
+            match ini::parse(raw) {
+                Err(e) => {
+                    out.str("INI: refused: ");
+                    let _ = write!(out, "{}", e);
+                    out.str("\n");
+                }
+                Ok(cfg) => {
+                    out.str("INI: ");
+                    out.str(ini::INI_PATH);
+                    out.str(" loaded\n");
+                    for w in cfg.warnings() {
+                        out.str("INI-WARNING: line ");
+                        out.u64_dec(w.line as u64);
+                        out.str(": unknown key '");
+                        out.str(w.key);
+                        out.str("' ignored\n");
+                    }
+                    let req = request_from_ini(&cfg);
+                    cmd_apply(out, st, &req);
+                    if cfg.chainload {
+                        out.str("CHAIN: handing off to the OS loader\n");
+                        cmd_chainload(out, st, image, cfg.chain_target, cfg.chain_target_disk);
+                    } else {
+                        out.str("CHAIN: skipped (chainload = off)\n");
+                    }
+                }
+            }
+        }
+    }
+    out.flush();
+}
+
 fn cmd_help(out: &mut Out) {
     out.str(
         "commands:\n\
-         \x20 turboedge                diagnostics for every socket\n\
-         \x20 turboedge apply <params> program sockets\n\
+         \x20 turboedge                apply \\turbo-unlock.ini (same volume root)\n\
+         \x20                          then chainload the OS; no INI: diagnostics\n\
+         \x20 turboedge info           diagnostics for every socket\n\
+         \x20 turboedge apply <params> program sockets from the command line\n\
+         \x20 turboedge apply          same as no-arg: INI apply + chainload\n\
          \n\
          params (bare = every socket, a 1..8 suffix = one socket):\n\
          \x20 core|cache|sa <mV>      voltage offset, -1000..1000, 0 = skip\n\
          \x20 vccin <mV|none>        fixed VCCIN 1000..2500\n\
          \x20 svid on|off            SVID/FIVR 'bug' (needs explicit vccin)\n\
-         \x20 uncore <min> <max>     ratio window 10..33 (or 'none')\n\
+         \x20 uncore <min> <max>     ratio window 8..63 (or 'none')\n\
+         \x20 ratio|ring <n|none>    core/ring ratio 8..120 (or 'none')\n\
+         \x20 bins <list|none>       1C..18C ratios, comma-separated\n\
          \x20 turbo on|off           all-core ratio unlock from mailbox caps\n\
          \x20 lock on|off            OC_LOCK (MSR 0x194 bit 20)\n\
          \x20 beep low|med|high|off  completion beep\n\
+         \n\
+         INI keys: all params above (bare = all sockets, core2..core8 etc. per\n\
+         socket, optional [cpu1]..[cpu8] sections), plus beep, chainload on|off,\n\
+         chain_target = \\EFI\\...\\loader.efi, chain_target_disk = GUID|\n\
+         hd(partN,sigGUID). See docs/turbo-unlock.ini for a template.\n\
          \n\
          example: turboedge apply core -30 vccin 1800 svid on uncore 12 33 turbo on lock on\n",
     );
@@ -917,30 +1754,36 @@ pub extern "efiapi" fn efi_main(image: Handle, st: *mut SystemTable) -> Status {
 
     let args = unsafe { Args::from_image(image, st) };
 
-    if args.count == 0 || eq_ignore_case(args.tokens[0], "info") {
+    if args.count == 0 {
+        cmd_ini(&mut out, st, image);
+    } else if eq_ignore_case(args.tokens[0], "info") {
         cmd_info(&mut out, st);
     } else if eq_ignore_case(args.tokens[0], "help") || eq_ignore_case(args.tokens[0], "?") {
         cmd_help(&mut out);
     } else if eq_ignore_case(args.tokens[0], "apply") {
-        match parse_apply(&args.tokens[1..args.count]) {
-            Ok(req) => cmd_apply(&mut out, st, &req),
-            Err(e) => {
-                out.str("apply: ");
-                match e {
-                    ParseError::UnknownToken => out.str("unknown token\n"),
-                    ParseError::MissingValue => out.str("missing value\n"),
-                    ParseError::BadValue(w) => {
-                        out.str("bad value for '");
-                        out.str(w);
-                        out.str("'\n");
+        if args.count == 1 {
+            cmd_ini(&mut out, st, image);
+        } else {
+            match parse_apply(&args.tokens[1..args.count]) {
+                Ok(req) => cmd_apply(&mut out, st, &req),
+                Err(e) => {
+                    out.str("apply: ");
+                    match e {
+                        ParseError::UnknownToken => out.str("unknown token\n"),
+                        ParseError::MissingValue => out.str("missing value\n"),
+                        ParseError::BadValue(w) => {
+                            out.str("bad value for '");
+                            out.str(w);
+                            out.str("'\n");
+                        }
+                        ParseError::Validation(ce) => {
+                            out.str("validation: ");
+                            out.str(config_error_str(ce));
+                            out.str("\n");
+                        }
                     }
-                    ParseError::Validation(ce) => {
-                        out.str("validation: ");
-                        out.str(config_error_str(ce));
-                        out.str("\n");
-                    }
+                    out.str("try 'turboedge help'\n");
                 }
-                out.str("try 'turboedge help'\n");
             }
         }
     } else {
