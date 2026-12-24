@@ -41,32 +41,22 @@ pub unsafe fn wrmsr64(msr: u32, value: u64) {
 }
 
 /// `cpuid` leaf → EAX (all we need: CPUID(1).EAX stepping check).
-/// EBX/ECX/EDX are clobbered (EBX is LLVM-reserved on the x86_64 target and
-/// needs no declaration; the IA32 build — `turboedge-pei` — declares it,
-/// because there `ebx` is an allocatable register that `cpuid` trashes).
+/// Use the compiler intrinsic rather than raw `asm!`: `cpuid` clobbers EBX,
+/// and LLVM reserves `rbx` from inline-asm operands on x86_64 while still
+/// keeping values live in it — the intrinsic tells the backend about all
+/// four clobbers correctly.
 ///
 /// # Safety
 /// `cpuid` never faults; the caller decides whether the leaf is meaningful.
 #[inline]
 pub unsafe fn cpuid_eax(leaf: u32) -> u32 {
     #[cfg(target_arch = "x86_64")]
-    unsafe {
-        let a: u32;
-        asm!("cpuid", inout("eax") leaf => a, out("ecx") _, out("edx") _, options(nostack));
-        a
+    {
+        core::arch::x86_64::__cpuid(leaf).eax
     }
     #[cfg(target_arch = "x86")]
-    unsafe {
-        let a: u32;
-        asm!(
-            "cpuid",
-            inout("eax") leaf => a,
-            out("ecx") _,
-            out("edx") _,
-            lateout("ebx") _,
-            options(nostack),
-        );
-        a
+    {
+        core::arch::x86::__cpuid(leaf).eax
     }
 }
 

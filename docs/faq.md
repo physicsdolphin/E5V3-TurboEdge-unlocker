@@ -190,10 +190,10 @@ ser8989 驱动的 DEPEX 依赖 5 个协议（含 S3 Save State 等）；Dell 13G
 
 ### 4 路 / 8 路机支持吗？验证过吗？
 
-**一句话：** 软件支持最多 8 路独立参数（`TECF` v7 8 slot，同一套驱动开机按在位 package 逐路编程），2 路机行为与旧版完全一致；但 4 路/8 路多路枚举尚未真机验证，仅结构级测试。
+**一句话：** 软件支持最多 8 路独立参数（`TECF` v7 8 slot，同一套驱动开机按在位 package 逐路编程）；旧 v6 双路路径已在 R730 真机验证，当前 v7 `GetProcessorInfo`/`StatusFlag` 路径需在正确 13G EPP 电源与健康 iDRAC 下重新验证；4 路/8 路多路枚举尚未真机验证，仅结构级测试。
 
 * `cpu2..cpu8 same|off|custom` 与 `core2`..`uncore8`、`bins2`..`bins8` 等参数可为每路设置独立值；R930（4 路）/8 路 EX 板在 [dellimg.md](dellimg.md) 有参数示例。
-* slot 3..8 在 2 路机上自然不在位（`None`）被跳过；R730 双路验证过。
+* slot 3..8 在 2 路机上自然不在位（`None`）被跳过；R730 真机双路验证记录来自旧 v6 路径，2026-12 的 v7/R730XD 实验受 R620 12G non-EPP 电源 / iDRAC 失配干扰，不作为当前 v7 路径的验证结论。
 * 真机未覆盖 4 路/8 路多路枚举；不要假设 R930/EX 板已经有硬件验证结论。详见 [validation.md](validation.md) 第 5.3、12 节与 [architecture.md](architecture.md) 第 12 节。
 
 ### 驱动的配置在哪里？怎么改参数而不重新编译？

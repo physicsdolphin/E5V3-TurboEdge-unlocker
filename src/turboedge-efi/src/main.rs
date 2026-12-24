@@ -41,11 +41,14 @@ use core::fmt::Write as _;
 
 use turboedge_core::arch::{cpuid_eax, pit_beep, rdmsr, wrmsr, wrmsr64};
 use turboedge_core::ini::{self, ChainTargetDisk, IniConfig};
+use turboedge_core::mp::{
+    package_leaders as select_package_leaders, ProcessorInfo, ProcessorLocation,
+};
 use turboedge_core::{
-    check_preconditions, program_steps, probe_steps, BeepTone, Caps, ConfigError, CpuConfig,
-    MAX_STEPS, MSR_BIOS_SIGN_ID, MSR_FLEX_RATIO, MSR_OC_MAILBOX, MSR_TURBO_RATIO_ACTIVATION,
-    MSR_TURBO_RATIO_LIMIT, MSR_TURBO_RATIO_LIMIT_SECONDARY, MSR_UNCORE_RATIO_LIMIT, OC_LOCK_BIT,
-    PreconditionError, Step, STEP_PLACEHOLDER,
+    check_preconditions, program_steps, probe_steps, BeepTone, Caps, ConfigError, CPUID_HASWELL_EP,
+    CpuConfig, MAX_STEPS, MSR_BIOS_SIGN_ID, MSR_FLEX_RATIO, MSR_OC_MAILBOX,
+    MSR_TURBO_RATIO_ACTIVATION, MSR_TURBO_RATIO_LIMIT, MSR_TURBO_RATIO_LIMIT_SECONDARY,
+    MSR_UNCORE_RATIO_LIMIT, OC_LOCK_BIT, PreconditionError, Step, STEP_PLACEHOLDER,
 };
 
 // ---------------------------------------------------------------------------
@@ -944,16 +947,6 @@ unsafe fn read_same_volume_ini(image: Handle, st: *mut SystemTable) -> IniRead {
 // MP services
 // ---------------------------------------------------------------------------
 
-/// `EFI_PROCESSOR_INFORMATION` — only the package number is of interest.
-#[repr(C)]
-struct ProcessorInfo {
-    package: u32,
-    _core: u32,
-    _thread: u32,
-    _pad: u32,
-    _status: u64,
-}
-
 struct Mp {
     proto: *mut c_void,
 }
@@ -974,10 +967,14 @@ impl Mp {
         if unsafe { f(self.proto, &mut n, &mut enabled) } == EFI_SUCCESS { n } else { 1 }
     }
 
-    fn who_am_i(&self) -> usize {
+    fn who_am_i(&self) -> Option<usize> {
         let f: WhoAmIFn = unsafe { core::mem::transmute(vfn(self.proto, MP_WHO_AM_I)) };
         let mut me = 0usize;
-        if unsafe { f(self.proto, &mut me) } == EFI_SUCCESS { me } else { 0 }
+        if unsafe { f(self.proto, &mut me) } == EFI_SUCCESS {
+            Some(me)
+        } else {
+            None
+        }
     }
 
     fn switch_bsp(&self, processor: usize) -> bool {
@@ -986,33 +983,21 @@ impl Mp {
         r == EFI_SUCCESS
     }
 
-    /// The package of a processor index, or `None` when the firmware does
-    /// not tell.
-    fn package_of(&self, processor: usize) -> Option<usize> {
+    /// Package number and status flags of a processor index, or `None` when
+    /// the firmware does not provide usable topology information.
+    fn processor_location(&self, processor: usize) -> Option<ProcessorLocation> {
         let f: GetProcessorInfoFn = unsafe { core::mem::transmute(vfn(self.proto, MP_GET_PROCESSOR_INFO)) };
-        let mut info = ProcessorInfo { package: u32::MAX, _core: 0, _thread: 0, _pad: 0, _status: 0 };
+        let mut info = ProcessorInfo::UNKNOWN;
         if unsafe { f(self.proto, processor, &mut info) } == EFI_SUCCESS && info.package != u32::MAX {
-            Some(info.package as usize)
+            Some(ProcessorLocation { package: info.package, status: info.status })
         } else {
             None
         }
     }
 
-    /// The lowest processor index of every package, up to 8 slots; slot 0 is
-    /// the BSP itself, `None` slots are packages that do not exist.
+    /// Lowest usable processor index per package, up to 8 config slots.
     fn package_leaders(&self, n: usize) -> [Option<usize>; 8] {
-        let mut leaders: [Option<usize>; 8] = [None; 8];
-        leaders[0] = Some(0);
-        let mut i = 1;
-        while i < n && i < 512 {
-            if let Some(pkg) = self.package_of(i) {
-                if pkg < 8 && leaders[pkg].is_none() {
-                    leaders[pkg] = Some(i);
-                }
-            }
-            i += 1;
-        }
-        leaders
+        select_package_leaders(n, |processor| self.processor_location(processor))
     }
 }
 
@@ -1442,6 +1427,18 @@ fn socket_diagnostics(out: &mut Out, idx: usize) {
     out.u64_dec(idx as u64);
     out.str(":\n");
 
+    // Check the CPU model before touching any model-specific MSR. This keeps
+    // diagnostics safe on non-Haswell-EP CPUs where 0x194/0x620/0x1AD..0x1AF
+    // may be reserved.
+    let cpuid = unsafe { cpuid_eax(1) };
+    out.str("  CPUID(1).EAX : 0x");
+    out.u32_hex(cpuid);
+    if !CPUID_HASWELL_EP.contains(&cpuid) {
+        out.str("  (NOT Haswell-EP 306F2/F3/F4 — skipping MSR diagnostics)\n");
+        return;
+    }
+    out.str("\n");
+
     unsafe { wrmsr(MSR_BIOS_SIGN_ID, 0, 0) };
     let cpuid = unsafe { cpuid_eax(1) };
     let uc_rev = unsafe { rdmsr(MSR_BIOS_SIGN_ID).1 };
@@ -1451,10 +1448,7 @@ fn socket_diagnostics(out: &mut Out, idx: usize) {
     let t1ae = unsafe { rdmsr(MSR_TURBO_RATIO_LIMIT_SECONDARY) };
     let t1af = unsafe { rdmsr(MSR_TURBO_RATIO_ACTIVATION) };
 
-    out.str("  CPUID(1).EAX : 0x");
-    out.u32_hex(cpuid);
-    out.str(if turboedge_core::CPUID_HASWELL_EP.contains(&cpuid) { "" } else { "  (NOT Haswell-EP 306F2/F3/F4!)" });
-    out.str("\n  microcode rev : 0x");
+    out.str("  microcode rev : 0x");
     out.u32_hex(uc_rev);
     out.str(if uc_rev == 0 { " (base ROM — exploit-ready)" } else { " (patch loaded — REMOVE 306F2 from flash)" });
     out.str("\n  OC lock 0x194 : 0x");
@@ -1504,24 +1498,35 @@ fn cmd_info(out: &mut Out, st: *mut SystemTable) {
     out.u64_dec(n as u64);
     out.str(" processor(s)\n\n");
 
-    let orig = mp.who_am_i();
+    let Some(orig) = mp.who_am_i() else {
+        out.str("WhoAmI failed — cannot safely enumerate sockets\n");
+        return;
+    };
+    let mut switched = false;
     if orig != 0 {
-        mp.switch_bsp(0);
+        if !mp.switch_bsp(0) {
+            out.str("SwitchBSP(0) failed — cannot safely enumerate sockets\n");
+            return;
+        }
+        switched = true;
     }
     // one diagnostics block per package the board actually has (up to 8)
     let leaders = mp.package_leaders(n);
     for (k, l) in leaders.iter().enumerate() {
         let Some(p) = *l else { continue };
-        if k > 0 && !mp.switch_bsp(p) {
-            out.str("CPU");
-            out.u64_dec(k as u64 + 1);
-            out.str(": SwitchBSP failed\n");
-            continue;
+        if k > 0 {
+            if !mp.switch_bsp(p) {
+                out.str("CPU");
+                out.u64_dec(k as u64 + 1);
+                out.str(": SwitchBSP failed\n");
+                continue;
+            }
+            switched = true;
         }
         socket_diagnostics(out, k + 1);
     }
-    if orig != 0 {
-        mp.switch_bsp(orig);
+    if switched && !mp.switch_bsp(orig) {
+        out.str("warning: failed to restore original BSP\n");
     }
 }
 
@@ -1551,24 +1556,41 @@ fn describe_socket(out: &mut Out, cfg: &CpuConfig) {
 }
 
 fn cmd_apply(out: &mut Out, st: *mut SystemTable, req: &ApplyRequest) {
+    // Reject unsupported CPUs before locating MP Services or touching MSRs.
+    let cpuid = unsafe { cpuid_eax(1) };
+    if !CPUID_HASWELL_EP.contains(&cpuid) {
+        print_precondition_error(out, PreconditionError::WrongCpu { cpuid });
+        out.str("nothing programmed\n");
+        return;
+    }
     let Some(mp) = Mp::locate(st) else {
         out.str("MP Services protocol not found\n");
         return;
     };
     let n = mp.number_of_processors();
-    let orig = mp.who_am_i();
+    let Some(orig) = mp.who_am_i() else {
+        out.str("WhoAmI failed — nothing programmed\n");
+        return;
+    };
+    let mut switched = false;
     if orig != 0 {
-        mp.switch_bsp(0);
+        if !mp.switch_bsp(0) {
+            out.str("SwitchBSP(0) failed — nothing programmed\n");
+            return;
+        }
+        switched = true;
     }
 
     unsafe { wrmsr(MSR_BIOS_SIGN_ID, 0, 0) };
-    if let Err(e) = check_preconditions(
-        unsafe { cpuid_eax(1) },
-        unsafe { rdmsr(MSR_BIOS_SIGN_ID).1 },
-        unsafe { rdmsr(MSR_FLEX_RATIO).0 },
-    ) {
+    let cpuid = unsafe { cpuid_eax(1) };
+    let uc_rev = unsafe { rdmsr(MSR_BIOS_SIGN_ID).1 };
+    let flex = unsafe { rdmsr(MSR_FLEX_RATIO).0 };
+    if let Err(e) = check_preconditions(cpuid, uc_rev, flex) {
         print_precondition_error(out, e);
         out.str("nothing programmed\n");
+        if switched && !mp.switch_bsp(orig) {
+            out.str("warning: failed to restore original BSP\n");
+        }
         return;
     }
 
@@ -1592,6 +1614,7 @@ fn cmd_apply(out: &mut Out, st: *mut SystemTable, req: &ApplyRequest) {
                 any_fail = true;
                 continue;
             }
+            switched = true;
             if unsafe { rdmsr(MSR_FLEX_RATIO).0 } & OC_LOCK_BIT != 0 {
                 out.str("CPU");
                 out.u64_dec(label as u64);
@@ -1620,8 +1643,8 @@ fn cmd_apply(out: &mut Out, st: *mut SystemTable, req: &ApplyRequest) {
         }
     }
 
-    if orig != 0 {
-        mp.switch_bsp(orig);
+    if switched && !mp.switch_bsp(orig) {
+        out.str("warning: failed to restore original BSP\n");
     }
     out.str(if any_fail { "done with failures\n" } else { "done\n" });
     out.str("note: FIVR offsets are volatile (cleared by reset); OC lock is sticky until reset\n");

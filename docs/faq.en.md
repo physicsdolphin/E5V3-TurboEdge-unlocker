@@ -190,10 +190,10 @@ The 13G + E5 v3 BIOS image also supports `--nvme 5` (or other `NvmExpressDxe` va
 
 ### Are 4-socket / 8-socket machines supported? Have they been validated?
 
-**In one sentence:** The software supports independent parameters for up to 8 sockets (`TECF` v7 has 8 slots, and the same driver programs each present package at boot), and 2-socket behavior is identical to the previous version; however, 4-/8-socket multi-socket enumeration has not been validated on hardware and has only structural-level testing.
+**In one sentence:** The software supports independent parameters for up to 8 sockets (`TECF` v7 has 8 slots, and the same driver programs each present package at boot); the older v6 dual-socket path was validated on R730 hardware, while the current v7 `GetProcessorInfo`/`StatusFlag` path needs re-validation with a correct 13G EPP PSU and healthy iDRAC; 4-/8-socket multi-socket enumeration has not been validated on hardware and has only structural-level testing.
 
 * Parameters such as `cpu2..cpu8 same|off|custom`, `core2`..`uncore8`, and `bins2`..`bins8` can set independent values per socket; [dellimg.en.md](dellimg.en.md) has parameter examples for R930 (4-socket)/8-socket EX boards.
-* Slots 3..8 are naturally absent (`None`) on 2-socket machines and are skipped; the dual-socket R730 has been validated.
+* Slots 3..8 are naturally absent (`None`) on 2-socket machines and are skipped; the R730 dual-socket hardware validation record comes from the older v6 path, and the December 2026 v7/R730XD experiments were confounded by the R620 12G non-EPP PSU / iDRAC mismatch, so they do not validate the current v7 path.
 * On-hardware testing has not covered 4-/8-socket enumeration; do not assume that R930/EX boards have hardware validation results. See Sections 5.3 and 12 of [validation.en.md](validation.en.md) and Section 12 of [architecture.en.md](architecture.en.md).
 
 ### Where is the driver configuration? How can I change parameters without recompiling?

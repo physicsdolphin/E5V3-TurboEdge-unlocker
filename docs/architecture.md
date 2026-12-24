@@ -150,7 +150,7 @@ OC mailbox 是 Haswell-EP 提供的一个经 MSR 0x150 访问的命令/数据接
 
 * 每条需要检查的命令在 `wrmsr(0x150, data, cmd)` 之后只做**一次**读回检查：读回值高 32 位的低字节 DL 为 0 表示成功；没有重试循环。ser8989 也是每条命令一次 `cmp dl, 0`。
 * `cmd 0x13`（VCCIN）从不检查状态。
-* 在 `src/turboedge-core` 中，命令序列被抽象成 `Step::Mailbox { cmd, data, check_status }`，由 `turboedge-dxe` / `turboedge-pei` / `turboedge-efi` 翻译为 `rdmsr`/`wrmsr`；33 个单元测试对齐真机验证过的载荷与 INI 语法。
+* 在 `src/turboedge-core` 中，命令序列被抽象成 `Step::Mailbox { cmd, data, check_status }`，由 `turboedge-dxe` / `turboedge-pei` / `turboedge-efi` 翻译为 `rdmsr`/`wrmsr`；39 个单元测试对齐真机验证过的载荷、INI 语法与 PI MP/package 规范语义。
 * 实现顺序（每路）：先读 Core/Cache 最大倍频（`probe_steps`），再按配置生成 `program_steps`：Core 偏移、Cache 偏移、SA 偏移、VCCIN、uncore、Turbo 倍频 MSR、OC lock。
 
 **例子：** 读取 Core 最大倍频写入 `MSR 0x150` 的 EDX=`0x8000_0001`、EAX=0；读回 `EAX[7:0]` 为最大倍频（例如 33）。之后对 Core 设置 −25 mV 就是写 EDX=`0x8000_0011`、EAX=`voltage_payload(-25) | 33`（即 `0xFCC0_0000 | 33`）。
@@ -376,23 +376,24 @@ ser8989 的 DXE 驱动 DEPEX 依赖 5 个协议（含 S3 Save State 等）。**D
 `efi_main(ImageHandle, SystemTable)`：
 
 1. 读取 `.tepara` `TECF` 参数块并校验校验和；有效性只来自块自身（不比较编译期常量，否则 `dellimg tune` 改写后的块会被拒绝）。无效 → `EFI_SUCCESS`。
-2. 通过 `BootServices->LocateProtocol(MP Services GUID)` 定位 MP Services 协议；失败 → `EFI_SUCCESS`。
-3. `GetNumberOfProcessors`、`WhoAmI`；若当前不是 processor 0，调用 `SwitchBSP(0, EnableOldBSP = TRUE)` 切到 BSP；失败 → `EFI_SUCCESS`。
-4. 前条件检查（当前 BSP）：写 `IA32_BIOS_SIGN_ID`（MSR 0x8B）= 0；检查 `CPUID(1).EAX`、`rdmsr(0x8B)` 高 32 位、`rdmsr(0x194) & BIT20`。失败则切回原 BSP 并返回 `EFI_SUCCESS`（礼貌拒绝）。
-5. 枚举 package：`package_leaders(n)` 以 processor 0（当前 BSP）为 slot 0，扫描 processor 索引 1..`min(n,512)`，通过 `GetProcessorInfo` 读取 package 号，为每个 package（0..7）记录最低索引的 processor 作为 leader；不存在的 slot 为 `None`，直接跳过。
-6. 对每个 slot `k = 0..8`：
+2. 先检查 `CPUID(1).EAX` 是否属于 306F2/F3/F4；不匹配直接 `EFI_SUCCESS`（在访问 MP Services 或任何型号相关 MSR 之前安全空操作）。
+3. 通过 `BootServices->LocateProtocol(MP Services GUID)` 定位 MP Services 协议；失败 → `EFI_SUCCESS`。
+4. `GetNumberOfProcessors`、`WhoAmI`；`WhoAmI` 失败 → `EFI_SUCCESS`（不猜测当前 BSP）。若当前不是 processor 0，调用 `SwitchBSP(0, EnableOldBSP = TRUE)` 切到 BSP 并记录 `switched`；失败 → `EFI_SUCCESS`。
+5. 前条件检查（当前 BSP）：再次确认 CPU 型号后写 `IA32_BIOS_SIGN_ID`（MSR 0x8B）= 0、执行 `CPUID(1)`、再读 `rdmsr(0x8B)` 高 32 位与 `rdmsr(0x194) & BIT20`；不匹配则若 `switched` 切回原 BSP 并返回 `EFI_SUCCESS`（礼貌拒绝）。
+6. 枚举 package：共享核心库 `turboedge_core::mp::package_leaders` 以 processor 0（当前 BSP）为 slot 0，扫描 processor 索引 1..`min(n,1024)`；`GetProcessorInfo` 返回的 `StatusFlag` 过滤 disabled/unhealthy 处理器（`StatusFlag == 0` 视为固件未提供、按可用处理），其余 package 按 package 号升序映射到 slot 1..7（不要求 package 号从 0 连续）。若固件完全不提供 package 信息，回退到 ser8989 first/last 方案（slot0=0、slot1=n-1）；不存在的 slot 为 `None`，直接跳过。
+7. 对每个 slot `k = 0..8`：
    * 跳过不存在的 package；
    * 若 `cpus[k] == CpuConfig::IDENTITY` 且 `turbo[k] == false` 且 `lock[k] == false`，跳过该 slot（无操作）；
-   * `k > 0` 时切换到该 package 的 leader BSP；若 `SwitchBSP` 失败则跳过；检查该 package 的 MSR 0x194 bit 20（已锁定则跳过）；
+   * `k > 0` 时切换到该 package 的 leader BSP；若 `SwitchBSP` 失败则跳过；成功则置 `switched` 并检查该 package 的 MSR 0x194 bit 20（已锁定则跳过）；
    * `program_socket`：先 `probe_steps` 读 Core/Cache 最大倍频，再 `program_steps` 生成步骤并 `run_steps` 执行（mailbox 状态错误会中止该路，但驱动仍继续其他路/返回成功）。
-7. 切回原 BSP（若切换过）；若参数块配置了 `beep`，通过 PIT channel 2 鸣响一声（divisor：low 4000 / med 1000 / high 256）；返回 `EFI_SUCCESS`。
-8. `panic_handler` 自旋停机（无控制台输出）。
+8. 若 `switched` 为真则切回原 BSP（即使 `orig == 0`、循环中曾切到其他 package 也会切回）；若参数块配置了 `beep`，通过 PIT channel 2 鸣响一声（divisor：low 4000 / med 1000 / high 256）；返回 `EFI_SUCCESS`。
+9. `panic_handler` 自旋停机（无控制台输出）。
 
 MP Services 标准 EDK2 vtable 布局（DXE EFI_MP_SERVICES_PROTOCOL）：+0x00 `GetNumberOfProcessors`、+0x08 `GetProcessorInfo`、+0x10 `StartupAllAPs`、+0x18 `StartupThisAP`、+0x20 `SwitchBSP`、+0x28 `EnableDisableAP`、+0x30 `WhoAmI`（ser8989 逆向确认无非常规用法）。
 
 ### 10.3 共享核心库与 UEFI Shell 应用
 
-* `src/turboedge-core`：`no_std` 纯逻辑协议库，包含 OC mailbox 命令编码、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验，以及 `\turbo-unlock.ini` 解析器（`ini` 模块，UTF-8/注释/`key = value`/`[cpuN]` 节/全多路参数与 `chain_target`、`chain_target_disk`）；前端只在 `run_steps` 中把它们翻译成真实 `rdmsr`/`wrmsr`，因此硬件序列与 INI 语法可在宿主机单元测试（33 个测试，对齐真机验证过的载荷与解析规则）。
+* `src/turboedge-core`：`no_std` 纯逻辑协议库，包含 OC mailbox 命令编码、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验、`\turbo-unlock.ini` 解析器（`ini` 模块，UTF-8/注释/`key = value`/`[cpuN]` 节/全多路参数与 `chain_target`、`chain_target_disk`），以及通用 PI MP Services 结构与 package 枚举逻辑（`mp` 模块）；前端只在 `run_steps` 中把它们翻译成真实 `rdmsr`/`wrmsr`，因此硬件序列、INI 语法与 package 枚举策略可在宿主机单元测试（39 个测试，对齐真机验证过的载荷、解析规则与 PI 规范语义）。
 * `src/turboedge-efi`：UEFI Shell 应用 `turboedge.efi`（从 Release 下载或本地构建；`dist/` 只是本地工作/构建目录，仓库不提交），在控制台已初始化的 Shell 环境运行，也可改名放在 `\EFI\BOOT\BOOTX64.EFI` 由固件直接启动：
   * `turboedge`（无参数，或 `turboedge apply` 无参数）：从**自身所在卷的根目录**读取 `\turbo-unlock.ini`（经 LoadedImage 的 DeviceHandle 打开 SimpleFileSystem）；按文件把全部多路参数（`core/cache/sa/vccin/svid/uncore/ratio/ring/bins/turbo/lock`、`beep`；裸键作用于全部 8 路 slot，`core2` 等后缀或 `[cpu1]..[cpu8]` 节单独指定一路）一次性编程，然后按 nv-uefi-unlocker 的顺序 chainload OS loader：`chain_target` 钉死路径 → 固件 BootOrder（跳过 BootCurrent 与本卷）→ 内置候选（`bootmgfw`、各 Linux shim/grub 等）→ 其他卷上的通用 `\EFI\BOOT\BOOTX64.EFI`；`LoadImage` 使用卷设备路径 + FilePath 节点拼出的完整路径，`StartImage` 交棒。文件中无 `\turbo-unlock.ini` 时退回逐路诊断转储；`chainload = off` 只执行参数、留在 Shell。
   * `turboedge info`：仅逐路诊断转储（不读 INI、不 chainload）；
@@ -433,19 +434,20 @@ MP Services 标准 EDK2 vtable 布局（DXE EFI_MP_SERVICES_PROTOCOL）：+0x00 
 入口 `pei_main(_file, pei_services)`（IA32 上 `efiapi` 为 32 位调用约定；PEI services 表项在 IA32 上是 4 字节指针，偏移是 x64 的一半）：
 
 1. 读取 `.tepara` `TECF` 参数块；校验和无效 → `EFI_SUCCESS`。
-2. 通过 `PeiServices->LocatePpi`（IA32 偏移 32；同样由 ser8989 分析确认 GetBootMode 为 40、GetHobList 为 48）查找 PI-spec MP-services PPI：
+2. 先检查 `CPUID(1).EAX` 是否属于 306F2/F3/F4；不匹配直接 `EFI_SUCCESS`（在访问 PPI、MP Services 或任何型号相关 MSR 之前安全空操作）。
+3. 通过 `PeiServices->LocatePpi`（IA32 偏移 32；同样由 ser8989 分析确认 GetBootMode 为 40、GetHobList 为 48）查找 PI-spec MP-services PPI：
    * **找到 PI MP PPI**：
-     * `GetNumberOfProcessors`、`WhoAmI`；若非 processor 0 则 `SwitchBSP(0, TRUE)`；
-     * 在当前 BSP 做前条件检查（与 DXE 相同的三项：CPUID ∈ 306F2/F3/F4，`IA32_BIOS_SIGN_ID` 高 32 位 = 0，MSR 0x194 bit20 = 0）；失败则切回原 BSP 并返回 `EFI_SUCCESS`；
-     * `package_leaders(n)` 枚举最多 8 个 package；
-     * 按 slot 逐路编程：slot 0 为 BSP 所在 package；`k > 0` 切换到对应 leader 并检查该 package 的 OC_LOCK；跳过 identity slot；`program_socket` 复用与 DXE 相同的 `probe_steps`/`program_steps`/`run_steps`；最后切回原 BSP；
+     * `GetNumberOfProcessors`、`WhoAmI`；`WhoAmI` 失败则安全返回；若非 processor 0 则 `SwitchBSP(0, TRUE)` 并记录 `switched`；
+     * 在当前 BSP 做前条件检查（与 DXE 相同的三项：CPUID ∈ 306F2/F3/F4，`IA32_BIOS_SIGN_ID` 高 32 位 = 0，MSR 0x194 bit20 = 0，且型号检查在 MSR 读写之前）；失败则若 `switched` 切回原 BSP 并返回 `EFI_SUCCESS`；
+     * `package_leaders(n)` 使用与 DXE 相同的共享核心库枚举逻辑（slot 0 为 BSP 所在 package，其余按 package 号升序，过滤 disabled/unhealthy，无拓扑信息时回退 first/last）；
+     * 按 slot 逐路编程：slot 0 为 BSP 所在 package；`k > 0` 切换到对应 leader 并检查该 package 的 OC_LOCK；跳过 identity slot；`program_socket` 复用与 DXE 相同的 `probe_steps`/`program_steps`/`run_steps`；最后仅在 `switched` 为真时切回原 BSP；
      * 若配置 beep 则鸣响；返回 `EFI_SUCCESS`。
    * **未找到 PI MP PPI**（由 `{01F34D25-…}` anchor 触发 dispatch）：
      * 确认 anchor PPI 在场（只探测，不调用接口）；
      * 在当前 BSP 做前条件检查；
      * 仅编程 socket 0（`cpus[0]`、`turbo[0]`、`lock[0]`），如果配置非空/开关打开；这正是 ser8989 PEI 模块的单路能力上限；
      * 若配置 beep 则鸣响；返回 `EFI_SUCCESS`。
-3. PPI vtable 布局与 DXE MP Services 协议同序同偏移（`+0x00` GetNumberOfProcessors、`+0x08` GetProcessorInfo、`+0x20` SwitchBSP、`+0x30` WhoAmI），但 PPI 函数多一个首参：`(PeiServices, This, …)`。
+4. PPI vtable 布局与 DXE MP Services 协议同序同偏移（`+0x00` GetNumberOfProcessors、`+0x08` GetProcessorInfo、`+0x20` SwitchBSP、`+0x30` WhoAmI），但 PPI 函数多一个首参：`(PeiServices, This, …)`。
 
 ### 11.4 与 ser8989 PEI 模块的差异
 
@@ -476,16 +478,22 @@ Haswell-EP 服务器可有多路（2 / 4 / 8 socket）。每一路都有自己�
 
 ### 12.2 枚举与逐路流程
 
-* **当前 BSP 对齐**：DXE 与 PEI 都先切到 processor 0（BSP 的 package 作为 slot 0）；结束时切回原 BSP。
-* **package 枚举**：`GetProcessorInfo(processor)` 提供 package 号；`package_leaders(n)` 记录每个 package（0..7）的最低 processor 索引。`n` 来自 `GetNumberOfProcessors`；扫描上限 512。
+* **当前 BSP 对齐**：DXE、PEI 与 UEFI Shell 应用都先 `WhoAmI`；`WhoAmI` 失败时安全退出/报错，不猜测当前 BSP。若当前不是 processor 0，则 `SwitchBSP(0, TRUE)` 并记录 `switched`；所有退出路径（前置条件失败、正常结束、Shell 应用提前返回）都只在确实切换过时切回原 BSP，包括 `orig == 0` 但循环中曾切到其他 package 的情况。
+* **CPU 型号 gate**：三个前端都在访问 MP Services、PEI PPI 或任何型号相关 MSR 之前检查 `CPUID(1).EAX ∈ 306F2/F3/F4`；不匹配时直接安全空操作（PEI 与 Shell 应用也不会读写 0x8B/0x194 等 MSR）。
+* **package 枚举**：共享核心库 `turboedge_core::mp::package_leaders` 使用 `GetProcessorInfo(processor)` 的 `Location.Package` 与 `StatusFlag`。扫描上限 1024；disabled/unhealthy 处理器不作为 leader 候选（`StatusFlag == 0` 视为固件未提供而按可用处理）。slot 0 固定为 processor 0（当前 BSP）所在 package；其余 package 按 package 号升序映射到 slot 1..7，不假设 package 号从 0 开始或连续。若固件完全不提供 package 信息，回退到 ser8989 first/last 方案（slot0=0、slot1=n-1）。
 * **per-socket 配置**：
   * `cpus[k]`：每路 `CpuConfig`（偏移、VCCIN、SVID、uncore、ratio/ring、bins）；
   * `turbo[k]` / `lock[k]`：每路的解锁/OC lock 开关；
   * `svid[k]` 作为 `CpuConfig.svid_disable` 随该路 VCCIN 命令生效。
-* **逐路执行**：slot 0 用当前 BSP；`k > 0` 切换到该 package 的 leader（`SwitchBSP(leader, EnableOldBSP = TRUE)`），若切换失败则跳过；切换后检查该 package 的 `MSR 0x194 bit20`——若本会话中已被锁定则跳过整路（例如 PEI 已经编程过）。
-* **2 路机器**：slot 3..8 自然 `None`，直接跳过；行为与旧版 v6 双路驱动完全一致。
+* **逐路执行**：slot 0 用当前 BSP；`k > 0` 切换到该 package 的 leader（`SwitchBSP(leader, EnableOldBSP = TRUE)`），若切换失败则跳过；成功后置 `switched` 并检查该 package 的 `MSR 0x194 bit20`——若本会话中已被锁定则跳过整路（例如 PEI 已经编程过）。
+* **2 路机器**：slot 3..8 自然 `None`，直接跳过。
 * **PEI 路径**：有 PI-spec MP PPI 时与 DXE 同能力（逐 package）；只有 `{01F34D25-…}` anchor 时只编 BSP 所在的第一路。
-* **验证边界**：R730 双路行为已真机验证；**4 路/8 路机的多路枚举未做真机验证**（参数块 v7 与 8 路 slot 仅结构级测试；2 路机行为与旧版一致）。公开示例里的 R930（4 路）/8 路 EX 板参数用于说明参数语法。
+* **验证边界**：R730 真机上的双路参数生效记录来自旧 v6 路径（`SwitchBSP(n-1)`），早于 v7 的 `GetProcessorInfo` package 枚举路径；2026-12 的 R730XD 实验又受到 R620 12G non-EPP 电源 / iDRAC 不匹配干扰。因此当前 v7 路径需要在恢复正确 13G EPP 电源与健康 iDRAC 后重新做 stock/修复版 A/B 硬件验证；**4 路/8 路机的多路枚举也未做真机验证**（仅结构级测试）。公开示例里的 R930（4 路）/8 路 EX 板参数用于说明参数语法。
+* **平台适用范围（Dell 专属 vs 通用 x86）**：
+  * `EFI_PROCESSOR_INFORMATION` 的 48 字节布局、`StatusFlag` 语义、非连续/非零 package 号处理、BSP 保存/恢复与 `WhoAmI` 失败处理：**通用 UEFI/PI 规范与通用 x86 固件问题**，不是 Dell 专属。Dell 13G 的 `CpuMpDxe` 只填经典 24 字节前缀（所以旧 24 字节 DXE 缓冲不溢出，但把 APIC ID 当 package；旧 16 字节 PEI 缓冲在 Dell 上也会越界）；48 字节结构对新旧固件都安全。
+  * x86_64 `cpuid` 的 EBX/RBX clobber：**通用 x86_64 ABI/编译器问题**，与平台无关（旧 IA32 代码已声明 clobber）。
+  * “先查 CPUID 型号、再访问型号相关 MSR”：**通用 x86 安全模式**；其中受支持 CPUID 列表（306F2/F3/F4）与 0x8B/0x194/0x150 等具体 MSR 属于 Haswell-EP 专属。
+  * 真正 Dell/AMI 专属的外围是：Dell 13G 镜像管线、PEI 的 AMI anchor PPI `{01F34D25-…}`，以及本项目的 Dell 注入/ServiceTag 工具；MP/BSP 健壮性修复本身应视为通用 x86 修复。
 
 ### 12.3 参数寻址规则
 

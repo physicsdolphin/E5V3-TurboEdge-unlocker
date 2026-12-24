@@ -150,7 +150,7 @@ The OC mailbox is a command/data interface provided by Haswell-EP and accessed t
 
 * Each command that requires checking performs only **one** readback check after `wrmsr(0x150, data, cmd)`: DL, the low byte of the high 32 bits of the readback value, being 0 indicates success; there is no retry loop. ser8989 also does a single `cmp dl, 0` per command.
 * `cmd 0x13` (VCCIN) never checks status.
-* In `src/turboedge-core`, the command sequence is abstracted as `Step::Mailbox { cmd, data, check_status }`, translated into `rdmsr`/`wrmsr` by `turboedge-dxe` / `turboedge-pei` / `turboedge-efi`; 33 unit tests align with the payloads verified on real hardware and the INI parser rules.
+* In `src/turboedge-core`, the command sequence is abstracted as `Step::Mailbox { cmd, data, check_status }`, translated into `rdmsr`/`wrmsr` by `turboedge-dxe` / `turboedge-pei` / `turboedge-efi`; 39 unit tests align with the payloads verified on real hardware, INI parser rules and PI MP/package specification semantics.
 * Implementation order (per socket): first read Core/Cache max ratios (`probe_steps`), then generate `program_steps` according to configuration: Core offset, Cache offset, SA offset, VCCIN, uncore, Turbo ratio MSRs, OC lock.
 
 **Example:** reading the Core max ratio writes `MSR 0x150` with EDX=`0x8000_0001`, EAX=0; the readback `EAX[7:0]` is the max ratio (for example 33). Setting −25 mV for Core afterward means writing EDX=`0x8000_0011`, EAX=`voltage_payload(-25) | 33` (i.e. `0xFCC0_0000 | 33`).
@@ -376,23 +376,24 @@ For the full reverse engineering, see [ser8989-re.md](ser8989-re.md) §2, §3, �
 `efi_main(ImageHandle, SystemTable)`:
 
 1. Read the `.tepara` `TECF` parameter block and validate the checksum; validity comes only from the block itself (do not compare against a compile-time constant, otherwise a block rewritten by `dellimg tune` would be rejected). Invalid → `EFI_SUCCESS`.
-2. Locate the MP Services protocol via `BootServices->LocateProtocol(MP Services GUID)`; failure → `EFI_SUCCESS`.
-3. `GetNumberOfProcessors`, `WhoAmI`; if not currently processor 0, call `SwitchBSP(0, EnableOldBSP = TRUE)` to switch to the BSP; failure → `EFI_SUCCESS`.
-4. Precondition checks (current BSP): write `IA32_BIOS_SIGN_ID` (MSR 0x8B) = 0; check `CPUID(1).EAX`, `rdmsr(0x8B)` high 32 bits, `rdmsr(0x194) & BIT20`. On failure switch back to the original BSP and return `EFI_SUCCESS` (polite refusal).
-5. Enumerate packages: `package_leaders(n)` uses processor 0 (the current BSP) as slot 0, scans processor indices 1..`min(n,512)`, reads the package number via `GetProcessorInfo`, and records the lowest-index processor for each package (0..7) as its leader; non-existent slots are `None` and skipped directly.
-6. For each slot `k = 0..8`:
+2. Check `CPUID(1).EAX` against 306F2/F3/F4 first; if it does not match, return `EFI_SUCCESS` immediately (a true no-op before touching MP Services or any model-specific MSR).
+3. Locate the MP Services protocol via `BootServices->LocateProtocol(MP Services GUID)`; failure → `EFI_SUCCESS`.
+4. `GetNumberOfProcessors`, `WhoAmI`; a `WhoAmI` failure returns `EFI_SUCCESS` (do not guess the current BSP). If not currently processor 0, call `SwitchBSP(0, EnableOldBSP = TRUE)`, record `switched`, and abort with `EFI_SUCCESS` on failure.
+5. Precondition checks (current BSP): confirm the CPU model again, write `IA32_BIOS_SIGN_ID` (MSR 0x8B) = 0, execute `CPUID(1)`, then read `rdmsr(0x8B)` high 32 bits and `rdmsr(0x194) & BIT20`; on failure switch back to the original BSP when `switched` is set and return `EFI_SUCCESS` (polite refusal).
+6. Enumerate packages: shared `turboedge_core::mp::package_leaders` uses processor 0 (the current BSP) as slot 0, scans processor indices 1..`min(n,1024)`, and uses `GetProcessorInfo`'s `StatusFlag` to skip disabled/unhealthy processors (`StatusFlag == 0` is treated as unspecified/usable). Other packages are mapped to slots 1..7 in ascending package-number order (package numbers need not start at 0 or be contiguous). If the firmware provides no package information at all, fall back to ser8989's first/last scheme (slot0=0, slot1=n-1); non-existent slots are `None` and skipped.
+7. For each slot `k = 0..8`:
    * Skip non-existent packages;
    * If `cpus[k] == CpuConfig::IDENTITY` and `turbo[k] == false` and `lock[k] == false`, skip that slot (no-op);
-   * For `k > 0`, switch to that package's leader BSP; if `SwitchBSP` fails, skip; check that package's MSR 0x194 bit 20 (skip if already locked);
+   * For `k > 0`, switch to that package's leader BSP; if `SwitchBSP` fails, skip; on success set `switched` and check that package's MSR 0x194 bit 20 (skip if already locked);
    * `program_socket`: first `probe_steps` to read Core/Cache max ratios, then `program_steps` to generate steps and `run_steps` to execute (a mailbox status error aborts that socket, but the driver still continues with other sockets/returns success).
-7. Switch back to the original BSP (if switched); if `beep` is configured in the parameter block, sound one beep via PIT channel 2 (divisor: low 4000 / med 1000 / high 256); return `EFI_SUCCESS`.
-8. `panic_handler` spins forever (no console output).
+8. If `switched` is set, switch back to the original BSP (including the case `orig == 0` where the loop moved to another package); if `beep` is configured, sound one beep via PIT channel 2 (divisor: low 4000 / med 1000 / high 256); return `EFI_SUCCESS`.
+9. `panic_handler` spins forever (no console output).
 
 Standard EDK2 vtable layout of MP Services (DXE EFI_MP_SERVICES_PROTOCOL): +0x00 `GetNumberOfProcessors`, +0x08 `GetProcessorInfo`, +0x10 `StartupAllAPs`, +0x18 `StartupThisAP`, +0x20 `SwitchBSP`, +0x28 `EnableDisableAP`, +0x30 `WhoAmI` (ser8989 reverse engineering confirms no unconventional usage).
 
 ### 10.3 Shared Core Library and UEFI Shell Application
 
-* `src/turboedge-core`: a `no_std` pure-logic protocol library containing OC mailbox command encoding, voltage/SVID quantization, MSR step planning, precondition checks, the `TECF` parameter block format and validation, and the `\turbo-unlock.ini` parser (the `ini` module: UTF-8/comments/`key = value`/`[cpuN]` sections/all multi-socket knobs plus `chain_target` and `chain_target_disk`); front ends translate them into actual `rdmsr`/`wrmsr` only inside `run_steps`, so the hardware sequence and INI grammar can be unit-tested on the host (33 tests, aligned with hardware-verified payloads and parser rules).
+* `src/turboedge-core`: a `no_std` pure-logic protocol library containing OC mailbox command encoding, voltage/SVID quantization, MSR step planning, precondition checks, the `TECF` parameter block format and validation, the `\turbo-unlock.ini` parser (the `ini` module: UTF-8/comments/`key = value`/`[cpuN]` sections/all multi-socket knobs plus `chain_target` and `chain_target_disk`), and the generic PI MP Services structures and package-enumeration logic (the `mp` module); front ends translate them into actual `rdmsr`/`wrmsr` only inside `run_steps`, so the hardware sequence, INI grammar and package-selection policy can be unit-tested on the host (39 tests, aligned with hardware-verified payloads, parser rules and PI specification semantics).
 * `src/turboedge-efi`: UEFI Shell application `turboedge.efi` (downloaded from the Release or built locally; `dist/` is only a local working/build directory and is not committed to the repository), running in a Shell environment where the console is already initialized, or renamed to `\EFI\BOOT\BOOTX64.EFI` and started directly by firmware:
   * `turboedge` (no arguments, or `turboedge apply` with no parameters): reads `\turbo-unlock.ini` from the **root of its own volume** (SimpleFileSystem opened via the LoadedImage DeviceHandle), applies every multi-socket setting in it (`core/cache/sa/vccin/svid/uncore/ratio/ring/bins/turbo/lock`, `beep`; bare keys cover all 8 socket slots, `core2`-style suffixes or `[cpu1]..[cpu8]` sections target one socket), then chainloads the OS loader in nv-uefi-unlocker order: pinned `chain_target` → firmware BootOrder (skipping BootCurrent and our own volume) → built-in candidates (`bootmgfw`, Linux shim/grub entries, …) → generic `\EFI\BOOT\BOOTX64.EFI` on another volume; `LoadImage` receives the volume device path spliced with a FilePath node and `StartImage` hands off. If the file is absent the app falls back to the per-socket diagnostic dump; `chainload = off` applies the file and stays in the shell.
   * `turboedge info`: per-socket diagnostic dump only (no INI, no chainload);
@@ -433,19 +434,20 @@ As in Section 9, S3 resume does not re-dispatch DXE drivers. For non-Dell mother
 Entry `pei_main(_file, pei_services)` (`efiapi` on IA32 is the 32-bit calling convention; PEI services table entries are 4-byte pointers on IA32, and offsets are half those on x64):
 
 1. Read the `.tepara` `TECF` parameter block; invalid checksum → `EFI_SUCCESS`.
-2. Locate the PI-spec MP-services PPI via `PeiServices->LocatePpi` (IA32 offset 32; also confirmed by ser8989 analysis: GetBootMode is 40, GetHobList is 48):
+2. Check `CPUID(1).EAX` against 306F2/F3/F4 first; if it does not match, return `EFI_SUCCESS` immediately (a true no-op before touching PPIs, MP Services or any model-specific MSR).
+3. Locate the PI-spec MP-services PPI via `PeiServices->LocatePpi` (IA32 offset 32; also confirmed by ser8989 analysis: GetBootMode is 40, GetHobList is 48):
    * **PI MP PPI found**:
-     * `GetNumberOfProcessors`, `WhoAmI`; if not processor 0, `SwitchBSP(0, TRUE)`;
-     * Run precondition checks on the current BSP (the same three as DXE: CPUID ∈ 306F2/F3/F4, `IA32_BIOS_SIGN_ID` high 32 bits = 0, MSR 0x194 bit20 = 0); on failure switch back to the original BSP and return `EFI_SUCCESS`;
-     * `package_leaders(n)` enumerates up to 8 packages;
-     * Program per slot: slot 0 is the BSP's package; for `k > 0` switch to the corresponding leader and check that package's OC_LOCK; skip identity slots; `program_socket` reuses the same `probe_steps`/`program_steps`/`run_steps` as DXE; finally switch back to the original BSP;
+     * `GetNumberOfProcessors`, `WhoAmI`; a `WhoAmI` failure returns safely; if not processor 0, `SwitchBSP(0, TRUE)` and record `switched`;
+     * Run precondition checks on the current BSP (the same three as DXE: CPUID ∈ 306F2/F3/F4, `IA32_BIOS_SIGN_ID` high 32 bits = 0, MSR 0x194 bit20 = 0, with the CPU model checked before any MSR read/write); on failure switch back to the original BSP when `switched` is set and return `EFI_SUCCESS`;
+     * `package_leaders(n)` uses the same shared core-library enumeration as DXE (slot 0 is the BSP's package, remaining packages ordered by package number, disabled/unhealthy filtered, first/last fallback when no topology is reported);
+     * Program per slot: slot 0 is the BSP's package; for `k > 0` switch to the corresponding leader and check that package's OC_LOCK; skip identity slots; `program_socket` reuses the same `probe_steps`/`program_steps`/`run_steps` as DXE; finally switch back to the original BSP only when `switched` is set;
      * Beep if configured; return `EFI_SUCCESS`.
    * **PI MP PPI not found** (dispatched via the `{01F34D25-…}` anchor):
      * Confirm the anchor PPI is present (probe only, do not call its interface);
      * Run precondition checks on the current BSP;
      * Program only socket 0 (`cpus[0]`, `turbo[0]`, `lock[0]`) if the configuration is non-empty/the switch is on; this is exactly the single-socket capability limit of ser8989's PEI module;
      * Beep if configured; return `EFI_SUCCESS`.
-3. The PPI vtable layout has the same order and offsets as the DXE MP Services protocol (`+0x00` GetNumberOfProcessors, `+0x08` GetProcessorInfo, `+0x20` SwitchBSP, `+0x30` WhoAmI), but PPI functions take an extra first parameter: `(PeiServices, This, …)`.
+4. The PPI vtable layout has the same order and offsets as the DXE MP Services protocol (`+0x00` GetNumberOfProcessors, `+0x08` GetProcessorInfo, `+0x20` SwitchBSP, `+0x30` WhoAmI), but PPI functions take an extra first parameter: `(PeiServices, This, …)`.
 
 ### 11.4 Differences from ser8989's PEI Module
 
@@ -476,16 +478,22 @@ Haswell-EP servers can have multiple sockets (2 / 4 / 8 socket). Each socket has
 
 ### 12.2 Enumeration and Per-Socket Flow
 
-* **Current BSP alignment**: both DXE and PEI first switch to processor 0 (the BSP's package becomes slot 0); switch back to the original BSP at the end.
-* **Package enumeration**: `GetProcessorInfo(processor)` provides the package number; `package_leaders(n)` records the lowest processor index for each package (0..7). `n` comes from `GetNumberOfProcessors`; the scan limit is 512.
+* **Current BSP alignment**: the DXE driver, PEI module and UEFI Shell application all call `WhoAmI` first; a `WhoAmI` failure exits/errors safely instead of guessing the current BSP. If not on processor 0, they call `SwitchBSP(0, TRUE)` and track `switched`; every exit path (precondition failure, normal completion, early return in the Shell app) restores the original BSP only if a switch actually happened — including `orig == 0` where the loop moved to another package.
+* **CPU model gate**: all three front ends check `CPUID(1).EAX ∈ 306F2/F3/F4` before touching MP Services, PEI PPIs or any model-specific MSR; on a mismatch they are true no-ops (PEI and the Shell app also skip 0x8B/0x194 and other MSR accesses).
+* **Package enumeration**: shared `turboedge_core::mp::package_leaders` uses `Location.Package` and `StatusFlag` from `GetProcessorInfo(processor)`. The scan limit is 1024; disabled/unhealthy processors are not chosen as leaders (`StatusFlag == 0` is treated as unspecified/usable). Slot 0 is always processor 0's (the current BSP's) package; remaining packages are mapped to slots 1..7 in ascending package-number order, without assuming package numbers start at 0 or are contiguous. If the firmware supplies no package information at all, fall back to ser8989's first/last scheme (slot0=0, slot1=n-1).
 * **per-socket configuration**:
   * `cpus[k]`: per-socket `CpuConfig` (offsets, VCCIN, SVID, uncore, ratio/ring, bins);
   * `turbo[k]` / `lock[k]`: per-socket unlock/OC lock switches;
   * `svid[k]` takes effect as `CpuConfig.svid_disable` with that socket's VCCIN command.
-* **Per-socket execution**: slot 0 uses the current BSP; for `k > 0` switch to that package's leader (`SwitchBSP(leader, EnableOldBSP = TRUE)`), skip if the switch fails; after switching, check that package's `MSR 0x194 bit20`—if already locked in this session, skip the entire socket (for example, PEI already programmed it).
-* **2-socket machines**: slots 3..8 are naturally `None` and skipped directly; behavior is fully identical to the old v6 dual-socket driver.
+* **Per-socket execution**: slot 0 uses the current BSP; for `k > 0` switch to that package's leader (`SwitchBSP(leader, EnableOldBSP = TRUE)`), skip if the switch fails; on success set `switched` and then check that package's `MSR 0x194 bit20`—if already locked in this session, skip the entire socket (for example, PEI already programmed it).
+* **2-socket machines**: slots 3..8 are naturally `None` and skipped directly.
 * **PEI path**: with the PI-spec MP PPI it has the same capability as DXE (per package); with only the `{01F34D25-…}` anchor it programs only the first socket where the BSP resides.
-* **Validation boundary**: R730 dual-socket behavior has been verified on real hardware; **multi-socket enumeration on 4-socket/8-socket machines has not been verified on real hardware** (the v7 parameter block and 8 socket slots are only structurally tested; 2-socket behavior matches the old version). The R930 (4-socket)/8-socket EX board parameters in public examples illustrate parameter syntax.
+* **Validation boundary**: the R730 dual-socket parameter-effective record comes from the older v6 path (`SwitchBSP(n-1)`) and predates the v7 `GetProcessorInfo` package-enumeration path; the December 2026 R730XD experiments were additionally confounded by the R620 12G non-EPP PSU / iDRAC mismatch. The current v7 path therefore needs a fresh stock-vs-fixed A/B hardware validation after restoring the correct 13G EPP PSU and a healthy iDRAC. **Multi-socket enumeration on 4-socket/8-socket machines has not been verified on real hardware** (structurally tested only). The R930 (4-socket)/8-socket EX board parameters in public examples illustrate parameter syntax.
+* **Platform applicability (Dell-specific vs generic x86)**:
+  * The 48-byte `EFI_PROCESSOR_INFORMATION` layout, `StatusFlag` semantics, non-contiguous/nonzero package numbering, BSP save/restore and `WhoAmI` failure handling are **generic UEFI/PI specification and generic x86 firmware issues**, not Dell-specific. Dell 13G's `CpuMpDxe` only fills the classic 24-byte prefix (so the old 24-byte DXE buffer did not overflow, but it read the APIC ID as the package number; the old 16-byte PEI buffer overflowed even on Dell). The 48-byte structure is safe for both old and new firmware.
+  * The x86_64 `cpuid` EBX/RBX clobber is a **generic x86_64 ABI/compiler issue**, independent of platform (the old IA32 code already declared the clobber).
+  * "Check the CPUID model before accessing model-specific MSRs" is a **generic x86 safety pattern**; the supported-CPUID list (306F2/F3/F4) and the specific 0x8B/0x194/0x150 MSRs are Haswell-EP-specific.
+  * What is genuinely Dell/AMI-specific is peripheral: the Dell 13G image pipeline, the PEI AMI anchor PPI `{01F34D25-…}`, and this project's Dell injection/ServiceTag tooling. The MP/BSP robustness fixes themselves should be treated as generic x86 fixes.
 
 ### 12.3 Parameter Addressing Rules
 

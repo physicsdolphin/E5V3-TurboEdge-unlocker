@@ -22,10 +22,13 @@
 use core::ffi::c_void;
 
 use turboedge_core::arch::{cpuid_eax, pit_beep, rdmsr, wrmsr, wrmsr64};
+use turboedge_core::mp::{
+    package_leaders as select_package_leaders, ProcessorInfo, ProcessorLocation,
+};
 use turboedge_core::params::ParamBlock;
 use turboedge_core::{
-    check_preconditions, program_steps, probe_steps, BeepTone, Caps, Config, CpuConfig,
-    MAX_STEPS, MSR_BIOS_SIGN_ID, MSR_FLEX_RATIO, MSR_OC_MAILBOX, OC_LOCK_BIT,
+    check_preconditions, program_steps, probe_steps, BeepTone, Caps, Config, CPUID_HASWELL_EP,
+    CpuConfig, MAX_STEPS, MSR_BIOS_SIGN_ID, MSR_FLEX_RATIO, MSR_OC_MAILBOX, OC_LOCK_BIT,
     Step, STEP_PLACEHOLDER,
 };
 
@@ -314,17 +317,6 @@ type GetProcessorInfoFn = unsafe extern "efiapi" fn(*mut c_void, usize, *mut Pro
 type SwitchBspFn = unsafe extern "efiapi" fn(*mut c_void, usize, u8) -> Status;
 type WhoAmIFn = unsafe extern "efiapi" fn(*mut c_void, *mut usize) -> Status;
 
-/// `EFI_PROCESSOR_INFORMATION` — only the package number is of interest
-/// (12 bytes of location, 4 alignment bytes, the 8-byte health status).
-#[repr(C)]
-struct ProcessorInfo {
-    package: u32,
-    _core: u32,
-    _thread: u32,
-    _pad: u32,
-    _status: u64,
-}
-
 struct Mp {
     proto: *mut c_void,
 }
@@ -345,10 +337,14 @@ impl Mp {
         if unsafe { f(self.proto, &mut n, &mut enabled) } == EFI_SUCCESS { n } else { 1 }
     }
 
-    fn who_am_i(&self) -> usize {
+    fn who_am_i(&self) -> Option<usize> {
         let f: WhoAmIFn = unsafe { core::mem::transmute(vt(self.proto, MP_WHO_AM_I)) };
         let mut me = 0usize;
-        if unsafe { f(self.proto, &mut me) } == EFI_SUCCESS { me } else { 0 }
+        if unsafe { f(self.proto, &mut me) } == EFI_SUCCESS {
+            Some(me)
+        } else {
+            None
+        }
     }
 
     fn switch_bsp(&self, processor: usize) -> bool {
@@ -357,36 +353,21 @@ impl Mp {
         r == EFI_SUCCESS
     }
 
-    /// The package of a processor index, or `None` when the firmware does
-    /// not tell (then the slot-by-slot walk below falls back to ser8989's
-    /// first-and-last behavior via the caller).
-    fn package_of(&self, processor: usize) -> Option<usize> {
+    /// Package number and status flags of a processor index, or `None` when
+    /// the firmware does not provide usable topology information.
+    fn processor_location(&self, processor: usize) -> Option<ProcessorLocation> {
         let f: GetProcessorInfoFn = unsafe { core::mem::transmute(vt(self.proto, MP_GET_PROCESSOR_INFO)) };
-        let mut info = ProcessorInfo { package: u32::MAX, _core: 0, _thread: 0, _pad: 0, _status: 0 };
+        let mut info = ProcessorInfo::UNKNOWN;
         if unsafe { f(self.proto, processor, &mut info) } == EFI_SUCCESS && info.package != u32::MAX {
-            Some(info.package as usize)
+            Some(ProcessorLocation { package: info.package, status: info.status })
         } else {
             None
         }
     }
 
-    /// The lowest processor index of every package, up to 8 slots. Slot 0 is
-    /// the BSP itself. A slot with `None` has no package (absent on this
-    /// board) and is skipped.
+    /// Lowest usable processor index per package, up to 8 config slots.
     fn package_leaders(&self, n: usize) -> [Option<usize>; 8] {
-        let mut leaders: [Option<usize>; 8] = [None; 8];
-        // the BSP is processor 0 by the time this runs; keep it for slot 0
-        leaders[0] = Some(0);
-        let mut i = 1;
-        while i < n && i < 512 {
-            if let Some(pkg) = self.package_of(i) {
-                if pkg < 8 && leaders[pkg].is_none() {
-                    leaders[pkg] = Some(i);
-                }
-            }
-            i += 1;
-        }
-        leaders
+        select_package_leaders(n, |processor| self.processor_location(processor))
     }
 }
 
@@ -454,29 +435,51 @@ fn program_socket(cfg: &CpuConfig, turbo_unlock: bool, oc_lock: bool) -> Result<
 // Entry
 // ---------------------------------------------------------------------------
 
+/// Evaluate the three ser8989 preconditions on the current BSP, checking the
+/// CPU model before touching any model-specific MSR.
+fn preconditions_ok() -> bool {
+    let cpuid = unsafe { cpuid_eax(1) };
+    if !CPUID_HASWELL_EP.contains(&cpuid) {
+        return false;
+    }
+    unsafe { wrmsr(MSR_BIOS_SIGN_ID, 0, 0) };
+    let cpuid = unsafe { cpuid_eax(1) };
+    let uc_rev = unsafe { rdmsr(MSR_BIOS_SIGN_ID).1 };
+    let flex = unsafe { rdmsr(MSR_FLEX_RATIO).0 };
+    check_preconditions(cpuid, uc_rev, flex).is_ok()
+}
+
 #[no_mangle]
 pub extern "efiapi" fn efi_main(_image: Handle, st: *mut SystemTable) -> Status {
     // A tuning driver must never block boot: every exit is EFI_SUCCESS.
     // The configuration comes from the on-image block, which may have been
     // rewritten after the build (tools/dellimg `tune`).
     let Some(cfg) = params().map(ParamBlock::to_config) else { return EFI_SUCCESS };
-    let Some(mp) = Mp::locate(st) else { return EFI_SUCCESS };
 
-    let n = mp.number_of_processors();
-    let orig = mp.who_am_i();
-    if orig != 0 && !mp.switch_bsp(0) {
+    // Reject unsupported CPUs before touching MP Services/BSP or MSRs. On a
+    // non-Haswell-EP part (e.g. Broadwell-EP 406F1) this driver must be a
+    // true no-op: the MP LocateProtocol + SwitchBsp round-trip and clearing
+    // IA32_BIOS_SIGN_ID just to discover the CPUID is unnecessary and is a
+    // needless perturbation of the firmware state other DXE modules rely on.
+    if !CPUID_HASWELL_EP.contains(&unsafe { cpuid_eax(1) }) {
         return EFI_SUCCESS;
     }
 
+    let Some(mp) = Mp::locate(st) else { return EFI_SUCCESS };
+
+    let n = mp.number_of_processors();
+    let Some(orig) = mp.who_am_i() else { return EFI_SUCCESS };
+    let mut switched = false;
+    if orig != 0 {
+        if !mp.switch_bsp(0) {
+            return EFI_SUCCESS;
+        }
+        switched = true;
+    }
+
     // Precondition checks run on the current BSP (ser8989 order).
-    unsafe { wrmsr(MSR_BIOS_SIGN_ID, 0, 0) };
-    let pre = check_preconditions(
-        unsafe { cpuid_eax(1) },
-        unsafe { rdmsr(MSR_BIOS_SIGN_ID).1 },
-        unsafe { rdmsr(MSR_FLEX_RATIO).0 },
-    );
-    if pre.is_err() {
-        if orig != 0 {
+    if !preconditions_ok() {
+        if switched {
             mp.switch_bsp(orig);
         }
         return EFI_SUCCESS;
@@ -498,13 +501,14 @@ pub extern "efiapi" fn efi_main(_image: Handle, st: *mut SystemTable) -> Status 
             if !mp.switch_bsp(p) {
                 continue;
             }
+            switched = true;
             if unsafe { rdmsr(MSR_FLEX_RATIO).0 } & OC_LOCK_BIT != 0 {
                 continue;
             }
         }
         let _ = program_socket(cpu_k, turbo_k, lock_k);
     }
-    if orig != 0 {
+    if switched {
         mp.switch_bsp(orig);
     }
 

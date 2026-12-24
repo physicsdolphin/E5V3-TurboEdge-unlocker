@@ -273,7 +273,7 @@ Identical source always yields identical bytes; a driver with other parameters d
 Requires a Rust toolchain (`cargo` / `rustup`). Run the following Bash commands (Linux / Git Bash; on Windows use Git Bash or the corresponding PowerShell commands) from the repository root:
 
 ```bash
-# Host unit tests: 33 in turboedge-core, 30 in dellimg
+# Host unit tests: 39 in turboedge-core, 35 in dellimg
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -528,7 +528,7 @@ $d params r630.bin
 | `tune` rejects `cpu3`..`cpu8` | The template is an old v6 dual-socket block (96 bytes, 2 sockets), and the physical section cannot hold 336 bytes of v7; use `bake` to generate a new v7 driver (8 socket slots). The old v6 driver behaves the same as the new version on 2-socket machines. |
 | Driver/NVMe placed in a "non-default volume" in a 13G image | Normal: when the specified volume does not have enough space, other volumes with space are tried automatically (the other compressed DXE volume, and failing that the outer FV), and this is noted in the output. See Section 8.2 and [validation.en.md](validation.en.md) for observed placement |
 | Want to confirm whether a BIOS version has static differences | See Section 8 of [validation.en.md](validation.en.md): 105 versions have the same register references as R630 2.19.0; the module differences of the remaining 62 are listed item by item. Static fingerprints are not runtime traces and not hardware testing; for the first flash prefer 2.19.0 from R630/R730/R730xd or R430 |
-| Are 4-way / 8-way machines validated? | The v7 parameter block and 8 socket slots are structurally tested; 2-socket behavior is exactly the same as the old version; real-machine validation of multi-socket enumeration on 4-way/8-way machines is not yet complete. See Section 12 of [validation.en.md](validation.en.md) |
+| Are 4-way / 8-way machines validated? | The v7 parameter block and 8 socket slots are structurally tested; the older v6 dual-socket path was validated on R730 hardware, while the current v7 `GetProcessorInfo`/`StatusFlag` path needs re-validation with a correct 13G EPP PSU and healthy iDRAC; real-machine validation of multi-socket enumeration on 4-way/8-way machines is not yet complete. See Section 12 of [validation.en.md](validation.en.md) |
 | My hardware/BIOS version is not in the validation list | Other than R730 (dual E5-2643 v3, BIOS 2.19.0) and R720 (12G, NVMe insertion image), and beyond the structural validation scope above, no hardware has been validated on real machines; check [validation.en.md](validation.en.md) and [faq.en.md](faq.en.md) first |
 
 More questions (why microcode must be removed, DXE vs PEI, the VCCIN/SVID relationship, OC_LOCK semantics, NVMe insertion on 13G/12G/11G, why 12G/11G support only NVMe, etc.) are covered in [faq.en.md](faq.en.md); mechanism details are in [architecture.en.md](architecture.en.md); complete validation data and known limitations are in [validation.en.md](validation.en.md).

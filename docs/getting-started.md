@@ -271,7 +271,7 @@ grep -E ' (dellimg-x86_64-unknown-linux-musl\.zip|turboedge-dxe\.ffs)$' SHA256SU
 需要 Rust 工具链（`cargo` / `rustup`）。在仓库根目录执行以下 Bash 命令（Linux / Git Bash；Windows 可在 Git Bash 中执行，或使用对应的 PowerShell 命令）：
 
 ```bash
-# 宿主机单元测试：turboedge-core 33 个，dellimg 30 个
+# 宿主机单元测试：turboedge-core 39 个，dellimg 35 个
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -526,7 +526,7 @@ $d params r630.bin
 | `tune` 拒绝 `cpu3`..`cpu8` | 模板是旧 v6 双路块（96 字节，2 路），物理节区装不下 336 字节 v7；用 `bake` 生成新的 v7 驱动（8 路 slot）。旧 v6 驱动在 2 路机上的行为与新版一致。 |
 | 13G 镜像里驱动/NVMe 被放进“非默认卷” | 正常：指定的卷放不下时会自动尝试其他有空间的卷（另一个压缩 DXE 卷，再不行外层 FV）并在输出里注明。实测落位见第 8.2 节与 [validation.md](validation.md) |
 | 想确认某 BIOS 版本是否存在静态差异 | 见 [validation.md](validation.md) 第 8 节：105 个版本与 R630 2.19.0 寄存器引用相同；其余 62 个的模块差异逐项列出。静态指纹不是运行追踪，也不属于硬件测试；首次刷写优先用 R630/R730/R730xd 或 R430 的 2.19.0 |
-| 4 路 / 8 路机是否已验证 | 参数块 v7 与 8 路 slot 已结构级测试；2 路机行为与旧版完全一致；4 路/8 路机的多路枚举真机验证尚未完成。见 [validation.md](validation.md) 第 12 节 |
+| 4 路 / 8 路机是否已验证 | 参数块 v7 与 8 路 slot 已结构级测试；旧 v6 双路路径已在 R730 真机验证，当前 v7 `GetProcessorInfo`/`StatusFlag` 路径需在正确 13G EPP 电源与健康 iDRAC 下重新验证；4 路/8 路机的多路枚举真机验证尚未完成。见 [validation.md](validation.md) 第 12 节 |
 | 我的硬件/BIOS 版本不在验证列表 | 除 R730（双 E5-2643 v3，BIOS 2.19.0）与 R720（12G，NVMe 插入镜像）及上述结构验证范围外的硬件均未真机验证；先查阅 [validation.md](validation.md) 与 [faq.md](faq.md) |
 
 更多问题（为什么需要移除微码、DXE 与 PEI 区别、VCCIN 与 SVID 关系、OC_LOCK 语义、13G/12G/11G 的 NVMe 插入、为什么 12G/11G 只支持 NVMe 等）见 [faq.md](faq.md)；机制细节见 [architecture.md](architecture.md)；完整验证数据与已知限制见 [validation.md](validation.md)。

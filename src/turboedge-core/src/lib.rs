@@ -18,6 +18,7 @@
 
 pub mod arch;
 pub mod ini;
+pub mod mp;
 pub mod params;
 
 use core::fmt;
