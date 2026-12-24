@@ -12,6 +12,7 @@
 dellimg <package.exe|package.BIN|payload.hdr|image.bin> --out <out.bin> [transforms...]
 dellimg bake [--pei] <out.ffs> [--repo <dir>] [--] <parameters...>
 dellimg tune <template.ffs> <out.ffs> [--] <parameters...>
+dellimg servicetag <image.bin> <TAG> --out <out.bin>
 dellimg pack <in.efi> <out.ffs>
 dellimg pack-pei <in.efi> <out.ffs>
 dellimg params <file>...
@@ -24,6 +25,7 @@ dellimg verify <image.bin>...
 | `<输入> --out <输出>` | 提取镜像并应用变换。输入按**内容**识别（不按扩展名）：官方 `.exe` 安装包、`payload/*.hdr`、带 `$RBU` 包装的 `.BIN`、裸镜像均可。没有变换时输出 = 提取结果。已处理过的镜像可以喂回来继续增量操作（如从芯片读出构建、保留 NVRAM） |
 | `bake` | 带参数编译 TurboEdge DXE 并包进 FFS（需要仓库源码；用隔离的 `target/bake` 目录，不污染共享构建缓存）。产出 v7 参数块（8 路 slot）。`--repo` 指定源码仓库位置（默认上溯当前目录）。**`--pei`**（作为第一个参数）改为编译 `turboedge-pei`（`i686-unknown-uefi`，需要 `rustup target add i686-unknown-uefi`）并打包成 PEIM FFS（type `0x06`）：同一套参数、同一套默认值，供 UEFITool 注入非 Dell 主板的 PEI 卷（覆盖 S3 resume / 每次启动；非 Dell X99 同样可用普通 DXE 产物手动注入 DXE 卷）（PEI depex = `PUSH {PI-spec MP-services PPI} OR PUSH {AMI 变体} END`）。PEI 与 DXE 使用同一套参数语法与 `TECF` 块格式，但两者是独立产物、各自 `bake`/`tune`（不能把 DXE 产物的参数块直接当作 PEI 产物使用） |
 | `tune` | 不需要编译器：读模板 FFS，只重写 `TECF` 参数块及其校验和，其余与 `bake` 产出逐字节相同。v7 模板写回 v7（336 字节，8 路）；旧 v6 双路模板（96 字节节区装不下 336）写回 v6 并拒绝 `cpu3`..`cpu8`——8 路参数请 `bake` 新驱动。对 PEIM 模板同样适用（类型无关，按 `TECF` 定位） |
+| `servicetag` | 只修改镜像里的 Dell ServiceTag（7 位字母/数字，自动转大写）：按固件更新变量的方式改两个 Dell NVRAM attribute store（主存储 + 备份）中 `ServiceTag` 的活跃记录；其余字节逐字节不变。详见下文“ServiceTag（`servicetag` 子命令）” |
 | `pack` | 把一个 PE 驱动（`.efi`）包进 DXE 驱动 FFS 容器（type `0x07`，DEPEX 仅 MP Services） |
 | `pack-pei` | 把一个 PE 模块（`.efi`）包进 PEIM FFS 容器（type `0x06`，PEI depex = 两个 MP-services PPI 的 OR） |
 | `params` | 显示驱动（`.efi`/`.ffs`）、安装包或镜像内 TurboEdge 携带的参数（DXE 与 PEIM 一视同仁；无参数块则如实报告） |
@@ -52,6 +54,12 @@ dellimg verify <image.bin>...
 * **13G**：文件进入你指定的卷；该卷放不下时自动尝试下一个有空间的卷（另一个压缩 DXE 卷，再不行外层 FV），并在输出里注明。
 * **12G/11G EFIL**：改后的 DXE 卷必须重压缩回原描述符槽——新压缩流**不得大于**旧流，槽内剩余空间填 `0xFF`；EFIL 总大小、`Efildr64` 模块大小、末尾 `0x20000` 字节 boot block 全部保持不变。实测全系列余量见 [validation.md](validation.md) 第 7.2 节。
 * **幂等**：重复的变换会被报告（`ALREADY DONE`）而不是重做——相同的 `NvmExpressDxe`、已擦除的 306F2、逐字节相同的 TurboEdge DXE 都让镜像原样通过。镜像里**永远不会**出现两个 TurboEdge DXE。分步做与一次做完产出相同镜像（顺序任意）。
+
+### ServiceTag（`servicetag` 子命令）
+
+13G 的 BIOS 设置变量（`ServiceTag`、`AssetTag`、密码、`AesNi`、`SlpMarkerState` 等）不在 DXE 卷里，而在两个 0x20000 字节的 Dell NVRAM attribute store 中：主存储 @`0x870000`（全部设置变量）和备份 @`0x890000`（`DellNvramAttributeSmm` 同步的关键变量子集）。每个 store 由 32 字节头和追加式记录序列组成；记录头 15 字节，其中 `+5` 的 16 位状态字 bit0=1 表示活跃（`0xFFFF` 活跃、`0xFFFE` 已被取代），随后是 ASCIIZ 变量名与数据。`ServiceTag` 是 7 字符 UTF-16LE 字符串（16 字节，含结尾 NUL）。
+
+`dellimg servicetag <image.bin> <TAG> --out <out.bin>` 完全按固件更新变量的做法改两个 store：把旧的活跃 `ServiceTag` 记录状态位清零，在 store 尾部追加一条新的活跃记录（空间不足时先压缩掉非活跃记录）；`TAG` 必须为 7 位字母/数字（小写自动转大写）；两个 store 已是目标值时报告 `ALREADY DONE` 且输出与输入逐字节相同。命令**只改** ServiceTag 记录，不碰品牌、微码、DXE 卷或其它变量；`dellimg info` 会显示两个 store 当前生效的 ServiceTag。
 
 ## 驱动参数（`bake` / `tune` 共用）
 
@@ -140,6 +148,9 @@ $d BIOS_R930_WN64_2.5.2.EXE --ffs r930.ffs --out r930.bin && $d verify r930.bin
 
 # 从芯片读出镜像增量改（保留 NVRAM 设置）：读出文件直接当输入
 $d R730_CHIP_READOUT.BIN --ffs my.ffs --no-brand --out modded.bin && $d verify modded.bin
+
+# 只改 ServiceTag（7 位字母/数字；其余字节逐字节不变）
+$d servicetag r730.bin NEWTAG7 --out r730_newtag.bin && $d verify r730_newtag.bin
 
 # 12G/11G：插 NVMe（原生从 PCIe NVMe 启动 OS）
 $d BIOS_XXX_WN64_2.9.0.EXE --nvme 4 --out r720.bin && $d verify r720.bin

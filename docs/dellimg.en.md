@@ -12,6 +12,7 @@ This document matches the contents of `dellimg --help` (the help text is generat
 dellimg <package.exe|package.BIN|payload.hdr|image.bin> --out <out.bin> [transforms...]
 dellimg bake [--pei] <out.ffs> [--repo <dir>] [--] <parameters...>
 dellimg tune <template.ffs> <out.ffs> [--] <parameters...>
+dellimg servicetag <image.bin> <TAG> --out <out.bin>
 dellimg pack <in.efi> <out.ffs>
 dellimg pack-pei <in.efi> <out.ffs>
 dellimg params <file>...
@@ -24,6 +25,7 @@ dellimg verify <image.bin>...
 | `<input> --out <output>` | Extracts the image and applies transforms. Input is identified by **content** (not by extension): an official `.exe` installer package, `payload/*.hdr`, a `.BIN` with `$RBU` wrapper, or a raw image all work. With no transforms, output = extraction result. Already-processed images can be fed back for incremental operations (e.g., building from a chip readout, preserving NVRAM) |
 | `bake` | Compiles TurboEdge DXE with parameters and packages it into FFS (requires repository sources; uses an isolated `target/bake` directory so the shared build cache is not polluted). Produces a v7 parameter block (8 socket slots). `--repo` specifies the source repository location (defaults to searching upward from the current directory). **`--pei`** (as the first argument) instead compiles `turboedge-pei` (`i686-unknown-uefi`, requires `rustup target add i686-unknown-uefi`) and packages it as a PEIM FFS (type `0x06`): same parameter set, same defaults, for injecting into the PEI volume of non-Dell boards with UEFITool (covers S3 resume / every boot; non-Dell X99 can likewise use the normal DXE artifact injected manually into the DXE volume) (PEI depex = `PUSH {PI-spec MP-services PPI} OR PUSH {AMI variant} END`). PEI and DXE use the same parameter syntax and `TECF` block format, but they are independent artifacts, each `bake`/`tune`d separately (a DXE artifact's parameter block cannot be used directly as a PEI artifact) |
 | `tune` | No compiler needed: reads a template FFS and rewrites only the `TECF` parameter block and its checksum; everything else is byte-for-byte identical to what `bake` produces. A v7 template is written back as v7 (336 bytes, 8-way); an old v6 dual-socket template (its 96-byte section cannot hold 336) is written back as v6 and rejects `cpu3`..`cpu8` — use `bake` to build a new driver for 8-way parameters. Works for PEIM templates too (type-agnostic, located via `TECF`) |
+| `servicetag` | Changes only the Dell ServiceTag in the image (7 letters/digits, folded to upper case): updates the live `ServiceTag` record in the two Dell NVRAM attribute stores (main + backup) the way the firmware does; every other byte is preserved. See “ServiceTag (`servicetag` subcommand)” below |
 | `pack` | Packages a PE driver (`.efi`) into a DXE driver FFS container (type `0x07`, DEPEX = MP Services only) |
 | `pack-pei` | Packages a PE module (`.efi`) into a PEIM FFS container (type `0x06`, PEI depex = OR of the two MP-services PPIs) |
 | `params` | Shows the parameters carried by TurboEdge inside a driver (`.efi`/`.ffs`), installer package, or image (DXE and PEIM treated alike; honestly reports when there is no parameter block) |
@@ -52,6 +54,12 @@ dellimg verify <image.bin>...
 * **13G**: The file goes into the volume you specify; if that volume cannot hold it, the next volume with free space is tried automatically (the other compressed DXE volume, then the outer FV as a last resort), and this is noted in the output.
 * **12G/11G EFIL**: The modified DXE volume must be recompressed back into the original descriptor slot — the new compressed stream **must not be larger** than the old stream, and the remaining space in the slot is filled with `0xFF`; the total EFIL size, the `Efildr64` module size, and the trailing `0x20000`-byte boot block all remain unchanged. For measured headroom across the whole series see [validation.md](validation.en.md) section 7.2.
 * **Idempotent**: Repeated transforms are reported (`ALREADY DONE`) rather than redone — an identical `NvmExpressDxe`, an already-erased 306F2, and a byte-identical TurboEdge DXE all let the image pass through unchanged. There will **never** be two TurboEdge DXEs in an image. Doing the steps separately or all at once produces the same image (in any order).
+
+### ServiceTag (`servicetag` subcommand)
+
+On 13G the BIOS setup variables (`ServiceTag`, `AssetTag`, passwords, `AesNi`, `SlpMarkerState`, ...) do not live in the DXE volumes but in two 0x20000-byte Dell NVRAM attribute stores: the main store @`0x870000` (all setup variables) and the backup @`0x890000` (the critical subset mirrored by `DellNvramAttributeSmm`). Each store is a 32-byte header followed by an append-only record sequence; a record has a 15-byte header whose 16-bit state word at `+5` marks liveness in bit 0 (`0xFFFF` live, `0xFFFE` superseded), then an ASCIIZ variable name and data. `ServiceTag` is a 7-character UTF-16LE string (16 bytes including the terminating NUL).
+
+`dellimg servicetag <image.bin> <TAG> --out <out.bin>` edits both stores exactly the way the firmware updates a variable: clear bit 0 of the old live `ServiceTag` record's state word and append a new live record at the store tail (compacting inactive records first if the store is full). `TAG` must be 7 letters/digits (lowercase is folded to upper case); when both stores already hold it the command reports `ALREADY DONE` and the output is byte-identical to the input. The command touches **only** the ServiceTag records — not branding, microcode, DXE volumes or any other variable; `dellimg info` shows the live ServiceTag of both stores.
 
 ## Driver parameters (shared by `bake` / `tune`)
 
@@ -140,6 +148,9 @@ $d BIOS_R930_WN64_2.5.2.EXE --ffs r930.ffs --out r930.bin && $d verify r930.bin
 
 # Incremental modification of a chip readout image (preserving NVRAM settings): use the readout file directly as input
 $d R730_CHIP_READOUT.BIN --ffs my.ffs --no-brand --out modded.bin && $d verify modded.bin
+
+# Change only the ServiceTag (7 letters/digits; every other byte preserved)
+$d servicetag r730.bin NEWTAG7 --out r730_newtag.bin && $d verify r730_newtag.bin
 
 # 12G/11G: insert NVMe (native OS boot from PCIe NVMe)
 $d BIOS_XXX_WN64_2.9.0.EXE --nvme 4 --out r720.bin && $d verify r720.bin

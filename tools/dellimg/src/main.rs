@@ -1,6 +1,7 @@
 //! dellimg — Dell PowerEdge 13G/12G/11G BIOS image pipeline in one cross-platform binary.
 //!
 //!   dellimg <package.exe|payload.hdr|image.bin> --out <out.bin> [transforms...]
+//!   dellimg servicetag <image.bin> <TAG> --out <out.bin>
 //!   dellimg pack <in.efi> <out.ffs>
 //!   dellimg params <file>...
 //!   dellimg info [--tsv] <file>...
@@ -32,6 +33,7 @@
 mod efildr;
 mod fw;
 mod image;
+mod nvram;
 mod report;
 mod tiano;
 mod tune;
@@ -59,6 +61,12 @@ usage:
   dellimg tune <template.ffs> <out.ffs> [--] <parameters...>
                                      the same, without a compiler: rewrite
                                      the parameter block of a built driver
+  dellimg servicetag <image.bin> <TAG> --out <out.bin>
+                                     change only the Dell ServiceTag stored in
+                                     the image's NVRAM stores (BIOS_NVRAM and
+                                     BIOS_NVRAM_BACKUP): 7 letters/digits, case
+                                     folded to upper case; every other byte of
+                                     the image is preserved
   dellimg pack <in.efi> <out.ffs>    wrap a PE driver in its FFS container
   dellimg pack-pei <in.efi> <out.ffs> wrap a PE module in its PEIM FFS container
                                      (PEI depex: PI-spec OR AMI MP-services PPI)
@@ -646,6 +654,92 @@ fn cmd_info(paths: &[String], tsv: bool) {
 }
 
 // ---------------------------------------------------------------------------
+// servicetag: change only the Dell ServiceTag in the NVRAM stores
+// ---------------------------------------------------------------------------
+
+fn cmd_service_tag(av: &[String]) -> i32 {
+    let mut out: Option<PathBuf> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < av.len() {
+        match av[i].as_str() {
+            "--out" => {
+                i += 1;
+                let Some(v) = av.get(i) else {
+                    eprintln!("dellimg: missing value for --out");
+                    usage();
+                };
+                out = Some(PathBuf::from(v));
+            }
+            s if s.starts_with("--") => {
+                eprintln!("dellimg: unexpected argument {s:?}");
+                usage();
+            }
+            s => pos.push(s.to_owned()),
+        }
+        i += 1;
+    }
+    if pos.len() != 2 || out.is_none() {
+        eprintln!("dellimg: usage: dellimg servicetag <image.bin> <TAG> --out <out.bin>");
+        usage();
+    }
+    let input = Path::new(&pos[0]);
+    let out = out.unwrap();
+    let loaded = load_input(input);
+    println!("source: {}", loaded.source);
+    let mut img = loaded.img;
+    if img.len() != IMAGE_SIZE {
+        die(format!(
+            "servicetag: only 16 MB 13G images carry the Dell NVRAM attribute stores ({} is {} bytes)",
+            input.display(),
+            img.len()
+        ));
+    }
+    let edit = match nvram::set_service_tag(&mut img, &pos[1]) {
+        Ok(e) => e,
+        Err(e) => die(format!("servicetag: {e}")),
+    };
+    if edit.stores.iter().any(|c| c.changed) {
+        let mut olds: Vec<String> = edit.stores.iter().filter_map(|c| c.old_tag.clone()).collect();
+        olds.sort();
+        olds.dedup();
+        let from = if olds.is_empty() { "(none)".to_string() } else { olds.join("/") };
+        println!("servicetag: {from} -> {} (only the Dell NVRAM ServiceTag records change)", edit.tag);
+    } else {
+        println!(
+            "servicetag: ALREADY DONE - all {} store(s) already hold {}; nothing changed",
+            edit.stores.len(),
+            edit.tag
+        );
+    }
+    for c in &edit.stores {
+        if c.changed {
+            let old = match c.old_record {
+                Some(o) => format!("marked record @{o:#x} inactive, "),
+                None => "no previous live record, ".to_string(),
+            };
+            println!(
+                "  store @{:#x}: {old}appended {}-byte live ServiceTag record @{:#x}{}",
+                c.base,
+                c.new_size,
+                c.new_record,
+                if edit.compacted.contains(&c.base) { " (after compacting inactive records)" } else { "" }
+            );
+        } else {
+            println!("  store @{:#x}: already {} (live record @{:#x})", c.base, edit.tag, c.new_record);
+        }
+    }
+    if let Some(p) = out.parent() {
+        if !p.as_os_str().is_empty() {
+            std::fs::create_dir_all(p).ok();
+        }
+    }
+    std::fs::write(&out, &img).unwrap_or_else(|e| die(format!("cannot write {}: {e}", out.display())));
+    println!("wrote {} ({} bytes)\nsha256 {}", out.display(), img.len(), sha256_hex(&img));
+    0
+}
+
+// ---------------------------------------------------------------------------
 // pack: PE driver -> FFS container (DEPEX: MP Services only)
 // ---------------------------------------------------------------------------
 
@@ -789,11 +883,12 @@ fn main() {
             BakeTarget::Pei => cmd_pack_pei(pe, out),
         }),
         Some("tune") if av.len() >= 3 => cmd_tune(&av[1..]),
+        Some("servicetag") if av.len() >= 2 => cmd_service_tag(&av[1..]),
         Some("help") | Some("--help") | Some("-h") => {
             println!("{}", usage_text());
             0
         }
-        Some("pack" | "pack-pei" | "params" | "verify" | "bake" | "tune") => usage(),
+        Some("pack" | "pack-pei" | "params" | "verify" | "bake" | "tune" | "servicetag") => usage(),
         _ => cmd_image(&parse_image_args(&av)),
     };
     std::process::exit(code);

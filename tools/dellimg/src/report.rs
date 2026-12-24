@@ -80,6 +80,17 @@ pub struct OuterFileFacts {
     pub size: usize,
 }
 
+/// One Dell NVRAM attribute store (see `nvram.rs`): the flash stores holding
+/// `ServiceTag` and the rest of the Dell setup variables.
+pub struct NvramStoreFacts {
+    pub base: usize,
+    pub capacity: usize,
+    pub used: usize,
+    pub records: usize,
+    pub service_tag: Option<String>,
+    pub service_tag_off: Option<usize>,
+}
+
 pub struct EfiEntryFacts {
     pub index: usize,
     pub codec: &'static str,
@@ -137,6 +148,11 @@ pub struct Facts {
     pub turboedge: Vec<TeInfo>,
     /// NvmExpressDxe files: (fv, offset, variant or sha256[..12]).
     pub nvme: Vec<(usize, usize, String)>,
+    /// Dell NVRAM attribute stores (BIOS_NVRAM and its backup).
+    pub nvram: Vec<NvramStoreFacts>,
+    /// Set when a Dell NVRAM store signature was present but its record
+    /// chain could not be parsed.
+    pub nvram_error: Option<String>,
 }
 
 fn classify(fv: usize, m: &Module, f: &mut Facts, nvme: Option<&NvmeSet>) {
@@ -205,6 +221,8 @@ fn base_facts(img: &[u8], layout: &'static str) -> Facts {
         uc_in_vols: Vec::new(),
         turboedge: Vec::new(),
         nvme: Vec::new(),
+        nvram: Vec::new(),
+        nvram_error: None,
     }
 }
 
@@ -306,6 +324,25 @@ pub fn gather(img: &[u8], nvme: Option<&NvmeSet>) -> Result<Facts, String> {
 fn gather_gen13(img: &[u8], nvme: Option<&NvmeSet>) -> Result<Facts, String> {
     let image = Image::open(img.to_vec())?;
     let mut f = base_facts(img, "13g");
+    match crate::nvram::find_stores(img) {
+        Ok(stores) => {
+            for st in stores {
+                let (service_tag, service_tag_off) = match st.service_tag() {
+                    Ok(Some((t, off))) => (Some(t), Some(off)),
+                    _ => (None, None),
+                };
+                f.nvram.push(NvramStoreFacts {
+                    base: st.base,
+                    capacity: st.capacity,
+                    used: st.used,
+                    records: st.records.len(),
+                    service_tag,
+                    service_tag_off,
+                });
+            }
+        }
+        Err(e) => f.nvram_error = Some(e),
+    }
     f.outer_off = image.outer_off;
     f.ap_startup = ap_startup_intact(img, image.outer_off);
     let outer = &img[image.outer_off..];
@@ -581,6 +618,22 @@ pub fn info_human(path: &Path, source: &str, f: &Facts) {
                 println!("    env: {}", b.knobs());
             }
         }
+    }
+    if let Some(e) = &f.nvram_error {
+        println!("Dell NVRAM service tag: unreadable ({e})");
+    } else if !f.nvram.is_empty() {
+        let parts: Vec<String> = f
+            .nvram
+            .iter()
+            .map(|s| match (&s.service_tag, s.service_tag_off) {
+                (Some(t), Some(off)) => format!(
+                    "store @{:#x}: {t} (live record @{off:#x}, {} records, used {:#x}/{:#x})",
+                    s.base, s.records, s.used, s.capacity
+                ),
+                _ => format!("store @{:#x}: no live ServiceTag ({} records)", s.base, s.records),
+            })
+            .collect();
+        println!("Dell NVRAM service tag: {}", parts.join("; "));
     }
 }
 
@@ -884,6 +937,20 @@ pub fn verify_one(path: &Path, nvme: Option<&NvmeSet>) -> bool {
     }
     if f.nvme.len() > 1 {
         bad.push(format!("{} NvmExpressDxe drivers (must never be more than one)", f.nvme.len()));
+    }
+    if let Some(e) = &f.nvram_error {
+        println!("Dell NVRAM: unreadable ({e})");
+        bad.push(format!("Dell NVRAM attribute store: {e}"));
+    } else {
+        for s in &f.nvram {
+            match (&s.service_tag, s.service_tag_off) {
+                (Some(t), Some(off)) => println!(
+                    "Dell NVRAM @{:#x}: ServiceTag {t} (live record @{off:#x}, {} records, used {:#x}/{:#x})",
+                    s.base, s.records, s.used, s.capacity
+                ),
+                _ => println!("Dell NVRAM @{:#x}: no live ServiceTag ({} records)", s.base, s.records),
+            }
+        }
     }
     println!(
         "patch state: TurboEdge DXE {}; 306F2 microcode {}; FIT {} entries",
