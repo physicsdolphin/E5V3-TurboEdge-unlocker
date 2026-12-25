@@ -78,16 +78,20 @@ const fn parse_opt_u8(s: &str) -> Option<u8> {
 }
 
 const fn cpu1_config() -> CpuConfig {
-    let vccin = parse_opt_i32(env!("TURBOEDGE_VCCIN_MV"));
+    let vccin = match parse_opt_i32(env!("TURBOEDGE_VCCIN_MV")) {
+        Some(v) => Some(v as u16),
+        None => None,
+    };
     CpuConfig {
         core_mv: parse_i32(env!("TURBOEDGE_CORE_MV")),
         cache_mv: parse_i32(env!("TURBOEDGE_CACHE_MV")),
         sa_mv: parse_i32(env!("TURBOEDGE_SA_MV")),
-        vccin_mv: match vccin {
-            Some(v) => Some(v as u16),
-            None => None,
-        },
-        svid_disable: str_eq(env!("TURBOEDGE_SVID"), "1"),
+        vccin_mv: vccin,
+        svid_disable: str_eq(env!("TURBOEDGE_SVID"), "1")
+            && match vccin {
+                Some(_) => true,
+                None => false,
+            },
         uncore: match (parse_opt_u8(env!("TURBOEDGE_UNCORE_MIN")), parse_opt_u8(env!("TURBOEDGE_UNCORE_MAX"))) {
             (Some(min), Some(max)) => Some((min, max)),
             _ => None,
@@ -116,7 +120,7 @@ const fn socket_config(
     cpu1: CpuConfig,
     svid1: bool,
 ) -> CpuConfig {
-    if str_eq(mode, "off") {
+    let mut c = if str_eq(mode, "off") {
         CpuConfig::IDENTITY
     } else if str_eq(mode, "same") {
         cpu1
@@ -129,13 +133,7 @@ const fn socket_config(
                 Some(v) => Some(v as u16),
                 None => None,
             },
-            svid_disable: if str_eq(svid, "1") {
-                true
-            } else if str_eq(svid, "0") {
-                false
-            } else {
-                svid1 // "all"
-            },
+            svid_disable: false,
             uncore: match (parse_opt_u8(umin), parse_opt_u8(umax)) {
                 (Some(min), Some(max)) => Some((min, max)),
                 _ => None,
@@ -144,7 +142,22 @@ const fn socket_config(
             ring_ratio: parse_opt_u8(ring),
             bins: bins_config(bins),
         }
-    }
+    };
+    // SVID is per socket even when the CPU record mirrors socket 1, and it
+    // only rides on a VCCIN command (no VCCIN = nothing to attach it to).
+    let want_svid = if str_eq(svid, "1") {
+        true
+    } else if str_eq(svid, "0") {
+        false
+    } else {
+        svid1 // "all"
+    };
+    c.svid_disable = want_svid
+        && match c.vccin_mv {
+            Some(_) => true,
+            None => false,
+        };
+    c
 }
 
 const fn follows_socket1(v: &str, base: bool) -> bool {
@@ -271,7 +284,10 @@ static PARAMS: ParamBlock = ParamBlock::encode(&CONFIG);
 /// either; `None` means the block is damaged and the driver does nothing.
 fn params() -> Option<ParamBlock> {
     let p: ParamBlock = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PARAMS)) };
-    p.is_valid().then_some(p)
+    // A valid checksum only proves the bytes are intact; also refuse a block
+    // whose values are outside the hardware-safe ranges (e.g. a hand-edited
+    // or old out-of-range block).
+    (p.is_valid() && p.validate().is_ok()).then_some(p)
 }
 
 // ---------------------------------------------------------------------------

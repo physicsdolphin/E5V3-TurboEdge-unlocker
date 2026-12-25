@@ -76,7 +76,7 @@ dellimg verify <image.bin>...
 
 | 参数 | 值域 | 说明 |
 |---|---|---|
-| `core` / `cache` / `sa` `<mV>`（+ `core2`..`core8` 等） | −1000…1000 | FIVR 电压偏置（mV）；0 = 不动 |
+| `core` / `cache` / `sa` `<mV>`（+ `core2`..`core8` 等） | −1000…999 | FIVR 电压偏置（mV）；0 = 不动 |
 | `vccin` `<mV\|none>`（+ `vccin2`..`vccin8`） | 1000…2500 | 固定 VCCIN 输入电压；`none` = 不写 VCCIN 命令 |
 | `svid` `[1..8]` `on\|off` | — | SVID 遥测屏蔽（"FIVR bug" 位），每路一个。挂在**该路的 VCCIN 命令**上：`svid on` 的路若没给 `vccin`，自动配验证过的 1800 mV（除非点名了它的 `vccin`）。硬件限制：该位只在 VCCIN = 1800 mV 时生效；其他 VCCIN 值需**完全断电**后生效，热重启不行 |
 | `uncore` `<min> <max>` / `uncore none`（+ `uncore2`..`uncore8`） | 8…63 | uncore（ring/cache 域）倍频窗口（MSR 0x620）；硬件会自行钳掉不喜欢的值 |
@@ -108,12 +108,12 @@ dellimg verify <image.bin>...
 | 变量 | 对应参数 |
 |---|---|
 | `TURBOEDGE_CORE_MV` / `CACHE_MV` / `SA_MV` | `core` / `cache` / `sa` |
-| `TURBOEDGE_VCCIN_MV` | `vccin`（空 = 不写） |
+| `TURBOEDGE_VCCIN_MV` | `vccin`（`none` 或空 = 不写） |
 | `TURBOEDGE_SVID` / `TURBOEDGE_SVIDk` | `svid` / 第 k 路（`all` = 跟随第 1 路） |
 | `TURBOEDGE_UNCORE_MIN` / `_MAX` | `uncore`（`none` = 不设） |
 | `TURBOEDGE_RATIO` / `RING` / `BINS` | 同名（`none` = 不设） |
 | `TURBOEDGE_CPUk`（k = 2..8） | `same`（默认）/ `off` / `custom` |
-| `TURBOEDGE_CPUk_CORE_MV` / `_CACHE_MV` / `_SA_MV` / `_VCCIN_MV` / `_UNCORE_MIN` / `_UNCORE_MAX` / `_RATIO` / `_RING` / `_BINS` | 第 k 路各自的值（设了任一即 `custom`） |
+| `TURBOEDGE_CPUk_CORE_MV` / `_CACHE_MV` / `_SA_MV` / `_VCCIN_MV` / `_UNCORE_MIN` / `_UNCORE_MAX` / `_RATIO` / `_RING` / `_BINS` | 第 k 路各自的值（未显式设 `TURBOEDGE_CPUk` 时，设了任一即隐含 `custom`） |
 | `TURBOEDGE_TURBO` / `TURBOEDGE_TURBOk` | `turbo` / 第 k 路（`all` = 跟随） |
 | `TURBOEDGE_OC_LOCK` / `TURBOEDGE_OC_LOCKk` | `lock` / 第 k 路（`all` = 跟随） |
 | `TURBOEDGE_BEEP` | `off` / `low` / `med` / `high` |

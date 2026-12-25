@@ -271,7 +271,7 @@ grep -E ' (dellimg-x86_64-unknown-linux-musl\.zip|turboedge-dxe\.ffs)$' SHA256SU
 需要 Rust 工具链（`cargo` / `rustup`）。在仓库根目录执行以下 Bash 命令（Linux / Git Bash；Windows 可在 Git Bash 中执行，或使用对应的 PowerShell 命令）：
 
 ```bash
-# 宿主机单元测试：turboedge-core 39 个，dellimg 35 个
+# 宿主机单元测试：turboedge-core 43 个，dellimg 39 个
 cargo xt
 cargo test --manifest-path tools/dellimg/Cargo.toml
 
@@ -500,8 +500,8 @@ $d params r630.bin
    * 用监测工具确认 Core/Cache/SA 电压偏移、VCCIN、SVID 行为；
    * 真机验证机上的实例：R730 双 E5-2643 v3（BIOS 2.19.0）逐核心数倍频档位 CPU1 37/37/36/36/35/35、CPU2 34/34/33/33/32/32，单路 SVID 屏蔽 + 单路固定 VCCIN，双路独立 uncore 窗口（一路钉死 30，另一路 10..35 仍可闲时降频），以及核心电压偏置，全部在 OS 内确认生效。
 4. **UEFI 运行时工具 / `\turbo-unlock.ini` / OS chainload**：`turboedge.efi`（从 Release 下载，或本地构建输出）可在 UEFI Shell 中做运行时调参与逐路诊断，也可改名放到 `\EFI\BOOT\BOOTX64.EFI` 由固件直接启动：
-   * **同卷根目录 `\turbo-unlock.ini`**：把 `turboedge.efi` 与模板 [turbo-unlock.ini](turbo-unlock.ini) 放在同一卷根目录（U 盘根目录）。无参数运行 `turboedge.efi`（或 `turboedge.efi apply` 无参数）会读取该文件，按其中的全部多路参数编程，然后按 nv-uefi-unlocker 的顺序 chainload 操作系统（`LoadImage/StartImage`）：`chain_target` 钉死路径 → 固件 BootOrder → 内置候选（Windows `bootmgfw`、Ubuntu/Fedora/Debian/Arch 等 shim/grub）→ 其他卷上的通用 `\EFI\BOOT\BOOTX64.EFI`。找不到 `\turbo-unlock.ini` 时退回逐路诊断（与旧行为一致）。
-   * **INI 语法**：UTF-8（接受 BOM、拒绝 UTF-16 BOM）、CRLF/LF/CR、`#`/`;` 注释、`key = value`；支持全部参数：`core/cache/sa`、`vccin`、`svid`、`uncore`、`ratio`、`ring`、`bins`、`turbo`、`lock`、`beep`，以及 `chainload`、`chain_target`、`chain_target_disk`。裸键作用于全部 8 路 slot（只编程在位 package）；`core2`、`uncore2`、`turbo2` 等后缀或 `[cpu1]`..`[cpu8]` 节可单独指定一路。`svid = on` 未显式给 `vccin` 时自动补 1800 mV（立即生效的 FIVR bug 点）。语法/取值/重复键错误会整份拒绝（不写入任何硬件），未知键仅警告忽略。`chainload = off` 让 INI 模式执行完留在 Shell。
+   * **同卷根目录 `\turbo-unlock.ini`**：把 `turboedge.efi` 与模板 [turbo-unlock.ini](turbo-unlock.ini) 放在同一卷根目录（U 盘根目录）。无参数运行 `turboedge.efi`（或 `turboedge.efi apply` 无参数）会读取该文件，按其中的全部多路参数编程，然后完全按 nv-uefi-unlocker 的 chainload 流程交接操作系统（`LoadImage/StartImage`）：`chain_target` 钉死路径 → 固件 BootOrder（完整卷前缀/bulk 卷扫描、短格式 HD 分区身份+尾节点、短格式 FILE 全卷搜索且本卷最后）→ 内置候选（Windows `bootmgfw`、Ubuntu/Fedora/Debian/Arch 等 shim/grub）→ 其他卷上的通用 `\EFI\BOOT\BOOTX64.EFI`（5 秒任意键中止留 Shell）；选定目标后不再回退其他候选。找不到 `\turbo-unlock.ini` 时按“无参数”继续 chainload；读取/解析/取值/重复键错误则整份拒绝（不写硬件、不 chainload，交还固件启动管理器）。逐路诊断用 `turboedge.efi info`。
+   * **INI 语法**：UTF-8（接受 BOM、拒绝 UTF-16 BOM）、CRLF/LF/CR、`#`/`;` 注释、`key = value`；支持全部参数：`core/cache/sa`、`vccin`、`svid`、`uncore`、`ratio`、`ring`、`bins`、`turbo`、`lock`、`beep`，以及 `chainload`、`chain_target`、`chain_target_disk`。裸键作用于全部 8 路 slot（只编程在位 package）；`core2`、`uncore2`、`turbo2` 等后缀或 `[cpu1]`..`[cpu8]` 节可单独指定一路。`svid = on` 未显式给 `vccin` 时自动补 1800 mV（立即生效的 FIVR bug 点）；显式 `vccin = none` 则不自动补，且因无 VCCIN 命令该路 SVID 位被屏蔽。语法/取值/重复键错误会整份拒绝（不写入任何硬件），未知键仅警告忽略。`chainload = off` 让 INI 模式执行完留在 Shell。
    * **命令**：`turboedge.efi info` 只做逐路诊断；`turboedge.efi apply <params...>` 只用命令行参数编程（不 chainload）；`turboedge.efi help` 显示帮助。参数词表与 `bake/tune` 相同（见 [dellimg.md](dellimg.md)）。
    * **验证状态**：INI 解析器有宿主机单元测试；同卷 INI 读取、前条件拒绝与 `LoadImage/StartImage` chainload 回环已在 QEMU/OVMF 冒烟验证，真机验证仍待用户实测（尤其 Shell/非 Shell 启动方式与多卷 chainload 目标）。
 5. **运行时限制**：

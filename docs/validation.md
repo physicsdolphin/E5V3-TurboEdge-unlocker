@@ -13,7 +13,7 @@
 | **真机硬件验证** | Dell PowerEdge R730（双 E5-2643 v3，BIOS 2.19.0）；Dell PowerEdge R720（12G，NVMe 插入镜像） | 实际机器上启动、OS 内确认参数生效（R730）；R720 镜像实机刷写运行 | 不代表其他机型、其他 BIOS 版本或 4/8 路机已被真机验证 |
 | **13G 固件管线验证** | Dell 13G 产品线 167 个 BIOS 版本 | 静态固件分析、镜像变换、完整性校验、金标准镜像逐字节核对（完整管线 `--nvme 5 --ffs`）：**167 / 167** 通过 | **不代表 167 台物理机器被测试**；不是运行追踪，不能证明每个版本的运行时行为 |
 | **11G/12G 固件管线验证** | Dell 11G/12G 产品线 200 个 BIOS 包（123 个唯一镜像） | NVMe 驱动插入与结构完整性验证：**200 / 200** 通过；R720 2.9.0 / R420 2.9.0 金标准逐字节核对 | **不代表 Turbo Unlock 在这些机器上可用**（12G/11G 不参与解锁/降压，NVMe 功能与超频无关）；不代表 200 台机器实测 |
-| **单元与结构验证** | `turboedge-core` 39 个单元测试（含 `turbo-unlock.ini` 解析器与 MP/package 枚举逻辑）、`dellimg` 35 个单元测试、`TECF` v7 参数块结构测试、PEI 构建 / FFS 容器 / 参数管线 | 代码级协议编码/步骤/校验和/参数块/镜像布局的静态一致性；测试向量对齐真机验证过的载荷 | 不代表真机硬件行为，不代表 PEI 真机 S3 resume 已实测，不代表 4/8 路多路枚举已实测 |
+| **单元与结构验证** | `turboedge-core` 43 个单元测试（含 `turbo-unlock.ini` 解析器与 MP/package 枚举逻辑）、`dellimg` 39 个单元测试、`TECF` v7 参数块结构测试、PEI 构建 / FFS 容器 / 参数管线 | 代码级协议编码/步骤/校验和/参数块/镜像布局的静态一致性；测试向量对齐真机验证过的载荷 | 不代表真机硬件行为，不代表 PEI 真机 S3 resume 已实测，不代表 4/8 路多路枚举已实测 |
 | **静态固件引用分析** | 13G 167 个版本中模块的 MSR 引用指纹；12G/11G 的 EFIL/DXEMain 结构 | 哪些模块在代码里出现 `wrmsr`/`rdmsr` 及相关 MSR 立即数 | 不是运行追踪，**不属于硬件测试**；不能证明运行时先后顺序或是否撤销解锁 |
 
 ## 2. 硬件验证机器
@@ -102,10 +102,10 @@ DXE 双路驱动是严格超集（CPU2 载荷由处理器数量逻辑门控，�
 
 ### 5.1 `turboedge-core` 与单元测试
 
-* `turboedge-core` 为 `no_std` 纯逻辑库，包含 OC mailbox 命令、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验和、`\turbo-unlock.ini` 解析器，以及通用 PI MP/package 枚举逻辑；**39 个单元测试**对齐真机验证过的载荷、INI 解析规则与 PI 规范语义。
+* `turboedge-core` 为 `no_std` 纯逻辑库，包含 OC mailbox 命令、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验和、`\turbo-unlock.ini` 解析器，以及通用 PI MP/package 枚举逻辑；**43 个单元测试**对齐真机验证过的载荷、INI 解析规则与 PI 规范语义。
 * 关键断言示例（见 [ser8989-re.md](ser8989-re.md) §5 与核心库测试）：`offset_quanta(-25) = -832`、`-30 = -992`、`-50 = -1664`、`-60 = -1984`、`-70 = -2304`、`-90 = -2976`、`-100 = -3296`；`voltage_payload(-25) = 0xFCC0_0000`、`-30 = 0xFC20_0000`、`-100 = 0xF320_0000`；`svid_quanta(1800) = 1855 (0x73F)`、`1850 = 1907 (0x773)`；`vccin_payload(1800, true) = 0x8000_073F`；`uncore_dword(12, 33) = 0x0000_0C21`、`(29,29) = 0x1D1D`、`(33,33) = 0x2121`；`replicate_ratio(33) = 0x2121_2121`。
 * `bins` 的 18 通道拆分有 3 个专用测试：`bins_msr_values_split_the_18_channels_across_three_msrs`（1C–8C → `0x1AD`、9C–16C → `0x1AE`、17C/18C → `0x1AF`）、`flat_bins_reproduce_the_ser8989_replication_bit_for_bit`（平坦表与 ser8989 逐位一致）与 `per_bin_table_reaches_the_9c_18c_msrs`（显式逐档表确实写入 `0x1AE`/`0x1AF`）。
-* 步骤模型：最坏情况 9 步（3 个偏移 + VCCIN + uncore + 3 个 turbo MSR + OC lock），`MAX_STEPS = 9`。`cargo xt` 实际运行核心库 39 个测试通过（`dellimg` 35 个测试也通过）。
+* 步骤模型：最坏情况 9 步（3 个偏移 + VCCIN + uncore + 3 个 turbo MSR + OC lock），`MAX_STEPS = 9`。`cargo xt` 实际运行核心库 43 个测试通过（`dellimg` 39 个测试也通过）。
 
 ### 5.2 `turboedge-dxe` 与 UEFI Shell 应用
 
@@ -115,7 +115,7 @@ DXE 双路驱动是严格超集（CPU2 载荷由处理器数量逻辑门控，�
 
 ### 5.3 参数块与多路
 
-* `TECF` v7（336 字节，8 路 slot）与 v6（96 字节，2 路）解码/校验和/`tune` 字节一致性由 `dellimg` 单元测试覆盖（`dellimg` 共 **35 个单元测试**）。
+* `TECF` v7（336 字节，8 路 slot）与 v6（96 字节，2 路）解码/校验和/`tune` 字节一致性由 `dellimg` 单元测试覆盖（`dellimg` 共 **39 个单元测试**）。
 * 2 路机 slot 3..8 自然不在位并自动跳过；v6 双路路径已在 R730 真机验证，但当前 v7 `GetProcessorInfo` package 枚举路径尚未在健康电源/iDRAC 条件下重新验证。
 * **4 路/8 路机的多路枚举未做真机验证**：参数块 v7 已结构级测试，同一驱动按在位 package 枚举；R930（4 路）/8 路 EX 板仅作为参数示例，未做硬件验证。
 

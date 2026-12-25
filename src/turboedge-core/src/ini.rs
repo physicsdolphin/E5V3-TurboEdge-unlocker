@@ -340,7 +340,7 @@ pub fn parse_chain_target_disk(raw: &str) -> Option<ChainTargetDisk> {
     if s.is_empty() {
         return None;
     }
-    if s.len() >= 3 && eq_ignore_case(&s[..3], "hd(") {
+    if s.as_bytes().get(..3).is_some_and(|b| b.eq_ignore_ascii_case(b"hd(")) {
         if !s.ends_with(')') {
             return None;
         }
@@ -348,7 +348,7 @@ pub fn parse_chain_target_disk(raw: &str) -> Option<ChainTargetDisk> {
         let (part_s, sig_s) = inner.split_once(',')?;
         let part_s = trim_ascii_ws(part_s);
         let sig_s = trim_ascii_ws(sig_s);
-        if part_s.len() <= 4 || !eq_ignore_case(&part_s[..4], "part") {
+        if !part_s.as_bytes().get(..4).is_some_and(|b| b.eq_ignore_ascii_case(b"part")) {
             return None;
         }
         let digits = &part_s[4..];
@@ -359,7 +359,7 @@ pub fn parse_chain_target_disk(raw: &str) -> Option<ChainTargetDisk> {
         for b in digits.bytes() {
             part = part.checked_mul(10)?.checked_add((b - b'0') as u32)?;
         }
-        if sig_s.len() <= 3 || !eq_ignore_case(&sig_s[..3], "sig") {
+        if !sig_s.as_bytes().get(..3).is_some_and(|b| b.eq_ignore_ascii_case(b"sig")) {
             return None;
         }
         let sig = parse_guid_text(&sig_s[3..])?;
@@ -412,6 +412,7 @@ struct Parser<'a> {
     seen_chainload: bool,
     seen_chain_target: bool,
     seen_chain_target_disk: bool,
+    vccin_explicit: [bool; SOCKETS],
     section: Option<usize>,
 }
 
@@ -432,6 +433,7 @@ impl<'a> Parser<'a> {
             seen_chainload: false,
             seen_chain_target: false,
             seen_chain_target_disk: false,
+            vccin_explicit: [false; SOCKETS],
             section: None,
         }
     }
@@ -459,7 +461,7 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
             let b = inner.as_bytes();
-            if b.len() == 4 && eq_ignore_case(&inner[..3], "cpu") && (b'1'..=b'8').contains(&b[3]) {
+            if b.len() == 4 && b[..3].eq_ignore_ascii_case(b"cpu") && (b'1'..=b'8').contains(&b[3]) {
                 self.section = Some((b[3] - b'1') as usize);
                 return Ok(());
             }
@@ -586,12 +588,12 @@ impl<'a> Parser<'a> {
             Knob::Core | Knob::Cache | Knob::Sa => {
                 let v = value.ok_or_else(|| err(line, IniErrorKind::MissingValue(raw_key)))?;
                 let n = parse_i32(v).ok_or_else(|| {
-                    err(line, IniErrorKind::BadValue { key: raw_key, value: v, want: "-1000..1000" })
+                    err(line, IniErrorKind::BadValue { key: raw_key, value: v, want: "-1000..999" })
                 })?;
-                if !(-1000..=1000).contains(&n) {
+                if !(-1000..=999).contains(&n) {
                     return Err(err(
                         line,
-                        IniErrorKind::BadValue { key: raw_key, value: v, want: "-1000..1000" },
+                        IniErrorKind::BadValue { key: raw_key, value: v, want: "-1000..999" },
                     ));
                 }
                 Parsed::Offset(n)
@@ -702,6 +704,7 @@ impl<'a> Parser<'a> {
                 }
                 (Parsed::Vccin(v), Knob::Vccin) => {
                     sock.cpu.vccin_mv = *v;
+                    self.vccin_explicit[s] = true;
                     sock.present = true;
                 }
                 (Parsed::Bool(v), Knob::Svid) => {
@@ -762,11 +765,17 @@ pub fn parse(raw: &[u8]) -> Result<IniConfig<'_>, IniError<'_>> {
     }
 
     // `svid on` without an explicit VCCIN rides on the validated 1800 mV
-    // point (the immediate-effect FIVR-bug setting); then validate ranges.
+    // point (the immediate-effect FIVR-bug setting). An explicit
+    // `vccin = none` is the user's choice: no VCCIN command, so the SVID bit
+    // has no payload to ride on and is masked off. Then validate ranges.
     for k in 0..SOCKETS {
         let sock = &mut p.cfg.sockets[k];
         if sock.cpu.svid_disable && sock.cpu.vccin_mv.is_none() {
-            sock.cpu.vccin_mv = Some(1800);
+            if p.vccin_explicit[k] {
+                sock.cpu.svid_disable = false;
+            } else {
+                sock.cpu.vccin_mv = Some(1800);
+            }
         }
         if let Err(e) = sock.cpu.validate() {
             return Err(err(0, IniErrorKind::Validation { socket: k, err: e }));
@@ -860,9 +869,10 @@ mod tests {
     fn refuses_utf16_and_bad_values_and_duplicates() {
         assert!(matches!(parse(b"\xff\xfec\x00").unwrap_err().kind, IniErrorKind::Utf16Bom));
         assert!(matches!(
-            parse(b"core = 1001\n").unwrap_err().kind,
+            parse(b"core = 1000\n").unwrap_err().kind,
             IniErrorKind::BadValue { .. }
         ));
+        assert!(parse(b"core = 999\ncore2 = -1000\n").is_ok());
         assert!(matches!(
             parse(b"uncore = 30 20\n").unwrap_err().kind,
             IniErrorKind::BadValue { .. }
@@ -890,6 +900,35 @@ mod tests {
         assert_eq!(c.sockets[0].cpu.core_mv, -25);
         assert_eq!(c.sockets[1].cpu.core_mv, -30);
         assert_eq!(c.sockets[2].cpu.core_mv, -25);
+    }
+
+    #[test]
+    fn non_ascii_slices_do_not_panic() {
+        for raw in [
+            "chain_target_disk = \u{00e9}\u{00e9}\n",
+            "chain_target_disk = hd(\u{00e9}\u{00e9})\n",
+            "chain_target_disk = hd(part\u{00e9},sig)\n",
+            "chain_target_disk = hd(part2,sig\u{00e9}\u{00e9})\n",
+            "chain_target_disk = [\u{00e9}\u{00e9}]\n",
+            "[\u{00e9}]\n",
+        ] {
+            assert!(parse(raw.as_bytes()).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn explicit_vccin_none_masks_svid_but_unset_auto_selects_1800() {
+        let c = parse(b"vccin = none\nsvid = on\n").unwrap();
+        assert_eq!(c.sockets[0].cpu.vccin_mv, None);
+        assert!(!c.sockets[0].cpu.svid_disable);
+        let c = parse(b"svid = on\n").unwrap();
+        assert_eq!(c.sockets[0].cpu.vccin_mv, Some(1800));
+        assert!(c.sockets[0].cpu.svid_disable);
+        let c = parse(b"svid = on\nvccin2 = none\n").unwrap();
+        assert_eq!(c.sockets[0].cpu.vccin_mv, Some(1800));
+        assert!(c.sockets[0].cpu.svid_disable);
+        assert_eq!(c.sockets[1].cpu.vccin_mv, None);
+        assert!(!c.sockets[1].cpu.svid_disable);
     }
 
     #[test]

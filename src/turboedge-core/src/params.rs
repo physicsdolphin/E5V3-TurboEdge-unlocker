@@ -31,7 +31,7 @@
 //! 0x10  cpu[0]   CpuParams (40 bytes: offsets, VCCIN, uncore window,
 //! 0x38  cpu[1]            requested core / ring ratio (0 = the fused
 //! 0x60  cpu[2]            maximum), the 18 per-core-count turbo bins
-//! ...                     (0 = the core / ring default), 2 reserved bytes)
+//! ...                     (0 = the core / ring default), 4 reserved bytes)
 //! 0x140 cpu[7]
 //! ```
 
@@ -152,6 +152,11 @@ const fn sum_cpu(s: u32, c: &CpuParams) -> u32 {
         acc += c.bins[i] as u32;
         i += 1;
     }
+    let mut i = 0;
+    while i < 4 {
+        acc += c.reserved[i] as u32;
+        i += 1;
+    }
     acc
 }
 
@@ -159,6 +164,17 @@ const fn bins_are_zero(b: &[u8; TURBO_BINS]) -> bool {
     let mut i = 0;
     while i < TURBO_BINS {
         if b[i] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn bins_eq(a: &[u8; TURBO_BINS], b: &[u8; TURBO_BINS]) -> bool {
+    let mut i = 0;
+    while i < TURBO_BINS {
+        if a[i] != b[i] {
             return false;
         }
         i += 1;
@@ -193,6 +209,21 @@ const fn opt_uncore_eq(a: Option<(u8, u8)>, b: Option<(u8, u8)>) -> bool {
     }
 }
 
+const fn opt_u8_ratio_eq(a: Option<u8>, b: Option<u8>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+const fn cpu_bins(c: &CpuConfig) -> [u8; TURBO_BINS] {
+    match c.bins {
+        Some(b) => b,
+        None => [0; TURBO_BINS],
+    }
+}
+
 const fn cpu_config_eq(a: &CpuConfig, b: &CpuConfig) -> bool {
     a.core_mv == b.core_mv
         && a.cache_mv == b.cache_mv
@@ -200,6 +231,9 @@ const fn cpu_config_eq(a: &CpuConfig, b: &CpuConfig) -> bool {
         && opt_u16_eq(a.vccin_mv, b.vccin_mv)
         && a.svid_disable == b.svid_disable
         && opt_uncore_eq(a.uncore, b.uncore)
+        && opt_u8_ratio_eq(a.core_ratio, b.core_ratio)
+        && opt_u8_ratio_eq(a.ring_ratio, b.ring_ratio)
+        && bins_eq(&cpu_bins(a), &cpu_bins(b))
 }
 
 fn onoff(v: bool) -> &'static str {
@@ -517,7 +551,7 @@ impl ParamBlock {
                 bins.copy_from_slice(&bytes[o + 18..o + 18 + TURBO_BINS]);
                 bins
             },
-            reserved: [0; 4],
+            reserved: [bytes[o + 36], bytes[o + 37], bytes[o + 38], bytes[o + 39]],
         }
     }
 
@@ -1075,7 +1109,7 @@ mod tests {
         assert_eq!(&raw[0x128..0x12C], &(-25i32).to_le_bytes()); // cpu[7].core_mv = 16 + 40*7
         assert_eq!(&raw[0x20..0x22], &[0, 0]); // cpu[0] ratio bytes: fused maximum
         assert!(raw[0x22..0x34].iter().all(|&b| b == 0)); // cpu[0] bins: defaults only
-        assert_eq!(raw[0x34..0x36], [0, 0]); // reserved
+        assert_eq!(raw[0x34..0x38], [0, 0, 0, 0]); // reserved
         // VCCIN 1800 = 0x0708 at 0x1C
         assert_eq!(&raw[0x1C..0x1E], &1800u16.to_le_bytes());
         // the checksum equals the plain byte sum with the field itself zeroed
@@ -1087,6 +1121,20 @@ mod tests {
             .sum::<u32>()
             & 0xFFFF;
         assert_eq!(sum as u16, u16::from_le_bytes([raw[14], raw[15]]));
+    }
+
+    #[test]
+    fn reserved_bytes_are_covered_by_the_checksum() {
+        let b = ParamBlock::encode(&R630);
+        let mut raw = bytes_of(&b);
+        raw[0x37] = 1; // cpu[0].reserved[3]
+        assert!(matches!(ParamBlock::decode(&raw), Err(ParamError::BadChecksum(..))));
+        let mut p = b;
+        p.cpu[0].reserved[3] = 1;
+        p.checksum = p.checksum_value();
+        let decoded = ParamBlock::decode(&bytes_of(&p)).unwrap();
+        assert_eq!(decoded.cpu[0].reserved[3], 1);
+        assert!(format!("{decoded}").contains("core -25 mV"));
     }
 
     #[test]
@@ -1199,12 +1247,17 @@ mod tests {
         t[2] = 34;
         t[7] = 32; // 8C
         t[17] = 30; // 18C
-        cfg.cpus[0].bins = Some(t);
+        // All slots mirror socket 1: the "same" flag must be set and every
+        // socket must decode with the bins.
+        for c in cfg.cpus.iter_mut() {
+            c.bins = Some(t);
+        }
         let b = ParamBlock::encode(&cfg);
         assert!(b.is_valid());
         let back = ParamBlock::decode(&bytes_of(&b)).unwrap().to_config();
         assert_eq!(back.cpus[0].bins, Some(t));
-        assert_eq!(back.cpus[1].bins, Some(t)); // "same" resolves to socket 1's bins
+        assert_eq!(back.cpus[1].bins, Some(t));
+        assert_ne!(b.flags & flags::same(1), 0);
         // untouched bins stay 0 = default
         assert_eq!(b.cpu[0].bins[3..7], [0, 0, 0, 0]);
         assert!(format!("{b}").contains("; per-bin turbo ratios"));
@@ -1214,5 +1267,23 @@ mod tests {
         assert_eq!(ParamBlock::encode(&cfg).cpu[0].bins, [0; TURBO_BINS]);
         let back = ParamBlock::encode(&cfg).to_config();
         assert_eq!(back.cpus[0].bins, None);
+    }
+
+    #[test]
+    fn per_socket_ratio_ring_bins_are_not_collapsed_into_same() {
+        let mut cfg = R630;
+        let mut bins = [0u8; TURBO_BINS];
+        bins[0] = 33;
+        bins[17] = 29;
+        cfg.cpus[1].core_ratio = Some(31);
+        cfg.cpus[1].ring_ratio = Some(30);
+        cfg.cpus[1].bins = Some(bins);
+
+        let b = ParamBlock::encode(&cfg);
+        assert_eq!(b.flags & flags::same(1), 0);
+        assert_eq!(ParamBlock::decode(&bytes_of(&b)).unwrap().to_config(), cfg);
+        assert_eq!(b.to_config().cpus[1].core_ratio, Some(31));
+        assert_eq!(b.to_config().cpus[1].ring_ratio, Some(30));
+        assert_eq!(b.to_config().cpus[1].bins, Some(bins));
     }
 }

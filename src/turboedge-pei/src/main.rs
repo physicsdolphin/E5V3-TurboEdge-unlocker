@@ -34,6 +34,9 @@
 #![no_std]
 #![no_main]
 
+#[cfg(not(target_pointer_width = "32"))]
+compile_error!("turboedge-pei is an IA32 PEIM; build with --target i686-unknown-uefi");
+
 use core::ffi::c_void;
 
 use turboedge_core::arch::{cpuid_eax, pit_beep, rdmsr, wrmsr, wrmsr64};
@@ -93,16 +96,20 @@ const fn parse_opt_u8(s: &str) -> Option<u8> {
 }
 
 const fn cpu1_config() -> CpuConfig {
-    let vccin = parse_opt_i32(env!("TURBOEDGE_VCCIN_MV"));
+    let vccin = match parse_opt_i32(env!("TURBOEDGE_VCCIN_MV")) {
+        Some(v) => Some(v as u16),
+        None => None,
+    };
     CpuConfig {
         core_mv: parse_i32(env!("TURBOEDGE_CORE_MV")),
         cache_mv: parse_i32(env!("TURBOEDGE_CACHE_MV")),
         sa_mv: parse_i32(env!("TURBOEDGE_SA_MV")),
-        vccin_mv: match vccin {
-            Some(v) => Some(v as u16),
-            None => None,
-        },
-        svid_disable: str_eq(env!("TURBOEDGE_SVID"), "1"),
+        vccin_mv: vccin,
+        svid_disable: str_eq(env!("TURBOEDGE_SVID"), "1")
+            && match vccin {
+                Some(_) => true,
+                None => false,
+            },
         uncore: match (parse_opt_u8(env!("TURBOEDGE_UNCORE_MIN")), parse_opt_u8(env!("TURBOEDGE_UNCORE_MAX"))) {
             (Some(min), Some(max)) => Some((min, max)),
             _ => None,
@@ -131,7 +138,7 @@ const fn socket_config(
     cpu1: CpuConfig,
     svid1: bool,
 ) -> CpuConfig {
-    if str_eq(mode, "off") {
+    let mut c = if str_eq(mode, "off") {
         CpuConfig::IDENTITY
     } else if str_eq(mode, "same") {
         cpu1
@@ -144,13 +151,7 @@ const fn socket_config(
                 Some(v) => Some(v as u16),
                 None => None,
             },
-            svid_disable: if str_eq(svid, "1") {
-                true
-            } else if str_eq(svid, "0") {
-                false
-            } else {
-                svid1 // "all"
-            },
+            svid_disable: false,
             uncore: match (parse_opt_u8(umin), parse_opt_u8(umax)) {
                 (Some(min), Some(max)) => Some((min, max)),
                 _ => None,
@@ -159,7 +160,22 @@ const fn socket_config(
             ring_ratio: parse_opt_u8(ring),
             bins: bins_config(bins),
         }
-    }
+    };
+    // SVID is per socket even when the CPU record mirrors socket 1, and it
+    // only rides on a VCCIN command (no VCCIN = nothing to attach it to).
+    let want_svid = if str_eq(svid, "1") {
+        true
+    } else if str_eq(svid, "0") {
+        false
+    } else {
+        svid1 // "all"
+    };
+    c.svid_disable = want_svid
+        && match c.vccin_mv {
+            Some(_) => true,
+            None => false,
+        };
+    c
 }
 
 const fn follows_socket1(v: &str, base: bool) -> bool {
@@ -286,7 +302,10 @@ static PARAMS: ParamBlock = ParamBlock::encode(&CONFIG);
 /// either; `None` means the block is damaged and the module does nothing.
 fn params() -> Option<ParamBlock> {
     let p: ParamBlock = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PARAMS)) };
-    p.is_valid().then_some(p)
+    // A valid checksum only proves the bytes are intact; also refuse a block
+    // whose values are outside the hardware-safe ranges (e.g. a hand-edited
+    // or old out-of-range block).
+    (p.is_valid() && p.validate().is_ok()).then_some(p)
 }
 
 // ---------------------------------------------------------------------------
@@ -316,13 +335,16 @@ const MP_SERVICES_PPI_GUID_AMI: [u8; 16] = [
     0x25, 0x4D, 0xF3, 0x01, 0xE2, 0x4D, 0xAD, 0x23, 0x3F, 0xF3, 0x36, 0x35, 0x3F, 0xF3, 0x23, 0xF1,
 ];
 
-// vtable numbering identical to the DXE EFI_MP_SERVICES_PROTOCOL; every
-// function takes (PeiServices, This, …) — the PPI services carry the
-// services pointer the protocol functions do not.
-const MP_GET_NUMBER_OF_PROCESSORS: usize = 0x00;
-const MP_GET_PROCESSOR_INFO: usize = 0x08;
-const MP_SWITCH_BSP: usize = 0x20;
-const MP_WHO_AM_I: usize = 0x30;
+// EFI_PEI_MP_SERVICES_PPI has the same function order as the DXE protocol
+// but is a struct of IA32 function pointers (4 bytes each), so the byte
+// offsets are index * sizeof(usize), not the x64 protocol offsets. Every
+// function takes (PeiServices, This, …) — the PPI carries the extra first
+// argument the protocol functions do not.
+const MP_PTR: usize = core::mem::size_of::<usize>();
+const MP_GET_NUMBER_OF_PROCESSORS: usize = 0 * MP_PTR;
+const MP_GET_PROCESSOR_INFO: usize = 1 * MP_PTR;
+const MP_SWITCH_BSP: usize = 4 * MP_PTR;
+const MP_WHO_AM_I: usize = 6 * MP_PTR;
 
 type LocatePpiFn = unsafe extern "efiapi" fn(*mut *mut c_void, *const u8, usize, *mut *mut c_void, *mut *mut c_void) -> Status;
 type GetNumberOfProcessorsFn = unsafe extern "efiapi" fn(*mut *mut c_void, *mut c_void, *mut usize, *mut usize) -> Status;

@@ -217,11 +217,11 @@ $d params turboedge-dxe.ffs
 
 ### `turbo-unlock.ini` 是什么？`turboedge.efi` 会自动启动系统吗？
 
-**一句话：** `turboedge.efi` 无参数启动时会读取自身所在卷根目录的 `\turbo-unlock.ini`，一次性执行其中全部多路参数，然后按 nv-uefi-unlocker 的顺序用 `LoadImage/StartImage` chainload OS loader；没有 INI 时退回逐路诊断。
+**一句话：** `turboedge.efi` 无参数启动时会读取自身所在卷根目录的 `\turbo-unlock.ini`，一次性执行其中全部多路参数，然后按 nv-uefi-unlocker 的顺序用 `LoadImage/StartImage` chainload OS loader；没有 INI 时按“无参数”继续 chainload（逐路诊断改用 `turboedge info`）。
 
-* 模板与语法见 [turbo-unlock.ini](turbo-unlock.ini) 与 [getting-started.md](getting-started.md) 第 11 节；支持全部参数（`core/cache/sa/vccin/svid/uncore/ratio/ring/bins/turbo/lock/beep`），裸键作用于全部 8 路 slot，`core2` 等后缀或 `[cpu1]..[cpu8]` 节按路覆盖；`svid = on` 未显式给 `vccin` 自动补 1800 mV。
-* `chainload = on`（默认）时执行完依次尝试 `chain_target` 钉死路径 → 固件 BootOrder → 内置 `bootmgfw`/Linux 候选 → 其他卷上的通用 `\EFI\BOOT\BOOTX64.EFI`；`chainload = off` 留在 Shell；`turboedge info` 只诊断，`turboedge apply <params...>` 只命令行编程、不 chainload。
-* 解析/取值/重复键错误整份拒绝（不写入任何硬件）；未知键警告后忽略。INI 模式与 DXE 共用相同前条件：CPUID 306F2/F3/F4、微码 rev 0、MSR 0x194 bit20 为 0；其中只擦微码的镜像在 Shell 时刻的 OC lock 状态需先用 `turboedge info` 确认。
+* 模板与语法见 [turbo-unlock.ini](turbo-unlock.ini) 与 [getting-started.md](getting-started.md) 第 11 节；支持全部参数（`core/cache/sa/vccin/svid/uncore/ratio/ring/bins/turbo/lock/beep`），裸键作用于全部 8 路 slot，`core2` 等后缀或 `[cpu1]..[cpu8]` 节按路覆盖；`svid = on` 未显式给 `vccin` 自动补 1800 mV，显式 `vccin = none` 不自动补且该路 SVID 位被屏蔽。
+* `chainload = on`（默认）时执行完依次尝试 `chain_target` 钉死路径 → 固件 BootOrder（支持完整卷前缀/空路径 bulk 扫描、短格式 HD 分区身份+尾节点、短格式 FILE 全卷搜索且本卷最后；跳过 BootCurrent 与本卷）→ 内置 `bootmgfw`/Linux 候选 → 其他卷上的通用 `\EFI\BOOT\BOOTX64.EFI`（5 秒任意键中止留 Shell）；选定目标后不再回退其他候选；`chainload = off` 留在 Shell；`turboedge info` 只诊断，`turboedge apply <params...>` 只命令行编程、不 chainload。
+* 解析/取值/重复键错误整份拒绝（不写入任何硬件，也不 chainload，交还固件启动管理器）；未知键警告后忽略。INI 模式与 DXE 共用相同前条件：CPUID 306F2/F3/F4、微码 rev 0、MSR 0x194 bit20 为 0；其中只擦微码的镜像在 Shell 时刻的 OC lock 状态需先用 `turboedge info` 确认。
 
 ### `svid on` 会自动设置 1800 mV 吗？
 

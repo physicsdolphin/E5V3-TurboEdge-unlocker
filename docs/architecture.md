@@ -150,7 +150,7 @@ OC mailbox 是 Haswell-EP 提供的一个经 MSR 0x150 访问的命令/数据接
 
 * 每条需要检查的命令在 `wrmsr(0x150, data, cmd)` 之后只做**一次**读回检查：读回值高 32 位的低字节 DL 为 0 表示成功；没有重试循环。ser8989 也是每条命令一次 `cmp dl, 0`。
 * `cmd 0x13`（VCCIN）从不检查状态。
-* 在 `src/turboedge-core` 中，命令序列被抽象成 `Step::Mailbox { cmd, data, check_status }`，由 `turboedge-dxe` / `turboedge-pei` / `turboedge-efi` 翻译为 `rdmsr`/`wrmsr`；39 个单元测试对齐真机验证过的载荷、INI 语法与 PI MP/package 规范语义。
+* 在 `src/turboedge-core` 中，命令序列被抽象成 `Step::Mailbox { cmd, data, check_status }`，由 `turboedge-dxe` / `turboedge-pei` / `turboedge-efi` 翻译为 `rdmsr`/`wrmsr`；43 个单元测试对齐真机验证过的载荷、INI 语法与 PI MP/package 规范语义。
 * 实现顺序（每路）：先读 Core/Cache 最大倍频（`probe_steps`），再按配置生成 `program_steps`：Core 偏移、Cache 偏移、SA 偏移、VCCIN、uncore、Turbo 倍频 MSR、OC lock。
 
 **例子：** 读取 Core 最大倍频写入 `MSR 0x150` 的 EDX=`0x8000_0001`、EAX=0；读回 `EAX[7:0]` 为最大倍频（例如 33）。之后对 Core 设置 −25 mV 就是写 EDX=`0x8000_0011`、EAX=`voltage_payload(-25) | 33`（即 `0xFCC0_0000 | 33`）。
@@ -169,7 +169,7 @@ Haswell-EP 的 FIVR（全集成电压调节器）分为几个电压域：
 
 ### 4.2 实现规则
 
-* 值域：−1000…1000 mV；0 = 不改变该域电压（若该域也未设置 `ratio`/`ring` 请求，则实现上**完全跳过该 mailbox 写**——ser8989 用 S3TurboTool 把对应 `wrmsr` 改成 NOP 达到同样效果，这是已文档化的差异）。
+* 值域：−1000…999 mV（+1000 mV 会使量化字段的符号位翻转、编码成 −1000 mV，故正向上界是 999）；0 = 不改变该域电压（若该域也未设置 `ratio`/`ring` 请求，则实现上**完全跳过该 mailbox 写**——ser8989 用 S3TurboTool 把对应 `wrmsr` 改成 NOP 达到同样效果，这是已文档化的差异）。
 * `core` 与 `cache` 的 mailbox 载荷低 8 位同时是该域的倍频请求字节：默认用读取到的熔丝最大倍频，也可由 `ratio` / `ring` 覆盖（第 6 节）。
 * `sa` 的载荷低字节**不**替换为倍频（保持 ser8989 行为）。
 * 越界值被拒绝（不做钳制）。
@@ -393,13 +393,13 @@ MP Services 标准 EDK2 vtable 布局（DXE EFI_MP_SERVICES_PROTOCOL）：+0x00 
 
 ### 10.3 共享核心库与 UEFI Shell 应用
 
-* `src/turboedge-core`：`no_std` 纯逻辑协议库，包含 OC mailbox 命令编码、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验、`\turbo-unlock.ini` 解析器（`ini` 模块，UTF-8/注释/`key = value`/`[cpuN]` 节/全多路参数与 `chain_target`、`chain_target_disk`），以及通用 PI MP Services 结构与 package 枚举逻辑（`mp` 模块）；前端只在 `run_steps` 中把它们翻译成真实 `rdmsr`/`wrmsr`，因此硬件序列、INI 语法与 package 枚举策略可在宿主机单元测试（39 个测试，对齐真机验证过的载荷、解析规则与 PI 规范语义）。
+* `src/turboedge-core`：`no_std` 纯逻辑协议库，包含 OC mailbox 命令编码、电压/SVID 量化、MSR 步骤计划、前条件检查、`TECF` 参数块格式与校验、`\turbo-unlock.ini` 解析器（`ini` 模块，UTF-8/注释/`key = value`/`[cpuN]` 节/全多路参数与 `chain_target`、`chain_target_disk`），以及通用 PI MP Services 结构与 package 枚举逻辑（`mp` 模块）；前端只在 `run_steps` 中把它们翻译成真实 `rdmsr`/`wrmsr`，因此硬件序列、INI 语法与 package 枚举策略可在宿主机单元测试（43 个测试，对齐真机验证过的载荷、解析规则与 PI 规范语义）。
 * `src/turboedge-efi`：UEFI Shell 应用 `turboedge.efi`（从 Release 下载或本地构建；`dist/` 只是本地工作/构建目录，仓库不提交），在控制台已初始化的 Shell 环境运行，也可改名放在 `\EFI\BOOT\BOOTX64.EFI` 由固件直接启动：
-  * `turboedge`（无参数，或 `turboedge apply` 无参数）：从**自身所在卷的根目录**读取 `\turbo-unlock.ini`（经 LoadedImage 的 DeviceHandle 打开 SimpleFileSystem）；按文件把全部多路参数（`core/cache/sa/vccin/svid/uncore/ratio/ring/bins/turbo/lock`、`beep`；裸键作用于全部 8 路 slot，`core2` 等后缀或 `[cpu1]..[cpu8]` 节单独指定一路）一次性编程，然后按 nv-uefi-unlocker 的顺序 chainload OS loader：`chain_target` 钉死路径 → 固件 BootOrder（跳过 BootCurrent 与本卷）→ 内置候选（`bootmgfw`、各 Linux shim/grub 等）→ 其他卷上的通用 `\EFI\BOOT\BOOTX64.EFI`；`LoadImage` 使用卷设备路径 + FilePath 节点拼出的完整路径，`StartImage` 交棒。文件中无 `\turbo-unlock.ini` 时退回逐路诊断转储；`chainload = off` 只执行参数、留在 Shell。
+  * `turboedge`（无参数，或 `turboedge apply` 无参数）：从**自身所在卷的根目录**读取 `\turbo-unlock.ini`（经 LoadedImage 的 DeviceHandle 打开 SimpleFileSystem）；按文件把全部多路参数（`core/cache/sa/vccin/svid/uncore/ratio/ring/bins/turbo/lock`、`beep`；裸键作用于全部 8 路 slot，`core2` 等后缀或 `[cpu1]..[cpu8]` 节单独指定一路）一次性编程，然后完全按 nv-uefi-unlocker 的 chainload 流程交接 OS loader：`chain_target` 钉死路径 → 固件 BootOrder（跳过 BootCurrent 与本卷；解析 `OptionScope` 三种形态：完整卷前缀/空路径 bulk 卷扫描、短格式 HD 按分区身份+尾节点匹配、短格式 FILE 全卷搜索且本卷最后兜底）→ 内置候选（`bootmgfw`、各 Linux shim/grub 等）→ 其他卷上的通用 `\EFI\BOOT\BOOTX64.EFI`（5 秒任意键中止留 Shell）；`LoadImage` 使用卷设备路径 + FilePath 节点拼出的完整路径，`StartImage` 交棒；选定目标后即使 LoadImage 失败也不再回退后续候选。INI 缺失时按“无参数”继续 chainload；INI 读取/解析/取值/重复键错误则整份拒绝、不写硬件且不 chainload，交还固件启动管理器；`chainload = off` 只执行参数、留在 Shell。逐路诊断用 `turboedge info`。
   * `turboedge info`：仅逐路诊断转储（不读 INI、不 chainload）；
   * `turboedge apply <params...>`：命令行参数直接编程，不 chainload（参数词表与 `bake/tune` 相同，例如 `turboedge apply core -30 vccin 1800 svid on uncore 12 33 turbo on lock on`）；
   * `turboedge help`：帮助。
-  * INI 解析规则与 nv-uefi-unlocker 的 `tx.ini` 同风格：UTF-8（接受 UTF-8 BOM、拒绝 UTF-16 BOM）、CRLF/LF/CR、`#`/`;` 注释、`key = value`；语法/取值/重复键错误整份拒绝（不写入任何硬件），未知键警告并忽略；`svid = on` 未显式给 `vccin` 时自动补 1800 mV（立即生效的 FIVR bug 点）；模板见 `docs/turbo-unlock.ini`。
+  * INI 解析规则与 nv-uefi-unlocker 的 `tx.ini` 同风格：UTF-8（接受 UTF-8 BOM、拒绝 UTF-16 BOM）、CRLF/LF/CR、`#`/`;` 注释、`key = value`；语法/取值/重复键错误整份拒绝（不写入任何硬件）、未知键警告并忽略；`svid = on` 未显式给 `vccin` 时自动补 1800 mV（立即生效的 FIVR bug 点），显式 `vccin = none` 则不自动补且因无 VCCIN 命令屏蔽该路 SVID 位；模板见 `docs/turbo-unlock.ini`。
   * 它复用同一 `turboedge-core` 序列与前条件；在 OC_LOCK 置位后无法再改倍频/电压（第 8 节）。
 
 ## 11. PEI 模块架构
@@ -447,7 +447,7 @@ MP Services 标准 EDK2 vtable 布局（DXE EFI_MP_SERVICES_PROTOCOL）：+0x00 
      * 在当前 BSP 做前条件检查；
      * 仅编程 socket 0（`cpus[0]`、`turbo[0]`、`lock[0]`），如果配置非空/开关打开；这正是 ser8989 PEI 模块的单路能力上限；
      * 若配置 beep 则鸣响；返回 `EFI_SUCCESS`。
-4. PPI vtable 布局与 DXE MP Services 协议同序同偏移（`+0x00` GetNumberOfProcessors、`+0x08` GetProcessorInfo、`+0x20` SwitchBSP、`+0x30` WhoAmI），但 PPI 函数多一个首参：`(PeiServices, This, …)`。
+4. PPI vtable 按 IA32 指针大小（4 字节）布局，偏移是 DXE x64 协议的一半：`+0x00` GetNumberOfProcessors、`+0x04` GetProcessorInfo、`+0x08` StartupAllAPs、`+0x0C` StartupThisAP、`+0x10` SwitchBSP、`+0x14` EnableDisableAP、`+0x18` WhoAmI；PPI 函数多一个首参：`(PeiServices, This, …)`。（DXE x64 的偏移才是 `+0x00/+0x08/+0x20/+0x30`；PEI 核心是 32 位时绝不能照搬 x64 偏移。）
 
 ### 11.4 与 ser8989 PEI 模块的差异
 

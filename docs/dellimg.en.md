@@ -76,7 +76,7 @@ The driver itself has no command line: configuration is a 336-byte parameter blo
 
 | Parameter | Range | Description |
 |---|---|---|
-| `core` / `cache` / `sa` `<mV>` (+ `core2`..`core8` etc.) | −1000…1000 | FIVR voltage offset (mV); 0 = leave unchanged |
+| `core` / `cache` / `sa` `<mV>` (+ `core2`..`core8` etc.) | −1000…999 | FIVR voltage offset (mV); 0 = leave unchanged |
 | `vccin` `<mV\|none>` (+ `vccin2`..`vccin8`) | 1000…2500 | Fixed VCCIN input voltage; `none` = do not write a VCCIN command |
 | `svid` `[1..8]` `on\|off` | — | SVID telemetry masking (the "FIVR bug" bit), one per socket. Attached to **that socket's VCCIN command**: a socket with `svid on` that is not given `vccin` automatically gets the validated 1800 mV (unless its `vccin` is explicitly named). Hardware limitation: this bit only takes effect when VCCIN = 1800 mV; other VCCIN values require a **full power-off** to take effect — a warm reboot is not enough |
 | `uncore` `<min> <max>` / `uncore none` (+ `uncore2`..`uncore8`) | 8…63 | uncore (ring/cache domain) multiplier window (MSR 0x620); the hardware clamps values it does not like on its own |
@@ -108,12 +108,12 @@ They correspond one-to-one with the parameters (recognized by both `cargo dxe` a
 | Variable | Corresponding parameter |
 |---|---|
 | `TURBOEDGE_CORE_MV` / `CACHE_MV` / `SA_MV` | `core` / `cache` / `sa` |
-| `TURBOEDGE_VCCIN_MV` | `vccin` (empty = do not write) |
+| `TURBOEDGE_VCCIN_MV` | `vccin` (`none` or empty = do not write) |
 | `TURBOEDGE_SVID` / `TURBOEDGE_SVIDk` | `svid` / socket k (`all` = follow socket 1) |
 | `TURBOEDGE_UNCORE_MIN` / `_MAX` | `uncore` (`none` = unset) |
 | `TURBOEDGE_RATIO` / `RING` / `BINS` | same name (`none` = unset) |
 | `TURBOEDGE_CPUk` (k = 2..8) | `same` (default) / `off` / `custom` |
-| `TURBOEDGE_CPUk_CORE_MV` / `_CACHE_MV` / `_SA_MV` / `_VCCIN_MV` / `_UNCORE_MIN` / `_UNCORE_MAX` / `_RATIO` / `_RING` / `_BINS` | socket k's own values (setting any one implies `custom`) |
+| `TURBOEDGE_CPUk_CORE_MV` / `_CACHE_MV` / `_SA_MV` / `_VCCIN_MV` / `_UNCORE_MIN` / `_UNCORE_MAX` / `_RATIO` / `_RING` / `_BINS` | socket k's own values (setting any one implies `custom` unless `TURBOEDGE_CPUk` is set explicitly) |
 | `TURBOEDGE_TURBO` / `TURBOEDGE_TURBOk` | `turbo` / socket k (`all` = follow) |
 | `TURBOEDGE_OC_LOCK` / `TURBOEDGE_OC_LOCKk` | `lock` / socket k (`all` = follow) |
 | `TURBOEDGE_BEEP` | `off` / `low` / `med` / `high` |

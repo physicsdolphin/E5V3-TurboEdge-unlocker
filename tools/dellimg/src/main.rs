@@ -960,6 +960,10 @@ mod tests {
         assert_eq!(&ffs[..16], &TURBOEDGE_PEI_GUID);
         assert_eq!(blocks.len(), 1);
         // PEI depex (section type 0x1B): PUSH {PI-spec} OR PUSH {AMI} END
+        assert_eq!(
+            MP_SERVICES_PPI_GUID_AMI,
+            [0x25, 0x4D, 0xF3, 0x01, 0xE2, 0x4D, 0xAD, 0x23, 0x3F, 0xF3, 0x36, 0x35, 0x3F, 0xF3, 0x23, 0xF1]
+        );
         let mut want = vec![0x02u8];
         want.extend_from_slice(&MP_SERVICES_PPI_GUID);
         want.push(0x04);

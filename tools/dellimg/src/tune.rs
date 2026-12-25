@@ -20,7 +20,7 @@ use crate::fw::*;
 
 pub const PARAMS_HELP: &str = "parameters (the words of the Shell application; a knob without a socket
   number goes to socket 1, whose values the unaddressed sockets mirror):
-  core|cache|sa <mV>       core2..core8 <mV>            voltage offsets, -1000..1000 (0 = leave alone)
+  core|cache|sa <mV>       core2..core8 <mV>            voltage offsets, -1000..999 (0 = leave alone)
   ratio <n|none>           ratio2..ratio8 <n|none>      all-core ratio instead of the fused maximum (8..120)
   ring <n|none>            ring2..ring8 <n|none>        ring / cache ratio instead of the fused maximum
   bins <list|none>         bins2..bins8 <list|none>     per-core-count ratios, 1..=18 comma-separated
@@ -163,13 +163,17 @@ impl Tune {
     /// The `TURBOEDGE_*` environment that bakes exactly this configuration.
     fn env(&self) -> Vec<(String, String)> {
         let opt = |v: Option<u16>| v.map(|v| v.to_string()).unwrap_or_else(|| "none".into());
+        // The SVID bit rides on that socket's VCCIN command: a socket without
+        // a VCCIN has an effective SVID bit of 0 regardless of the raw knob.
+        let eff_svid = |k: usize| self.svid[k] && self.cpu[k].vccin_mv.is_some();
+        let svid0 = eff_svid(0);
         let c1 = self.cpu[0];
         let mut e = vec![
             ("TURBOEDGE_CORE_MV".to_string(), c1.core_mv.to_string()),
             ("TURBOEDGE_CACHE_MV".to_string(), c1.cache_mv.to_string()),
             ("TURBOEDGE_SA_MV".to_string(), c1.sa_mv.to_string()),
             ("TURBOEDGE_VCCIN_MV".to_string(), opt(c1.vccin_mv)),
-            ("TURBOEDGE_SVID".to_string(), onoff_str(self.svid[0])),
+            ("TURBOEDGE_SVID".to_string(), onoff_str(svid0)),
             ("TURBOEDGE_UNCORE_MIN".to_string(), c1.uncore.map(|w| w.0.to_string()).unwrap_or_else(|| "none".into())),
             ("TURBOEDGE_UNCORE_MAX".to_string(), c1.uncore.map(|w| w.1.to_string()).unwrap_or_else(|| "none".into())),
             ("TURBOEDGE_RATIO".to_string(), c1.core_ratio.map(|r| r.to_string()).unwrap_or_else(|| "none".into())),
@@ -196,9 +200,17 @@ impl Tune {
                     (cpu_key(k, "_BINS"), bins_env(c.bins)),
                 ]);
             }
-            e.push((svid_key(k), if self.svid_set[k] { onoff_str(self.svid[k]) } else { "all".into() }));
-            e.push((turbo_key(k), if self.turbo_set[k] { onoff_str(self.turbo[k]) } else { "all".into() }));
-            e.push((lock_key(k), if self.lock_set[k] { onoff_str(self.lock[k]) } else { "all".into() }));
+            let off = self.mode[k] == Second::Off;
+            let svid_k = if off {
+                "off".into()
+            } else if eff_svid(k) == svid0 {
+                "all".into()
+            } else {
+                onoff_str(eff_svid(k))
+            };
+            e.push((svid_key(k), svid_k));
+            e.push((turbo_key(k), if off { "off".into() } else if self.turbo_set[k] { onoff_str(self.turbo[k]) } else { "all".into() }));
+            e.push((lock_key(k), if off { "off".into() } else if self.lock_set[k] { onoff_str(self.lock[k]) } else { "all".into() }));
         }
         let beep = match self.beep {
             Some(BeepTone::Low) => "low",
@@ -221,10 +233,12 @@ impl Tune {
         let vccin = |what: &str, v: &str| -> Result<Option<u16>, String> {
             if v == "none" {
                 Ok(None)
-            } else if let Ok(n) = num(what, v) {
-                Ok(Some(n as u16))
             } else {
-                Err(format!("{what}: {v:?} (want mV or none)"))
+                let n = num(what, v).map_err(|_| format!("{what}: {v:?} (want mV or none)"))?;
+                if !(1000..=2500).contains(&n) {
+                    return Err(format!("{what}: {n} mV outside 1000..=2500"));
+                }
+                Ok(Some(n as u16))
             }
         };
         // per-socket bookkeeping: a `*N` knob makes the socket its own unless
@@ -307,7 +321,15 @@ impl Tune {
                         }
                         "ratio" | "ring" => {
                             let word = take(toks, &mut i, name)?;
-                            let r = if word == "none" { None } else { Some(num(name, word)? as u8) };
+                            let r = if word == "none" {
+                                None
+                            } else {
+                                let n = num(name, word)?;
+                                if !(8..=120).contains(&n) {
+                                    return Err(format!("{name}: {n} outside 8..=120"));
+                                }
+                                Some(n as u8)
+                            };
                             if name == "ratio" {
                                 c.core_ratio = r;
                             } else {
@@ -319,8 +341,16 @@ impl Tune {
                             c.uncore = if min == "none" {
                                 None
                             } else {
+                                let min_n = num("uncore min", min)?;
                                 let max = take(toks, &mut i, "uncore max")?;
-                                Some((num("uncore min", min)? as u8, num("uncore max", max)? as u8))
+                                let max_n = num("uncore max", max)?;
+                                if !(8..=63).contains(&min_n) || !(8..=63).contains(&max_n) {
+                                    return Err(format!("uncore: {min_n}..{max_n} outside 8..=63"));
+                                }
+                                if min_n > max_n {
+                                    return Err(format!("uncore: min {min_n} above max {max_n}"));
+                                }
+                                Some((min_n as u8, max_n as u8))
                             };
                         }
                     }
@@ -372,7 +402,14 @@ impl Tune {
             }
             match self.mode[k] {
                 Second::Follow => self.cpu[k] = self.cpu[0],
-                Second::Off => self.cpu[k] = CpuConfig::IDENTITY,
+                Second::Off => {
+                    // "off" means untouched: no tuning, turbo unlock or OC lock.
+                    self.cpu[k] = CpuConfig::IDENTITY;
+                    self.turbo[k] = false;
+                    self.turbo_set[k] = true;
+                    self.lock[k] = false;
+                    self.lock_set[k] = true;
+                }
                 Second::Own => {}
             }
         }
@@ -874,6 +911,75 @@ mod tests {
         // ... while the old two-socket knobs keep working
         let mut t = Tune::from_block(&old);
         assert!(t.apply(&toks("cpu2 off")).is_ok());
+    }
+
+    #[test]
+    fn out_of_range_casts_do_not_wrap() {
+        let base = defaults_v7();
+        let refused = |p: &str| {
+            let mut t = Tune::from_block(&base);
+            t.apply(&toks(p)).and_then(|_| t.block()).is_err()
+        };
+        for p in [
+            "core 1000", "core -1001", "vccin 67336", "vccin2 65536",
+            "ratio 264", "ratio2 264", "ring 264", "ring2 -248",
+            "uncore 268 12", "uncore 12 300", "uncore2 12 268",
+        ] {
+            assert!(refused(p), "{p}");
+        }
+        for p in ["core 999", "core -1000", "vccin 2500", "ratio 120", "ring 8", "uncore 8 63", "svid2 on vccin2 none"] {
+            assert!(!refused(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn cpu_off_clears_turbo_and_lock_and_env_reproduces_it() {
+        let base = defaults_v7();
+        let b = tuned_v7(&base, "cpu2 off");
+        assert!(b.cpu[1].is_identity());
+        assert_eq!(b.flags & flags::turbo(1), 0);
+        assert_eq!(b.flags & flags::lock(1), 0);
+        assert_eq!(b.flags & flags::svid(1), 0);
+        let env = Tune::from_block(&b).env();
+        let get = |k: &str| env.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(get("TURBOEDGE_CPU2"), "off");
+        assert_eq!(get("TURBOEDGE_TURBO2"), "off");
+        assert_eq!(get("TURBOEDGE_OC_LOCK2"), "off");
+        assert_eq!(get("TURBOEDGE_SVID2"), "off");
+        assert_eq!(get("TURBOEDGE_CPU3"), "same");
+        assert_eq!(get("TURBOEDGE_TURBO3"), "all");
+    }
+
+    #[test]
+    fn env_reproduces_masked_svid_when_top_has_no_vccin() {
+        let base = defaults_v7();
+        let b = tuned_v7(&base, "vccin none svid on core2 -30 vccin2 1850");
+        assert_eq!(b.flags & flags::svid(0), 0);
+        assert_ne!(b.flags & flags::svid(1), 0);
+        let env = Tune::from_block(&b).env();
+        let get = |k: &str| env.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(get("TURBOEDGE_VCCIN_MV"), "none");
+        assert_eq!(get("TURBOEDGE_SVID"), "off");
+        assert_eq!(get("TURBOEDGE_CPU2_VCCIN_MV"), "1850");
+        assert_eq!(get("TURBOEDGE_SVID2"), "on");
+    }
+
+    #[test]
+    fn custom_svid_survives_the_bake_environment() {
+        let base = defaults_v7();
+        let b = tuned_v7(&base, "core2 -30 cpu2 custom svid2 off");
+        let env = Tune::from_block(&b).env();
+        let get = |k: &str| env.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(get("TURBOEDGE_CPU2"), "custom");
+        assert_eq!(get("TURBOEDGE_SVID2"), "off");
+        assert_eq!(b.flags & flags::svid(1), 0);
+        let b = tuned_v7(&base, "cpu2 custom vccin2 none svid2 on");
+        assert_eq!(b.flags & flags::svid(1), 0);
+        let env = Tune::from_block(&b).env();
+        let get = |k: &str| env.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone()).unwrap();
+        assert_eq!(get("TURBOEDGE_CPU2_VCCIN_MV"), "none");
+        // the block masks the SVID bit without a VCCIN; the env reproduces that
+        assert_eq!(get("TURBOEDGE_SVID2"), "off");
     }
 
     #[test]

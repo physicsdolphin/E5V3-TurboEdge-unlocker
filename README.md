@@ -60,7 +60,7 @@ v0.2.0 资产已原位重建并重新上传以包含 18 通道 `bins` 修复；�
 | 真机硬件验证 | Dell R730（双 E5-2643 v3，BIOS 2.19.0）；Dell R720（12G） | 两轮驱动验证；逐核心数倍频档位、单路 SVID 屏蔽 + 单路固定 VCCIN、双路独立 uncore 窗口、核心电压偏置全部在 OS 内确认生效；R720 的 NVMe 插入镜像已实机刷写运行 | 不代表其他机型、其他 BIOS 版本已被真机验证 |
 | 13G 固件管线验证 | 13G 产品线 167 个 BIOS 版本 | 静态固件分析、镜像变换、完整性校验、金标准镜像逐字节核对（含 `--nvme 5 --ffs` 完整管线），**167 / 167** 通过 | **不代表 167 台物理机器被实测** |
 | 11G/12G 固件管线验证 | 11G/12G 产品线 200 个 BIOS 包 / 123 个唯一镜像 | NVMe 驱动插入与结构完整性验证，**200 / 200** 通过 | **不代表 Turbo Unlock 在这些机器上可用** |
-| 单元与结构验证 | 39 个 `turboedge-core` 单元测试（含 `turbo-unlock.ini` 解析器与 MP/package 枚举逻辑）、35 个 `dellimg` 单元测试、`TECF` v7 结构测试、PEI 构建 / FFS / 参数管线 | 静态与单元级检查，与真机硬件验证分开记录 | 不代表真机硬件行为或 S3 resume 已实测 |
+| 单元与结构验证 | 43 个 `turboedge-core` 单元测试（含 `turbo-unlock.ini` 解析器与 MP/package 枚举逻辑）、39 个 `dellimg` 单元测试、`TECF` v7 结构测试、PEI 构建 / FFS / 参数管线 | 静态与单元级检查，与真机硬件验证分开记录 | 不代表真机硬件行为或 S3 resume 已实测 |
 
 真机细节：
 
@@ -125,11 +125,11 @@ v0.2.0 资产已原位重建并重新上传以包含 18 通道 `bins` 修复；�
 
 | 组件 | 说明 |
 |---|---|
-| `src/turboedge-core` | `no_std` 协议库：OC mailbox 命令、电压/SVID 编码、MSR 计划、前条件检查、`TECF` 参数块格式、`\turbo-unlock.ini` 解析器、通用 PI MP/package 枚举逻辑——39 个单元测试对齐真机验证过的载荷、INI 语法与 PI 规范语义 |
+| `src/turboedge-core` | `no_std` 协议库：OC mailbox 命令、电压/SVID 编码、MSR 计划、前条件检查、`TECF` 参数块格式、`\turbo-unlock.ini` 解析器、通用 PI MP/package 枚举逻辑——43 个单元测试对齐真机验证过的载荷、INI 语法与 PI 规范语义 |
 | `src/turboedge-dxe` | UEFI boot-service 驱动，BIOS 注入用的 FFS 载荷。最多 8 路独立参数、**设计上不碰 ConOut**、DEPEX 仅依赖 MP Services |
 | `src/turboedge-pei` | UEFI PEI 模块（**IA32** PEIM，面向 32 位 PEI core 的非 Dell 主板，可选）：每次启动（含 S3 resume）重新应用参数，补上 DXE 驱动在睡眠唤醒后不被 dispatch 的缺口（[v3x4 #9](https://github.com/freecableguy/v3x4/issues/9) 的解法；ser8989 `S3TurboHack` 的净室重写，逆向见 [docs/ser8989-re.md](docs/ser8989-re.md) §10）；非 Dell X99 同样可使用 `turboedge-dxe` |
 | `src/turboedge-efi` | UEFI Shell 应用：从 U 盘做运行时调参、逐路诊断、同卷根目录 `\turbo-unlock.ini` 全量执行与 `LoadImage/StartImage` OS chainload |
-| `tools/dellimg` | 跨平台 Rust 镜像管线，单一二进制：读官方升级包、提取镜像、插入 `NvmExpressDxe` / 驱动 FFS、擦除 306F2/F3/F4 微码并修复 FIT、`bake`（含 `--pei`）/`tune`/`pack`/`pack-pei`/`params`/`info`/`verify`、`servicetag`——35 个单元测试 |
+| `tools/dellimg` | 跨平台 Rust 镜像管线，单一二进制：读官方升级包、提取镜像、插入 `NvmExpressDxe` / 驱动 FFS、擦除 306F2/F3/F4 微码并修复 FIT、`bake`（含 `--pei`）/`tune`/`pack`/`pack-pei`/`params`/`info`/`verify`、`servicetag`——39 个单元测试 |
 | `tools/nvmexpressdxe` | 供 `dellimg --nvme` 选择的 `NvmExpressDxe` 驱动变体（[出处说明](tools/nvmexpressdxe/README.md)） |
 
 构建与测试别名（`cargo xt`、`cargo test --manifest-path tools/dellimg/Cargo.toml`、`cargo uefi`、`cargo pei`、`cargo build --release --manifest-path tools/dellimg/Cargo.toml`）、Release 资产下载与校验、完整构建步骤、默认产物 SHA-256 表、参数示例与 `TURBOEDGE_*` 环境变量均在 [docs/getting-started.md](docs/getting-started.md) 第 7 章与 [docs/dellimg.md](docs/dellimg.md) 中说明。

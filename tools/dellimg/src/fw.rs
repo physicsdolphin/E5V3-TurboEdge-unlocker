@@ -53,7 +53,7 @@ pub const MP_SERVICES_PPI_GUID: [u8; 16] = hex16("0A1616EEBEE8A647820AC6900DB025
 /// NOT an MP-services PPI — on the flashed R730 image it installs a
 /// 23-function get/set-style config/access interface; it serves purely as
 /// the second dispatch anchor of the OR depex.
-pub const MP_SERVICES_PPI_GUID_AMI: [u8; 16] = hex16("014DF325E24DAD233FF336353FF323F1");
+pub const MP_SERVICES_PPI_GUID_AMI: [u8; 16] = hex16("254DF301E24DAD233FF336353FF323F1");
 
 // FFS file types
 pub const FFS_TYPE_DRIVER: u8 = 0x07;

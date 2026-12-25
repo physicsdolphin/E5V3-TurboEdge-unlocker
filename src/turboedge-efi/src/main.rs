@@ -9,7 +9,8 @@
 //!
 //!   turboedge                     with \turbo-unlock.ini on the same volume:
 //!                                 apply the file, then chainload the OS;
-//!                                 without the file: diagnostics dump
+//!                                 without the file: chainload with no
+//!                                 settings (use `info` for diagnostics)
 //!   turboedge info                diagnostics dump for every socket
 //!   turboedge apply <params...>   program sockets, e.g.
 //!       turboedge apply core -30 vccin 1800 svid on uncore 12 33 turbo on lock on
@@ -67,7 +68,7 @@ pub struct SystemTable {
     _firmware_revision: u32,
     _pad: u32,
     _console_in_handle: Handle,
-    _con_in: *mut c_void,
+    con_in: *mut c_void,
     _console_out_handle: Handle,
     con_out: *mut c_void, // +0x40 — used here (Shell console exists)
     _standard_error_handle: Handle,
@@ -80,6 +81,7 @@ const BS_FREE_POOL: usize = 0x48;
 const BS_HANDLE_PROTOCOL: usize = 0x98;
 const BS_LOAD_IMAGE: usize = 0xC8;
 const BS_START_IMAGE: usize = 0xD0;
+const BS_STALL: usize = 0xF8;
 const BS_LOCATE_HANDLE_BUFFER: usize = 0x138;
 const BS_LOCATE_PROTOCOL: usize = 0x140;
 const RT_GET_VARIABLE: usize = 0x48;
@@ -141,6 +143,9 @@ type LoadImageFn =
 type StartImageFn = unsafe extern "efiapi" fn(Handle, *mut usize, *mut *mut u16) -> Status;
 type GetVariableFn =
     unsafe extern "efiapi" fn(*const u16, *const u8, *mut u32, *mut usize, *mut c_void) -> Status;
+type ReadKeyStrokeFn = unsafe extern "efiapi" fn(*mut c_void, *mut u32) -> Status;
+type StallFn = unsafe extern "efiapi" fn(usize) -> Status;
+const CONIN_READ_KEY_STROKE: usize = 0x08;
 
 unsafe fn vfn(ptr: *mut c_void, offset: usize) -> *mut c_void {
     unsafe { *(ptr as *mut u8).add(offset).cast::<*mut c_void>() }
@@ -161,20 +166,29 @@ impl Out {
         Out { con_out: unsafe { (*st).con_out }, buf: [0; 128], len: 0 }
     }
 
-    fn push(&mut self, c: u8) {
+    fn push_u16(&mut self, u: u16) {
         if self.len == self.buf.len() - 1 {
             self.flush();
         }
-        self.buf[self.len] = c as u16;
+        self.buf[self.len] = u;
         self.len += 1;
     }
 
+    fn push(&mut self, c: u8) {
+        self.push_u16(c as u16);
+    }
+
     fn str(&mut self, s: &str) {
-        for &b in s.as_bytes() {
-            if b == b'\n' {
-                self.push(b'\r');
+        for ch in s.chars() {
+            if ch == '\n' {
+                self.push_u16(b'\r' as u16);
+                self.push_u16(b'\n' as u16);
+            } else {
+                let mut tmp = [0u16; 2];
+                for u in ch.encode_utf16(&mut tmp) {
+                    self.push_u16(*u);
+                }
             }
-            self.push(b);
         }
     }
 
@@ -288,25 +302,36 @@ fn utf16_from_ascii(s: &str, out: &mut [u16]) -> Option<usize> {
     Some(b.len())
 }
 
-fn utf16_path_to_ascii(payload: &[u8], out: &mut [u8; 256]) -> Option<usize> {
+const CHAIN_PATH_BUF: usize = 256;
+
+/// Decode a UTF-16LE FilePath node payload into a NUL-terminated UTF-16
+/// buffer. Returns the length excluding the terminator. Empty or unrooted
+/// paths are rejected (the caller treats a non-empty invalid decode as the
+/// nv-uefi-unlocker "bulk volume" scope where applicable).
+fn decode_option_path(payload: &[u8], out: &mut [u16; CHAIN_PATH_BUF]) -> Option<usize> {
     let mut n = 0usize;
     let mut i = 0usize;
     while i + 1 < payload.len() {
         let c = u16::from_le_bytes([payload[i], payload[i + 1]]);
+        i += 2;
         if c == 0 {
             break;
         }
-        if c < 0x20 || c >= 0x7F || n >= ini::MAX_CHAIN_TARGET {
+        if n >= ini::MAX_CHAIN_TARGET {
             return None;
         }
-        out[n] = c as u8;
+        out[n] = c;
         n += 1;
-        i += 2;
     }
-    if n == 0 || out[0] != b'\\' {
+    if n == 0 || out[0] != b'\\' as u16 {
         return None;
     }
+    out[n] = 0;
     Some(n)
+}
+
+fn path_payload_has_leading_slash(payload: &[u8]) -> bool {
+    payload.len() >= 2 && u16::from_le_bytes([payload[0], payload[1]]) == b'\\' as u16
 }
 
 unsafe fn loaded_image_ptr(image: Handle, st: *mut SystemTable) -> Option<*mut u8> {
@@ -367,15 +392,15 @@ unsafe fn file_close(f: *mut c_void) {
     let _ = unsafe { close(f) };
 }
 
-unsafe fn volume_file_exists(handle: Handle, st: *mut SystemTable, path: &str) -> bool {
-    let mut pbuf = [0u16; 128];
-    if utf16_from_ascii(path, &mut pbuf).is_none() {
-        return false;
-    }
+unsafe fn volume_file_exists_wide(
+    handle: Handle,
+    st: *mut SystemTable,
+    path: &[u16; CHAIN_PATH_BUF],
+) -> bool {
     let Some(root) = (unsafe { open_volume_root(handle, st) }) else {
         return false;
     };
-    let found = match unsafe { file_open(root, pbuf.as_ptr()) } {
+    let found = match unsafe { file_open(root, path.as_ptr()) } {
         Ok(f) => {
             unsafe { file_close(f) };
             true
@@ -384,6 +409,14 @@ unsafe fn volume_file_exists(handle: Handle, st: *mut SystemTable, path: &str) -
     };
     unsafe { file_close(root) };
     found
+}
+
+unsafe fn volume_file_exists(handle: Handle, st: *mut SystemTable, path: &str) -> bool {
+    let mut pbuf = [0u16; CHAIN_PATH_BUF];
+    if utf16_from_ascii(path, &mut pbuf).is_none() {
+        return false;
+    }
+    unsafe { volume_file_exists_wide(handle, st, &pbuf) }
 }
 
 unsafe fn volume_dp(handle: Handle, st: *mut SystemTable) -> Option<*const u8> {
@@ -425,7 +458,7 @@ unsafe fn dp_slice<'a>(handle: Handle, st: *mut SystemTable) -> Option<&'a [u8]>
 }
 
 /// `base` (with END_ENTIRE) + FilePath(path) + END_ENTIRE into `out`.
-fn build_full_dp(base: &[u8], path: &str, out: &mut [u8]) -> Option<usize> {
+fn build_full_dp_wide(base: &[u8], path: &[u16], out: &mut [u8]) -> Option<usize> {
     if base.len() < 4 {
         return None;
     }
@@ -443,9 +476,8 @@ fn build_full_dp(base: &[u8], path: &str, out: &mut [u8]) -> Option<usize> {
     out[o + 1] = DP_SUBTYPE_FILE;
     out[o + 2..o + 4].copy_from_slice(&(node_len as u16).to_le_bytes());
     o += 4;
-    for b in path.bytes() {
-        out[o] = b;
-        out[o + 1] = 0;
+    for &u in path {
+        out[o..o + 2].copy_from_slice(&u.to_le_bytes());
         o += 2;
     }
     out[o] = 0;
@@ -493,12 +525,13 @@ unsafe fn is_own_volume(image: Handle, st: *mut SystemTable, handle: Handle) -> 
     let Some(vdp) = (unsafe { dp_slice(handle, st) }) else {
         return false;
     };
-    if vdp.len() < 4 || vdp.len() - 4 != prefix_len {
+    let vol = strip_end_node(vdp);
+    if vol.len() != prefix_len {
         return false;
     }
     let mut i = 0usize;
     while i < prefix_len {
-        if unsafe { *fp.add(i) } != vdp[i] {
+        if unsafe { *fp.add(i) } != vol[i] {
             return false;
         }
         i += 1;
@@ -506,22 +539,24 @@ unsafe fn is_own_volume(image: Handle, st: *mut SystemTable, handle: Handle) -> 
     true
 }
 
-/// LoadImage/StartImage the loader at `path` on `vol`. Returns true when
-/// LoadImage + StartImage both returned success (control may also have
-/// passed to an OS loader that never returned).
-unsafe fn start_loader(
+/// LoadImage/StartImage the loader at `path` on `vol`. Once a target has been
+/// selected the nv-uefi-unlocker flow does not fall back to another candidate
+/// even if LoadImage fails. Returns true when LoadImage succeeded (control may
+/// have passed to an OS loader that never returned).
+unsafe fn start_loader_wide(
     out: &mut Out,
     st: *mut SystemTable,
     image: Handle,
     vol: Handle,
-    path: &str,
+    path: &[u16; CHAIN_PATH_BUF],
+    plen: usize,
 ) -> bool {
     let Some(base) = (unsafe { dp_slice(vol, st) }) else {
         out.str("CHAIN: volume has no device path\n");
         return false;
     };
-    let mut full = [0u8; 1024];
-    if build_full_dp(base, path, &mut full).is_none() {
+    let mut full = [0u8; 4096];
+    if build_full_dp_wide(base, &path[..plen], &mut full).is_none() {
         out.str("CHAIN: device-path splice failed\n");
         return false;
     }
@@ -547,13 +582,23 @@ unsafe fn start_loader(
     let mut exit_data: *mut u16 = core::ptr::null_mut();
     out.flush();
     let r = unsafe { start(child, &mut exit_size, &mut exit_data) };
-    if r == EFI_SUCCESS {
-        out.str("CHAIN: loader returned success\n");
-        true
-    } else {
-        let _ = write!(out, "CHAIN: StartImage failed (status 0x{:X})\n", r);
-        false
-    }
+    let _ = write!(out, "CHAIN: loader returned (status 0x{:X})\n", r);
+    true
+}
+
+unsafe fn start_loader(
+    out: &mut Out,
+    st: *mut SystemTable,
+    image: Handle,
+    vol: Handle,
+    path: &str,
+) -> bool {
+    let mut pbuf = [0u16; CHAIN_PATH_BUF];
+    let Some(plen) = utf16_from_ascii(path, &mut pbuf) else {
+        out.str("CHAIN: path is not ASCII\n");
+        return false;
+    };
+    unsafe { start_loader_wide(out, st, image, vol, &pbuf, plen) }
 }
 
 unsafe fn enumerate_volumes(st: *mut SystemTable) -> ([Handle; MAX_VOLUMES], usize) {
@@ -594,31 +639,190 @@ unsafe fn volume_matches_disk(handle: Handle, st: *mut SystemTable, sel: &ChainT
     ini::hd_node_matches(dp, sel)
 }
 
-fn hd_identity_matches(vol_dp: &[u8], opt_hd: &[u8]) -> bool {
+fn strip_end_node(bytes: &[u8]) -> &[u8] {
+    let mut off = 0usize;
+    while off + 4 <= bytes.len() {
+        let len = u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]) as usize;
+        if len < 4 || off + len > bytes.len() {
+            return &bytes[..off];
+        }
+        if bytes[off] == DP_TYPE_END {
+            return &bytes[..off];
+        }
+        off += len;
+    }
+    &bytes[..off]
+}
+
+/// HD-node identity match, EDK2 `BmMatchPartitionDevicePathNode` semantics:
+/// walk the volume's nodes for an HD node, compare the four identity fields
+/// and require the volume's remaining node bytes to start with the option's
+/// trailing nodes (`tail`, normally empty).
+fn hd_identity_matches(vol_dp: &[u8], opt_hd: &[u8], opt_tail: &[u8]) -> bool {
     if opt_hd.len() < 42 {
         return false;
     }
+    let vol = strip_end_node(vol_dp);
     let mut off = 0usize;
-    while off + 4 <= vol_dp.len() {
-        let len = u16::from_le_bytes([vol_dp[off + 2], vol_dp[off + 3]]) as usize;
-        if len < 4 || off + len > vol_dp.len() {
-            break;
+    while off + 4 <= vol.len() {
+        let len = u16::from_le_bytes([vol[off + 2], vol[off + 3]]) as usize;
+        if len < 4 || off + len > vol.len() {
+            return false;
         }
-        let ty = vol_dp[off];
-        let sub = vol_dp[off + 1];
-        if ty == DP_TYPE_END {
-            break;
-        }
-        if ty == DP_TYPE_MEDIA && sub == DP_SUBTYPE_HD && len >= 42 {
-            if &vol_dp[off + 4..off + 8] == &opt_hd[4..8]
-                && &vol_dp[off + 24..off + 40] == &opt_hd[24..40]
-                && vol_dp[off + 40] == opt_hd[40]
-                && vol_dp[off + 41] == opt_hd[41]
+        if vol[off] == DP_TYPE_MEDIA && vol[off + 1] == DP_SUBTYPE_HD && len >= 42 {
+            let node = &vol[off..off + len];
+            if node[4..8] == opt_hd[4..8]
+                && node[24..40] == opt_hd[24..40]
+                && node[40] == opt_hd[40]
+                && node[41] == opt_hd[41]
+                && vol[off + len..].starts_with(opt_tail)
             {
                 return true;
             }
         }
         off += len;
+    }
+    false
+}
+
+/// The device scope of a boot option's FilePathList (issue #128 shape, ported
+/// from nv-uefi-unlocker):
+/// - `Volume`: full device-path prefix (head-aligned); an empty path is the
+///   bulk form (firmware chose the volume, scan its candidates);
+/// - `ShortFormHd`: starts at an HD node (`bcfg boot addp`), matched by
+///   partition identity, with optional trailing nodes;
+/// - `ShortFormFile`: a bare FilePath node, searched on every volume with the
+///   own volume only as the last resort.
+enum OptionScope<'a> {
+    Volume { prefix: &'a [u8], path: &'a [u8] },
+    ShortFormHd { hd: &'a [u8], tail: &'a [u8], path: &'a [u8] },
+    ShortFormFile { path: &'a [u8] },
+}
+
+fn parse_option_device_scope(data: &[u8]) -> Option<OptionScope<'_>> {
+    if data.len() < 6 {
+        return None;
+    }
+    // EFI_LOAD_OPTION: Attributes[4], FilePathListLength[2], Description
+    // (NUL-terminated UTF-16), then the device-path list.
+    let mut i = 6usize;
+    while i + 1 < data.len() {
+        let c = u16::from_le_bytes([data[i], data[i + 1]]);
+        i += 2;
+        if c == 0 {
+            break;
+        }
+    }
+    let list = i;
+    let mut nodes = 0usize;
+    let mut off = list;
+    let mut first_end = 0usize;
+    let mut first_is_file = false;
+    let mut file: Option<(usize, usize)> = None;
+    while off + 4 <= data.len() {
+        let ty = data[off];
+        let len = u16::from_le_bytes([data[off + 2], data[off + 3]]) as usize;
+        if len < 4 || off + len > data.len() {
+            return None;
+        }
+        if ty == DP_TYPE_END {
+            break;
+        }
+        let end = off + len;
+        if nodes == 0 {
+            first_end = end;
+            if ty == DP_TYPE_MEDIA && data[off + 1] == DP_SUBTYPE_FILE {
+                first_is_file = true;
+            }
+        }
+        if file.is_none() && ty == DP_TYPE_MEDIA && data[off + 1] == DP_SUBTYPE_FILE {
+            file = Some((off, end));
+        }
+        nodes += 1;
+        off = end;
+    }
+    if nodes == 0 {
+        return None;
+    }
+    if first_is_file {
+        let (s, e) = file.unwrap();
+        let path = &data[s + 4..e];
+        if !path_payload_has_leading_slash(path) {
+            return None;
+        }
+        return Some(OptionScope::ShortFormFile { path });
+    }
+    let (device_end, path) = match file {
+        Some((s, e)) => {
+            let p = &data[s + 4..e];
+            if !path_payload_has_leading_slash(p) {
+                return None;
+            }
+            (s, p)
+        }
+        None => (off, &data[0..0]),
+    };
+    if device_end <= list {
+        return None;
+    }
+    if data[list] == DP_TYPE_MEDIA && data[list + 1] == DP_SUBTYPE_HD {
+        Some(OptionScope::ShortFormHd {
+            hd: &data[list..first_end],
+            tail: &data[first_end..device_end],
+            path,
+        })
+    } else {
+        Some(OptionScope::Volume { prefix: &data[list..device_end], path })
+    }
+}
+
+/// Does this SFS volume's node sequence match the option's volume prefix?
+/// Live volume paths can be shorter than the stored option prefix, so the
+/// live path must be a node-aligned prefix of it.
+unsafe fn sfs_handle_matches_prefix(handle: Handle, st: *mut SystemTable, prefix: &[u8]) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let Some(dp) = (unsafe { dp_slice(handle, st) }) else {
+        return false;
+    };
+    let vol = strip_end_node(dp);
+    !vol.is_empty() && vol.len() <= prefix.len() && vol == &prefix[..vol.len()]
+}
+
+/// First built-in candidate (or the generic removable default) present on one
+/// volume; used for a firmware boot option that names only the volume.
+unsafe fn first_candidate_on_volume(handle: Handle, st: *mut SystemTable) -> Option<&'static str> {
+    for &path in CANDIDATES.iter() {
+        if unsafe { volume_file_exists(handle, st, path) } {
+            return Some(path);
+        }
+    }
+    if unsafe { volume_file_exists(handle, st, GENERIC_LAST) } {
+        Some(GENERIC_LAST)
+    } else {
+        None
+    }
+}
+
+/// Poll the console input every 50 ms for up to `seconds`; returns true if
+/// any key was pressed (the generic fallback abort window).
+unsafe fn wait_any_key_or_timeout(st: *mut SystemTable, seconds: u64) -> bool {
+    let con_in = unsafe { (*st).con_in };
+    let bs = unsafe { (*st).boot_services };
+    let stall: StallFn = unsafe { core::mem::transmute(vfn(bs, BS_STALL)) };
+    let mut ticks = seconds.saturating_mul(20);
+    while ticks > 0 {
+        if !con_in.is_null() {
+            let read: ReadKeyStrokeFn =
+                unsafe { core::mem::transmute(vfn(con_in, CONIN_READ_KEY_STROKE)) };
+            let mut key: u32 = 0;
+            if unsafe { read(con_in, &mut key) } == EFI_SUCCESS {
+                return true;
+            }
+        }
+        unsafe { stall(50_000) };
+        ticks -= 1;
     }
     false
 }
@@ -664,9 +868,235 @@ unsafe fn runtime_get_variable(
     }
 }
 
+/// Resolve a Boot#### option whose FilePathList is a full volume prefix
+/// (optionally with a FilePath node; no node = bulk candidate scan).
+unsafe fn resolve_volume_scope(
+    out: &mut Out,
+    st: *mut SystemTable,
+    image: Handle,
+    volumes: &[Handle],
+    filter: &[bool],
+    use_filter: bool,
+    num: u16,
+    prefix: &[u8],
+    path: &[u8],
+) -> Option<bool> {
+    let mut pbuf = [0u16; CHAIN_PATH_BUF];
+    let plen = if path.is_empty() {
+        None
+    } else {
+        decode_option_path(path, &mut pbuf)
+    };
+    let mut matched_volume = false;
+    for (vi, &vol) in volumes.iter().enumerate() {
+        if use_filter && !filter.get(vi).copied().unwrap_or(true) {
+            continue;
+        }
+        if !unsafe { sfs_handle_matches_prefix(vol, st, prefix) } {
+            continue;
+        }
+        matched_volume = true;
+        if unsafe { is_own_volume(image, st, vol) } {
+            let _ = write!(
+                out,
+                "CHAIN-BOOT: Boot{:04X} resolves to our volume - skipped\n",
+                num
+            );
+            break;
+        }
+        match plen {
+            Some(n) => {
+                if unsafe { volume_file_exists_wide(vol, st, &pbuf) } {
+                    let _ = write!(
+                        out,
+                        "CHAIN-BOOT: Boot{:04X} -> firmware volume {}\n",
+                        num, vi
+                    );
+                    out.flush();
+                    return Some(unsafe { start_loader_wide(out, st, image, vol, &pbuf, n) });
+                }
+                let _ = write!(
+                    out,
+                    "CHAIN-BOOT: Boot{:04X} file not found on volume {} - skipped\n",
+                    num, vi
+                );
+                break;
+            }
+            None => {
+                if let Some(cand) = unsafe { first_candidate_on_volume(vol, st) } {
+                    let _ = write!(
+                        out,
+                        "CHAIN-BOOT: Boot{:04X} bulk volume {} -> {}\n",
+                        num, vi, cand
+                    );
+                    out.flush();
+                    return Some(unsafe { start_loader(out, st, image, vol, cand) });
+                }
+                break;
+            }
+        }
+    }
+    if !matched_volume {
+        let _ = write!(
+            out,
+            "CHAIN-BOOT: Boot{:04X} volume scope matched no SimpleFileSystem volume\n",
+            num
+        );
+    }
+    None
+}
+
+/// Resolve a UEFI short-form HD option (`bcfg boot addp` shape): match by
+/// partition identity + trailing nodes, never by node alignment.
+unsafe fn resolve_hd_scope(
+    out: &mut Out,
+    st: *mut SystemTable,
+    image: Handle,
+    volumes: &[Handle],
+    filter: &[bool],
+    use_filter: bool,
+    num: u16,
+    hd: &[u8],
+    tail: &[u8],
+    path: &[u8],
+) -> Option<bool> {
+    let mut pbuf = [0u16; CHAIN_PATH_BUF];
+    let plen = if path.is_empty() {
+        None
+    } else {
+        decode_option_path(path, &mut pbuf)
+    };
+    let mut matched_volume = false;
+    for (vi, &vol) in volumes.iter().enumerate() {
+        if use_filter && !filter.get(vi).copied().unwrap_or(true) {
+            continue;
+        }
+        let Some(vdp) = (unsafe { dp_slice(vol, st) }) else {
+            continue;
+        };
+        if !hd_identity_matches(vdp, hd, tail) {
+            continue;
+        }
+        matched_volume = true;
+        if unsafe { is_own_volume(image, st, vol) } {
+            let _ = write!(
+                out,
+                "CHAIN-BOOT: Boot{:04X} short-form HD resolves to our volume - skipped\n",
+                num
+            );
+            break;
+        }
+        match plen {
+            Some(n) => {
+                if unsafe { volume_file_exists_wide(vol, st, &pbuf) } {
+                    let _ = write!(
+                        out,
+                        "CHAIN-BOOT: Boot{:04X} short-form HD -> volume {}\n",
+                        num, vi
+                    );
+                    out.flush();
+                    return Some(unsafe { start_loader_wide(out, st, image, vol, &pbuf, n) });
+                }
+                let _ = write!(
+                    out,
+                    "CHAIN-BOOT: Boot{:04X} short-form HD file not found on volume {} - skipped\n",
+                    num, vi
+                );
+                break;
+            }
+            None => {
+                if let Some(cand) = unsafe { first_candidate_on_volume(vol, st) } {
+                    let _ = write!(
+                        out,
+                        "CHAIN-BOOT: Boot{:04X} short-form HD bulk volume {} -> {}\n",
+                        num, vi, cand
+                    );
+                    out.flush();
+                    return Some(unsafe { start_loader(out, st, image, vol, cand) });
+                }
+                break;
+            }
+        }
+    }
+    if !matched_volume {
+        let _ = write!(
+            out,
+            "CHAIN-BOOT: Boot{:04X} short-form HD matched no SimpleFileSystem volume\n",
+            num
+        );
+    }
+    None
+}
+
+/// Resolve a bare FilePath short-form option: firmware searches every volume;
+/// our own volume is kept only as the last resort so it cannot beat a real
+/// target (nv-uefi-unlocker BmExpandFileDevicePath order).
+unsafe fn resolve_file_scope(
+    out: &mut Out,
+    st: *mut SystemTable,
+    image: Handle,
+    volumes: &[Handle],
+    filter: &[bool],
+    use_filter: bool,
+    num: u16,
+    path: &[u8],
+) -> Option<bool> {
+    let mut pbuf = [0u16; CHAIN_PATH_BUF];
+    let Some(plen) = decode_option_path(path, &mut pbuf) else {
+        let _ = write!(
+            out,
+            "CHAIN-BOOT: Boot{:04X} short-form FILE path invalid - skipped\n",
+            num
+        );
+        return None;
+    };
+    let mut own_idx: Option<usize> = None;
+    let mut chosen: Option<usize> = None;
+    for (vi, &vol) in volumes.iter().enumerate() {
+        if use_filter && !filter.get(vi).copied().unwrap_or(true) {
+            continue;
+        }
+        if unsafe { volume_file_exists_wide(vol, st, &pbuf) } {
+            if unsafe { is_own_volume(image, st, vol) } {
+                own_idx = Some(vi);
+                continue;
+            }
+            chosen = Some(vi);
+            break;
+        }
+    }
+    if let Some(vi) = chosen {
+        let _ = write!(
+            out,
+            "CHAIN-BOOT: Boot{:04X} short-form FILE found on volume {}\n",
+            num, vi
+        );
+        out.flush();
+        return Some(unsafe { start_loader_wide(out, st, image, volumes[vi], &pbuf, plen) });
+    }
+    if let Some(vi) = own_idx {
+        let _ = write!(
+            out,
+            "CHAIN-BOOT: Boot{:04X} short-form FILE only on our volume {} (last resort)\n",
+            num, vi
+        );
+        out.flush();
+        return Some(unsafe { start_loader_wide(out, st, image, volumes[vi], &pbuf, plen) });
+    }
+    let _ = write!(
+        out,
+        "CHAIN-BOOT: Boot{:04X} short-form FILE opens on no volume - skipped\n",
+        num
+    );
+    None
+}
+
 /// Follow the firmware's BootOrder to its first resolvable OS loader on a
-/// volume, skipping BootCurrent and our own volume (same precedence as
-/// nv-uefi-unlocker's firmware-resolve pass).
+/// volume (nv-uefi-unlocker firmware-resolve pass): skip BootCurrent, match
+/// OptionScope shapes (volume prefix, short-form HD identity, short-form
+/// FILE search), skip our own volume, and scan candidates on a bulk volume.
+/// Returns None when no option resolves; Some(load_result) once a target was
+/// selected (the caller does not fall back after selection).
 unsafe fn try_firmware_chainload(
     out: &mut Out,
     st: *mut SystemTable,
@@ -674,15 +1104,15 @@ unsafe fn try_firmware_chainload(
     volumes: &[Handle],
     filter: &[bool],
     use_filter: bool,
-) -> bool {
+) -> Option<bool> {
     let mut order_name = [0u16; 12];
     if utf16_from_ascii("BootOrder", &mut order_name).is_none() {
-        return false;
+        return None;
     }
     let order_buf = unsafe { &mut *core::ptr::addr_of_mut!(BOOT_ORDER_BUF) };
     let Some(order_len) = (unsafe { runtime_get_variable(st, order_name.as_ptr(), order_buf) })
     else {
-        return false;
+        return None;
     };
     let mut current_num: Option<u16> = None;
     let mut cur_name = [0u16; 12];
@@ -705,93 +1135,40 @@ unsafe fn try_firmware_chainload(
         boot_var_name(num, &mut bname);
         let opt_buf = unsafe { &mut *core::ptr::addr_of_mut!(BOOT_OPT_BUF) };
         let Some(opt_len) = (unsafe { runtime_get_variable(st, bname.as_ptr(), opt_buf) }) else {
+            let _ = write!(out, "CHAIN-BOOT: Boot{:04X} unreadable - skipped\n", num);
             continue;
         };
-        if opt_len < 6 {
-            continue;
-        }
-        let fplen = u16::from_le_bytes([opt_buf[4], opt_buf[5]]) as usize;
-        let mut p = 6usize;
-        let mut dp_start = None;
-        while p + 1 < opt_len {
-            let c = u16::from_le_bytes([opt_buf[p], opt_buf[p + 1]]);
-            p += 2;
-            if c == 0 {
-                dp_start = Some(p);
-                break;
-            }
-        }
-        let Some(dp_start) = dp_start else {
+        let Some(scope) = parse_option_device_scope(&opt_buf[..opt_len]) else {
+            let _ = write!(
+                out,
+                "CHAIN-BOOT: Boot{:04X} carries no parsable device path - skipped\n",
+                num
+            );
             continue;
         };
-        if fplen < 4 || dp_start + fplen > opt_len {
-            continue;
-        }
-        let dp = &opt_buf[dp_start..dp_start + fplen];
-        let mut file_range: Option<(usize, usize)> = None;
-        let mut hd_range: Option<(usize, usize)> = None;
-        let mut noff = 0usize;
-        while noff + 4 <= dp.len() {
-            let len = u16::from_le_bytes([dp[noff + 2], dp[noff + 3]]) as usize;
-            if len < 4 || noff + len > dp.len() {
-                break;
-            }
-            let ty = dp[noff];
-            let sub = dp[noff + 1];
-            if ty == DP_TYPE_END {
-                break;
-            }
-            if ty == DP_TYPE_MEDIA && sub == DP_SUBTYPE_FILE && file_range.is_none() {
-                file_range = Some((noff, noff + len));
-            }
-            if ty == DP_TYPE_MEDIA && sub == DP_SUBTYPE_HD && hd_range.is_none() {
-                hd_range = Some((noff, noff + len));
-            }
-            noff += len;
-        }
-        let Some((fs, fe)) = file_range else {
-            continue;
+        let result = match scope {
+            OptionScope::Volume { prefix, path } => unsafe {
+                resolve_volume_scope(out, st, image, volumes, filter, use_filter, num, prefix, path)
+            },
+            OptionScope::ShortFormHd { hd, tail, path } => unsafe {
+                resolve_hd_scope(out, st, image, volumes, filter, use_filter, num, hd, tail, path)
+            },
+            OptionScope::ShortFormFile { path } => unsafe {
+                resolve_file_scope(out, st, image, volumes, filter, use_filter, num, path)
+            },
         };
-        if fe < fs + 4 {
-            continue;
-        }
-        let mut pbuf = [0u8; 256];
-        let Some(plen) = utf16_path_to_ascii(&dp[fs + 4..fe], &mut pbuf) else {
-            continue;
-        };
-        let Ok(path) = core::str::from_utf8(&pbuf[..plen]) else {
-            continue;
-        };
-        for (i, &vol) in volumes.iter().enumerate() {
-            if use_filter && !filter.get(i).copied().unwrap_or(true) {
-                continue;
-            }
-            if unsafe { is_own_volume(image, st, vol) } {
-                continue;
-            }
-            if let Some((hs, he)) = hd_range {
-                let Some(vdp) = (unsafe { dp_slice(vol, st) }) else {
-                    continue;
-                };
-                if !hd_identity_matches(vdp, &dp[hs..he]) {
-                    continue;
-                }
-            }
-            if unsafe { volume_file_exists(vol, st, path) } {
-                let _ = write!(out, "CHAIN-BOOT: Boot{:04X} -> {} (volume {})\n", num, path, i);
-                out.flush();
-                if unsafe { start_loader(out, st, image, vol, path) } {
-                    return true;
-                }
-            }
+        if result.is_some() {
+            return result;
         }
     }
-    false
+    None
 }
 
 /// Chainload the OS with the nv-uefi-unlocker precedence: pinned
-/// `chain_target` -> firmware BootOrder -> built-in candidate scan ->
-/// generic \EFI\BOOT\BOOTX64.EFI on another volume.
+/// `chain_target` -> firmware BootOrder (OptionScope aware) -> built-in
+/// candidate scan -> generic `\EFI\BOOT\BOOTX64.EFI` on another volume
+/// after a 5-second key abort window. Once a target is selected, a failed
+/// LoadImage does not fall back to later candidates.
 fn cmd_chainload(
     out: &mut Out,
     st: *mut SystemTable,
@@ -802,7 +1179,7 @@ fn cmd_chainload(
     out.flush();
     let (vols_arr, n) = unsafe { enumerate_volumes(st) };
     if n == 0 {
-        out.str("CHAIN: no SimpleFileSystem volumes — cannot chainload\n");
+        out.str("CHAIN: no SimpleFileSystem volumes - cannot chainload\n");
         return false;
     }
     let volumes = &vols_arr[..n];
@@ -817,7 +1194,7 @@ fn cmd_chainload(
         if any {
             use_filter = true;
         } else {
-            out.str("CHAIN: chain_target_disk matched no volume — full scan\n");
+            out.str("CHAIN: chain_target_disk matched no volume - full scan\n");
         }
     }
 
@@ -831,28 +1208,28 @@ fn cmd_chainload(
             }
             if unsafe { volume_file_exists(volumes[i], st, path) } {
                 let _ = write!(out, "CHAIN: pinned loader found on volume {}\n", i);
-                if unsafe { start_loader(out, st, image, volumes[i], path) } {
-                    return true;
-                }
+                out.flush();
+                return unsafe { start_loader(out, st, image, volumes[i], path) };
             }
         }
-        out.str("CHAIN: pinned target not found or failed — falling back\n");
+        out.str("CHAIN: pinned target not found on any volume - falling back\n");
     }
 
-    if unsafe { try_firmware_chainload(out, st, image, volumes, &filter, use_filter) } {
-        return true;
+    if let Some(ok) = unsafe {
+        try_firmware_chainload(out, st, image, volumes, &filter, use_filter)
+    } {
+        return ok;
     }
 
-    for path in CANDIDATES {
+    for &path in CANDIDATES.iter() {
         for i in 0..n {
             if use_filter && !filter[i] {
                 continue;
             }
             if unsafe { volume_file_exists(volumes[i], st, path) } {
                 let _ = write!(out, "CHAIN: trying {} on volume {}\n", path, i);
-                if unsafe { start_loader(out, st, image, volumes[i], path) } {
-                    return true;
-                }
+                out.flush();
+                return unsafe { start_loader(out, st, image, volumes[i], path) };
             }
         }
     }
@@ -866,13 +1243,17 @@ fn cmd_chainload(
         }
         if unsafe { volume_file_exists(volumes[i], st, GENERIC_LAST) } {
             let _ = write!(out, "CHAIN: trying generic {} on volume {}\n", GENERIC_LAST, i);
-            if unsafe { start_loader(out, st, image, volumes[i], GENERIC_LAST) } {
-                return true;
+            out.str("CHAIN: fallback in 5 s - press ANY KEY to abort to the firmware shell\n");
+            out.flush();
+            if unsafe { wait_any_key_or_timeout(st, 5) } {
+                out.str("CHAIN: key pressed - aborting to the firmware shell\n");
+                return false;
             }
+            return unsafe { start_loader(out, st, image, volumes[i], GENERIC_LAST) };
         }
     }
 
-    out.str("CHAIN: no OS loader found — staying in shell\n");
+    out.str("CHAIN: no OS loader found - staying in shell\n");
     false
 }
 
@@ -1221,8 +1602,8 @@ fn parse_apply(toks: &[&[u16]]) -> Result<ApplyRequest, ParseError> {
                 len += 1;
             }
             let name = core::str::from_utf8(&buf[..len]).unwrap_or("");
-            const BASES: [&str; 11] =
-                ["core", "cache", "sa", "vccin", "svid", "bins", "ratio", "ring", "uncore", "turbo", "lock"];
+            const BASES: [&str; 12] =
+                ["core", "cache", "sa", "vccin", "svid", "bins", "ratio", "ring", "uncore", "turbo", "lock", "beep"];
             let mut hit: Option<(&str, Option<usize>)> = None;
             for &b in BASES.iter() {
                 if name == b {
@@ -1362,6 +1743,9 @@ fn parse_apply(toks: &[&[u16]]) -> Result<ApplyRequest, ParseError> {
                 }
             }
             "beep" => {
+                if socket.is_some() {
+                    return Err(ParseError::UnknownToken);
+                }
                 let w = next_tok(toks, &mut i)?;
                 req.beep = if eq_ignore_case(w, "low") {
                     Some(BeepTone::Low)
@@ -1489,6 +1873,12 @@ fn socket_diagnostics(out: &mut Out, idx: usize) {
 }
 
 fn cmd_info(out: &mut Out, st: *mut SystemTable) {
+    // Do not touch MP Services or SwitchBSP on an unsupported processor.
+    let cpuid = unsafe { cpuid_eax(1) };
+    if !CPUID_HASWELL_EP.contains(&cpuid) {
+        print_precondition_error(out, PreconditionError::WrongCpu { cpuid });
+        return;
+    }
     let Some(mp) = Mp::locate(st) else {
         out.str("MP Services protocol not found — cannot enumerate sockets\n");
         return;
@@ -1665,22 +2055,25 @@ fn request_from_ini(cfg: &IniConfig<'_>) -> ApplyRequest {
 }
 
 /// Default boot-app flow: read `\turbo-unlock.ini` from our own volume,
-/// apply every entry, then chainload the OS. Without the file, behave like
-/// the historical diagnostics command.
+/// apply every entry, then chainload the OS. Like nv-uefi-unlocker's
+/// optional tx.ini: an absent INI means "no settings" and still chainloads;
+/// a read/parse refusal stops before any hardware write and does NOT
+/// chainload (the firmware boot manager gets control back).
 fn cmd_ini(out: &mut Out, st: *mut SystemTable, image: Handle) {
     match unsafe { read_same_volume_ini(image, st) } {
         IniRead::Absent => {
             out.str("INI: ");
             out.str(ini::INI_PATH);
-            out.str(" not found — showing diagnostics\n");
-            cmd_info(out, st);
+            out.str(" not found — no settings applied, chainloading\n");
+            out.str("CHAIN: handing off to the OS loader\n");
+            cmd_chainload(out, st, image, None, None);
         }
         IniRead::Failed { stage, status } => {
             out.str("INI: read failed (");
             out.str(stage);
             out.str(") status 0x");
             out.u64_hex(status as u64);
-            out.str("\n");
+            out.str(" — nothing programmed, handing back to firmware boot manager\n");
         }
         IniRead::Content(len) => {
             let raw = unsafe {
@@ -1690,7 +2083,7 @@ fn cmd_ini(out: &mut Out, st: *mut SystemTable, image: Handle) {
                 Err(e) => {
                     out.str("INI: refused: ");
                     let _ = write!(out, "{}", e);
-                    out.str("\n");
+                    out.str(" — nothing programmed, handing back to firmware boot manager\n");
                 }
                 Ok(cfg) => {
                     out.str("INI: ");
@@ -1722,13 +2115,13 @@ fn cmd_help(out: &mut Out) {
     out.str(
         "commands:\n\
          \x20 turboedge                apply \\turbo-unlock.ini (same volume root)\n\
-         \x20                          then chainload the OS; no INI: diagnostics\n\
+         \x20                          then chainload the OS; no INI: chainload\n\
          \x20 turboedge info           diagnostics for every socket\n\
          \x20 turboedge apply <params> program sockets from the command line\n\
          \x20 turboedge apply          same as no-arg: INI apply + chainload\n\
          \n\
          params (bare = every socket, a 1..8 suffix = one socket):\n\
-         \x20 core|cache|sa <mV>      voltage offset, -1000..1000, 0 = skip\n\
+         \x20 core|cache|sa <mV>      voltage offset, -1000..999, 0 = skip\n\
          \x20 vccin <mV|none>        fixed VCCIN 1000..2500\n\
          \x20 svid on|off            SVID/FIVR 'bug' (needs explicit vccin)\n\
          \x20 uncore <min> <max>     ratio window 8..63 (or 'none')\n\
@@ -1749,9 +2142,9 @@ fn cmd_help(out: &mut Out) {
 
 fn config_error_str(e: ConfigError) -> &'static str {
     match e {
-        ConfigError::CoreOffsetOutOfRange(_) => "core offset outside ±1000 mV",
-        ConfigError::CacheOffsetOutOfRange(_) => "cache offset outside ±1000 mV",
-        ConfigError::SaOffsetOutOfRange(_) => "sa offset outside ±1000 mV",
+        ConfigError::CoreOffsetOutOfRange(_) => "core offset outside -1000..=999 mV",
+        ConfigError::CacheOffsetOutOfRange(_) => "cache offset outside -1000..=999 mV",
+        ConfigError::SaOffsetOutOfRange(_) => "sa offset outside -1000..=999 mV",
         ConfigError::VccinOutOfRange(_) => "vccin outside 1000..2500 mV",
         ConfigError::UncoreOutOfRange(_) => "uncore ratio outside 8..63",
         ConfigError::RatioOutOfRange(_) => "ratio outside 8..120",

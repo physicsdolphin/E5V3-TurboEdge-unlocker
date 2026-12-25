@@ -85,11 +85,11 @@ impl BeepTone {
 /// `cpu2` to the other package (skipped on single-socket systems).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuConfig {
-    /// IA Core voltage offset in mV, clamped to ±1000. 0 = leave alone.
+    /// IA Core voltage offset in mV, validated to -1000..=999. 0 = leave alone.
     pub core_mv: i32,
-    /// Cache/Ring voltage offset in mV. 0 = leave alone.
+    /// Cache/Ring voltage offset in mV, validated to -1000..=999. 0 = leave alone.
     pub cache_mv: i32,
-    /// System Agent voltage offset in mV. 0 = leave alone.
+    /// System Agent voltage offset in mV, validated to -1000..=999. 0 = leave alone.
     pub sa_mv: i32,
     /// Fixed VCCIN in mV (1000..=2500). `None` = leave alone (skips cmd 0x13).
     pub vccin_mv: Option<u16>,
@@ -162,9 +162,9 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ConfigError::CoreOffsetOutOfRange(v) => write!(f, "core offset {v} mV outside ±1000"),
-            ConfigError::CacheOffsetOutOfRange(v) => write!(f, "cache offset {v} mV outside ±1000"),
-            ConfigError::SaOffsetOutOfRange(v) => write!(f, "SA offset {v} mV outside ±1000"),
+            ConfigError::CoreOffsetOutOfRange(v) => write!(f, "core offset {v} mV outside -1000..=999"),
+            ConfigError::CacheOffsetOutOfRange(v) => write!(f, "cache offset {v} mV outside -1000..=999"),
+            ConfigError::SaOffsetOutOfRange(v) => write!(f, "SA offset {v} mV outside -1000..=999"),
             ConfigError::VccinOutOfRange(v) => write!(f, "VCCIN {v} mV outside 1000..=2500"),
             ConfigError::UncoreOutOfRange(v) => write!(f, "uncore ratio {v} outside 8..=63"),
             ConfigError::RatioOutOfRange(v) => write!(f, "ratio {v} outside 8..=120"),
@@ -177,7 +177,9 @@ impl fmt::Display for ConfigError {
 }
 
 fn check_offset(v: i32, e: impl Fn(i32) -> ConfigError) -> Result<(), ConfigError> {
-    if (-1000..=1000).contains(&v) {
+    // +1000 mV would set bit 31 of the quantized field and encode as
+    // -1000 mV; +999 is the largest representable positive offset.
+    if (-1000..=999).contains(&v) {
         Ok(())
     } else {
         Err(e(v))
@@ -196,8 +198,9 @@ impl fmt::Display for SocketError {
 }
 
 impl CpuConfig {
-    /// Validate ranges (S3TurboTool parity: offsets ±1000 mV, VCCIN
-    /// 1000–2500 mV, uncore 8–63 with min ≤ max, ratios 8–120).
+    /// Validate ranges (S3TurboTool parity with the representable offset
+    /// bound: offsets -1000..=999 mV, VCCIN 1000–2500 mV, uncore 8–63 with
+    /// min ≤ max, ratios 8–120).
     pub fn validate(&self) -> Result<(), ConfigError> {
         check_offset(self.core_mv, ConfigError::CoreOffsetOutOfRange)?;
         check_offset(self.cache_mv, ConfigError::CacheOffsetOutOfRange)?;
@@ -744,6 +747,12 @@ mod tests {
     #[test]
     fn validation_ranges() {
         assert!(CpuConfig::IDENTITY.validate().is_ok());
+        assert!(CpuConfig { core_mv: 999, ..CpuConfig::IDENTITY }.validate().is_ok());
+        assert!(CpuConfig { core_mv: -1000, ..CpuConfig::IDENTITY }.validate().is_ok());
+        assert_eq!(
+            CpuConfig { core_mv: 1000, ..CpuConfig::IDENTITY }.validate(),
+            Err(ConfigError::CoreOffsetOutOfRange(1000))
+        );
         assert_eq!(
             CpuConfig { core_mv: -1500, ..CpuConfig::IDENTITY }.validate(),
             Err(ConfigError::CoreOffsetOutOfRange(-1500))

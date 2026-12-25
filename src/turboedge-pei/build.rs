@@ -43,9 +43,32 @@ fn checked(key: &str, value: String, lo: i64, hi: i64) -> String {
 
 fn checked_opt(key: &str, default: &str, lo: i64, hi: i64) -> String {
     match env::var(key) {
-        Ok(v) if v == "none" => "none".to_string(),
+        Ok(v) if v == "none" || v.is_empty() => "none".to_string(),
         Ok(v) => checked(key, v, lo, hi),
         Err(_) => default.to_string(),
+    }
+}
+
+/// Validate the two uncore knobs as a pair: both `none`, or both set with
+/// `min <= max`. A one-sided setting is an error rather than a silent no-op.
+fn checked_uncore(min_key: &str, max_key: &str, min_default: &str, max_default: &str) -> (String, String) {
+    let min = checked_opt(min_key, min_default, 8, 63);
+    let max = checked_opt(max_key, max_default, 8, 63);
+    match (min.as_str(), max.as_str()) {
+        ("none", "none") => (min, max),
+        ("none", _) | (_, "none") => {
+            eprintln!("cargo:error={min_key}/{max_key}: set both uncore bounds or neither (none)");
+            process::exit(1);
+        }
+        _ => {
+            let lo: i64 = min.parse().unwrap();
+            let hi: i64 = max.parse().unwrap();
+            if lo > hi {
+                eprintln!("cargo:error={min_key}={lo} above {max_key}={hi}");
+                process::exit(1);
+            }
+            (min, max)
+        }
     }
 }
 
@@ -71,8 +94,10 @@ fn checked_bins(key: &str) -> String {
                 eprintln!("cargo:error={key}={v:?}: want 1..=18 comma-separated values");
                 process::exit(1);
             }
+            let mut normalized = Vec::with_capacity(parts.len());
             for p in &parts {
-                let n: i64 = match p.trim().parse() {
+                let p = p.trim();
+                let n: i64 = match p.parse() {
                     Ok(n) => n,
                     Err(_) => {
                         eprintln!("cargo:error={key}={v:?}: {p:?} is not a number");
@@ -83,8 +108,9 @@ fn checked_bins(key: &str) -> String {
                     eprintln!("cargo:error={key}={v:?}: {n} outside 8..=120 (or 0 = default)");
                     process::exit(1);
                 }
+                normalized.push(p);
             }
-            v
+            normalized.join(",")
         }
         Err(_) => "none".to_string(),
     }
@@ -144,16 +170,17 @@ fn main() {
         println!("cargo::rerun-if-env-changed=TURBOEDGE_OC_LOCK{k}");
     }
 
-    println!("cargo::rustc-env=TURBOEDGE_CORE_MV={}", checked("TURBOEDGE_CORE_MV", env_or("TURBOEDGE_CORE_MV", "-25"), -1000, 1000));
-    println!("cargo::rustc-env=TURBOEDGE_CACHE_MV={}", checked("TURBOEDGE_CACHE_MV", env_or("TURBOEDGE_CACHE_MV", "0"), -1000, 1000));
-    println!("cargo::rustc-env=TURBOEDGE_SA_MV={}", checked("TURBOEDGE_SA_MV", env_or("TURBOEDGE_SA_MV", "0"), -1000, 1000));
+    println!("cargo::rustc-env=TURBOEDGE_CORE_MV={}", checked("TURBOEDGE_CORE_MV", env_or("TURBOEDGE_CORE_MV", "-25"), -1000, 999));
+    println!("cargo::rustc-env=TURBOEDGE_CACHE_MV={}", checked("TURBOEDGE_CACHE_MV", env_or("TURBOEDGE_CACHE_MV", "0"), -1000, 999));
+    println!("cargo::rustc-env=TURBOEDGE_SA_MV={}", checked("TURBOEDGE_SA_MV", env_or("TURBOEDGE_SA_MV", "0"), -1000, 999));
     let vccin = checked_opt("TURBOEDGE_VCCIN_MV", "1800", 1000, 2500);
     println!("cargo::rustc-env=TURBOEDGE_VCCIN_MV={vccin}");
     // The SVID flag rides on the VCCIN command: without a VCCIN there is nothing to ride on.
     let svid = if vccin == "none" { "0".to_string() } else { choice("TURBOEDGE_SVID", "on", &[("on", "1"), ("off", "0")]) };
     println!("cargo::rustc-env=TURBOEDGE_SVID={svid}");
-    println!("cargo::rustc-env=TURBOEDGE_UNCORE_MIN={}", checked_opt("TURBOEDGE_UNCORE_MIN", "none", 8, 63));
-    println!("cargo::rustc-env=TURBOEDGE_UNCORE_MAX={}", checked_opt("TURBOEDGE_UNCORE_MAX", "none", 8, 63));
+    let (uncore_min, uncore_max) = checked_uncore("TURBOEDGE_UNCORE_MIN", "TURBOEDGE_UNCORE_MAX", "none", "none");
+    println!("cargo::rustc-env=TURBOEDGE_UNCORE_MIN={uncore_min}");
+    println!("cargo::rustc-env=TURBOEDGE_UNCORE_MAX={uncore_max}");
     // All-core / ring ratio requests; none = the fused maximum (the unlock).
     println!("cargo::rustc-env=TURBOEDGE_RATIO={}", checked_opt("TURBOEDGE_RATIO", "none", 8, 120));
     println!("cargo::rustc-env=TURBOEDGE_RING={}", checked_opt("TURBOEDGE_RING", "none", 8, 120));
@@ -168,49 +195,66 @@ fn main() {
     // Sockets 2..=8. `all` on SVIDk/TURBOk/LOCKk resolves to socket 1's value.
     for k in 2..=8 {
         let key = |suffix: &str| format!("TURBOEDGE_CPU{k}{suffix}");
-        let mode = choice(&key(""), "same", &[("same", "same"), ("off", "off"), ("custom", "custom")]);
+        // Setting any per-socket value env var implies `custom` unless the
+        // mode was named explicitly.
+        let any_values = ["_CORE_MV", "_CACHE_MV", "_SA_MV", "_VCCIN_MV", "_UNCORE_MIN", "_UNCORE_MAX", "_RATIO", "_RING", "_BINS"]
+            .iter()
+            .any(|suffix| env::var(key(suffix)).is_ok());
+        let mode = match env::var(key("")) {
+            Ok(v) => match v.as_str() {
+                "same" | "off" | "custom" => v,
+                _ => {
+                    eprintln!("cargo:error={}={v:?} must be one of same|off|custom", key(""));
+                    process::exit(1);
+                }
+            },
+            Err(_) if any_values => "custom".to_string(),
+            Err(_) => "same".to_string(),
+        };
         println!("cargo::rustc-env=TURBOEDGE_CPU{k}={mode}");
         println!(
             "cargo::rustc-env=TURBOEDGE_CPU{k}_CORE_MV={}",
-            checked(&key("_CORE_MV"), env_or(&key("_CORE_MV"), "0"), -1000, 1000)
+            checked(&key("_CORE_MV"), env_or(&key("_CORE_MV"), "0"), -1000, 999)
         );
         println!(
             "cargo::rustc-env=TURBOEDGE_CPU{k}_CACHE_MV={}",
-            checked(&key("_CACHE_MV"), env_or(&key("_CACHE_MV"), "0"), -1000, 1000)
+            checked(&key("_CACHE_MV"), env_or(&key("_CACHE_MV"), "0"), -1000, 999)
         );
         println!(
             "cargo::rustc-env=TURBOEDGE_CPU{k}_SA_MV={}",
-            checked(&key("_SA_MV"), env_or(&key("_SA_MV"), "0"), -1000, 1000)
+            checked(&key("_SA_MV"), env_or(&key("_SA_MV"), "0"), -1000, 999)
         );
         println!(
             "cargo::rustc-env=TURBOEDGE_CPU{k}_VCCIN_MV={}",
             checked_opt(&key("_VCCIN_MV"), "none", 1000, 2500)
         );
-        println!(
-            "cargo::rustc-env=TURBOEDGE_CPU{k}_UNCORE_MIN={}",
-            checked_opt(&key("_UNCORE_MIN"), "none", 8, 63)
-        );
-        println!(
-            "cargo::rustc-env=TURBOEDGE_CPU{k}_UNCORE_MAX={}",
-            checked_opt(&key("_UNCORE_MAX"), "none", 8, 63)
-        );
+        let (umin, umax) = checked_uncore(&key("_UNCORE_MIN"), &key("_UNCORE_MAX"), "none", "none");
+        println!("cargo::rustc-env=TURBOEDGE_CPU{k}_UNCORE_MIN={umin}");
+        println!("cargo::rustc-env=TURBOEDGE_CPU{k}_UNCORE_MAX={umax}");
         println!("cargo::rustc-env=TURBOEDGE_CPU{k}_RATIO={}", checked_opt(&key("_RATIO"), "none", 8, 120));
         println!("cargo::rustc-env=TURBOEDGE_CPU{k}_RING={}", checked_opt(&key("_RING"), "none", 8, 120));
         println!("cargo::rustc-env=TURBOEDGE_CPU{k}_BINS={}", checked_bins(&key("_BINS")));
-        let svid_k = match env_or(&format!("TURBOEDGE_SVID{k}"), "all").as_str() {
-            "all" => svid.clone(),
-            v => choice(&format!("TURBOEDGE_SVID{k}"), v, &[("on", "1"), ("off", "0")]),
+        // `off` means the socket is untouched: no SVID, turbo or OC-lock
+        // programming either, regardless of the individual switch vars.
+        let (svid_k, turbo_k, lock_k) = if mode == "off" {
+            ("0".to_string(), "0".to_string(), "0".to_string())
+        } else {
+            let svid_k = match env_or(&format!("TURBOEDGE_SVID{k}"), "all").as_str() {
+                "all" => svid.clone(),
+                v => choice(&format!("TURBOEDGE_SVID{k}"), v, &[("on", "1"), ("off", "0")]),
+            };
+            let turbo_k = match env_or(&format!("TURBOEDGE_TURBO{k}"), "all").as_str() {
+                "all" => turbo.clone(),
+                v => choice(&format!("TURBOEDGE_TURBO{k}"), v, &[("on", "1"), ("off", "0")]),
+            };
+            let lock_k = match env_or(&format!("TURBOEDGE_OC_LOCK{k}"), "all").as_str() {
+                "all" => lock.clone(),
+                v => choice(&format!("TURBOEDGE_OC_LOCK{k}"), v, &[("on", "1"), ("off", "0")]),
+            };
+            (svid_k, turbo_k, lock_k)
         };
         println!("cargo::rustc-env=TURBOEDGE_SVID{k}={svid_k}");
-        let turbo_k = match env_or(&format!("TURBOEDGE_TURBO{k}"), "all").as_str() {
-            "all" => turbo.clone(),
-            v => choice(&format!("TURBOEDGE_TURBO{k}"), v, &[("on", "1"), ("off", "0")]),
-        };
         println!("cargo::rustc-env=TURBOEDGE_TURBO{k}={turbo_k}");
-        let lock_k = match env_or(&format!("TURBOEDGE_OC_LOCK{k}"), "all").as_str() {
-            "all" => lock.clone(),
-            v => choice(&format!("TURBOEDGE_OC_LOCK{k}"), v, &[("on", "1"), ("off", "0")]),
-        };
         println!("cargo::rustc-env=TURBOEDGE_OC_LOCK{k}={lock_k}");
     }
     println!("cargo::rustc-env=TURBOEDGE_BEEP={}", choice("TURBOEDGE_BEEP", "off", &[("low", "4000"), ("med", "1000"), ("high", "256"), ("off", "0")]));
